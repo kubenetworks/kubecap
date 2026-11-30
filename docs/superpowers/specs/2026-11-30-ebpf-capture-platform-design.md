@@ -372,7 +372,7 @@ IP 使用规范化的字符串列，端口和 TCP flags 使用可空数值列。
 
 - `POST /api/v1/auth/token`、`POST /api/v1/logout`
 - `GET /api/v1/workloads?namespace=...`
-- `GET/POST /api/v1/policies`、`DELETE /api/v1/policies/{name}`
+- `GET/POST /api/v1/policies`、`PUT/DELETE /api/v1/policies/{name}`
 - `GET /api/v1/sessions?namespace=...`
 - `GET /api/v1/packets`、`GET /api/v1/packets/{id}`
 - `GET /api/v1/protocol-messages`
