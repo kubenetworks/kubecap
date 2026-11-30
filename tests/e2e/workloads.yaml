@@ -1,0 +1,211 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: kubecap-e2e-workload:test
+          imagePullPolicy: Never
+          command: ["/workload"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: tcp-echo
+              containerPort: 9090
+            - name: udp-echo
+              containerPort: 9091
+              protocol: UDP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: tcp-echo
+      port: 9090
+      targetPort: tcp-echo
+    - name: udp-echo
+      port: 9091
+      targetPort: udp-echo
+      protocol: UDP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  clusterIP: None
+  selector:
+    app: db
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: tcp-echo
+      port: 9090
+      targetPort: tcp-echo
+    - name: udp-echo
+      port: 9091
+      targetPort: udp-echo
+      protocol: UDP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: shop
+spec:
+  serviceName: db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: db
+          image: kubecap-e2e-workload:test
+          imagePullPolicy: Never
+          command: ["/workload"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: tcp-echo
+              containerPort: 9090
+            - name: udp-echo
+              containerPort: 9091
+              protocol: UDP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traffic
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: traffic
+  template:
+    metadata:
+      labels:
+        app: traffic
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: traffic
+          image: kubecap-e2e-workload:test
+          imagePullPolicy: Never
+          command: ["/workload"]
+          args: ["generate"]
+          env:
+            - name: HTTP_TARGET
+              value: web.shop.svc:8080
+            - name: TCP_TARGET
+              value: db-0.db.shop.svc:9090
+            - name: UDP_TARGET
+              value: web.shop.svc:9091
+            - name: DNS_TARGET
+              value: kube-dns.kube-system.svc:53
+            - name: DNS_NAME
+              value: db-0.db.shop.svc
+            - name: RATE
+              value: "20"
+            - name: PACKET_SIZE
+              value: "1024"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hostnet
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hostnet
+  template:
+    metadata:
+      labels:
+        app: hostnet
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      containers:
+        - name: hostnet
+          image: kubecap-e2e-workload:test
+          imagePullPolicy: Never
+          command: ["/workload"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 18081
+          env:
+            - name: HTTP_PORT
+              value: "18081"
+            - name: TCP_PORT
+              value: "19090"
+            - name: UDP_PORT
+              value: "19091"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

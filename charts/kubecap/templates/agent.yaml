@@ -16,6 +16,8 @@ spec:
         {{- include "kubecap.agentLabels" . | nindent 8 }}
     spec:
       hostPID: {{ .Values.agent.hostPID }}
+      # eBPF TC and interface discovery operate in the host network namespace.
+      hostNetwork: true
       automountServiceAccountToken: false
       nodeSelector:
         kubernetes.io/os: linux

@@ -48,6 +48,11 @@ spec:
   egress:
     - to:
         - podSelector: {}
+    # Host-network Agents are addressed by node IP, which is outside the
+    # same-namespace podSelector on several CNIs. Agent mTLS remains required.
+    - ports:
+        - port: {{ .Values.agent.port }}
+          protocol: TCP
     - ports:
         - port: 53
           protocol: UDP

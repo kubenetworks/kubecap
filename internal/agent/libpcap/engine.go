@@ -49,10 +49,17 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		"-U",
 		"--immediate-mode",
 		"-i", req.Interface,
+	}
+	// gopacket v1's LinkType is uint8 and has no SLL2 decoder. Request the
+	// widely supported cooked-v1 format instead of truncating SLL2 (276).
+	if req.Interface == "any" {
+		args = append(args, "-y", "LINUX_SLL")
+	}
+	args = append(args,
 		"-s", strconv.Itoa(req.SnapLen),
 		"-w", "-",
 		"--",
-	}
+	)
 	filter := req.BPFFilter
 	if filter == "" {
 		filter = FilterToBPF(req.Filter)

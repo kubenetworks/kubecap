@@ -106,11 +106,13 @@ func startServerPortForward(ctx context.Context, options *rootOptions, localPort
 	}
 	request := client.CoreV1().RESTClient().Post().Resource("pods").Namespace(namespace).Name(selected.Name).SubResource("portforward")
 	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, request.URL())
-	forwarder, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{fmt.Sprintf("%d:%d", localPort, remotePort)}, nil, nil, io.Discard, io.Discard)
+	stop := make(chan struct{})
+	ready := make(chan struct{})
+	forwarder, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{fmt.Sprintf("%d:%d", localPort, remotePort)}, stop, ready, io.Discard, io.Discard)
 	if err != nil {
 		return nil, fmt.Errorf("create localhost port-forward: %w", err)
 	}
-	forward := &localForward{forwarder: forwarder, stop: make(chan struct{}), done: make(chan struct{})}
+	forward := &localForward{forwarder: forwarder, stop: stop, done: make(chan struct{})}
 	go func() {
 		err := forwarder.ForwardPorts()
 		forward.mu.Lock()

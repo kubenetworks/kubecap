@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -133,7 +135,10 @@ func newPolicyApplyCommand(options *rootOptions, policyFlags *policyOptions) *co
 			if policy.Metadata.Name == "" || policy.Metadata.Namespace == "" {
 				return fmt.Errorf("CapturePolicy metadata.name and metadata.namespace are required")
 			}
-			body, err := json.Marshal(policy)
+			body, err := json.Marshal(struct {
+				Metadata metav1.ObjectMeta           `json:"metadata"`
+				Spec     kubecapv1.CapturePolicySpec `json:"spec"`
+			}{Metadata: policy.Metadata, Spec: policy.Spec})
 			if err != nil {
 				return err
 			}
@@ -207,7 +212,22 @@ func runPolicy(command *cobra.Command, options *rootOptions, flags *policyOption
 	if err != nil {
 		return err
 	}
-	client := &policyClient{base: base, client: &http.Client{Timeout: policyRequestTimeout, Jar: jar}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if options.configFlags.CAFile != nil && *options.configFlags.CAFile != "" {
+		caData, err := os.ReadFile(*options.configFlags.CAFile)
+		if err != nil {
+			return fmt.Errorf("read Server certificate authority: %w", err)
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(caData) {
+			return fmt.Errorf("Server certificate authority contains no certificates")
+		}
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	}
+	client := &policyClient{base: base, client: &http.Client{Timeout: policyRequestTimeout, Jar: jar, Transport: transport}}
 	if err := client.login(command.Context(), token); err != nil {
 		return redactToken(err, token)
 	}

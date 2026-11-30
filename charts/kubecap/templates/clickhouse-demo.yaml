@@ -41,6 +41,13 @@ spec:
       containers:
         - name: clickhouse
           image: {{ .Values.clickhouse.embedded.image }}
+          env:
+            # The demo uses the image's unauthenticated default user. The
+            # component NetworkPolicy limits native access to KubeCAP Server.
+            - name: CLICKHOUSE_SKIP_USER_SETUP
+              value: "1"
+            - name: CLICKHOUSE_DB
+              value: {{ .Values.clickhouse.database | quote }}
           ports:
             - name: native
               containerPort: 9000

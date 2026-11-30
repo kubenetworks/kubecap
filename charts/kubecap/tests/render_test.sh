@@ -62,6 +62,7 @@ assert server["spec"]["template"]["spec"]["volumes"][0]["secret"]["optional"] is
 agent = one(external, "DaemonSet", "kubecap-agent")
 agent_pod = agent["spec"]["template"]["spec"]
 assert agent_pod["hostPID"] is True
+assert agent_pod["hostNetwork"] is True
 assert agent_pod["nodeSelector"]["kubernetes.io/os"] == "linux"
 agent_container = container(agent, "agent")
 expected_caps = ["SYS_ADMIN", "SYS_PTRACE", "NET_RAW", "NET_ADMIN", "BPF", "PERFMON", "SYS_RESOURCE", "IPC_LOCK"]
@@ -106,6 +107,9 @@ clickhouse = one(embedded, "StatefulSet", "kubecap-clickhouse")
 assert clickhouse["spec"]["replicas"] == 1
 assert len(clickhouse["spec"]["volumeClaimTemplates"]) == 1
 assert clickhouse["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] == "20Gi"
+clickhouse_env = {item["name"]: item for item in container(clickhouse, "clickhouse").get("env", [])}
+assert clickhouse_env["CLICKHOUSE_SKIP_USER_SETUP"]["value"] == "1"
+assert clickhouse_env["CLICKHOUSE_DB"]["value"] == "kubecap"
 assert one(embedded, "Service", "kubecap-clickhouse")["spec"]["clusterIP"] == "None"
 clickhouse_policy = one(embedded, "NetworkPolicy", "kubecap-clickhouse")
 assert len(clickhouse_policy["spec"]["ingress"]) == 1
@@ -127,6 +131,7 @@ assert {18080, 19090}.issubset(custom_ingress)
 assert one(custom, "NetworkPolicy", "kubecap-agent")["spec"]["ingress"][0]["ports"] == [{"port": 19443}]
 custom_egress = {port["port"] for rule in custom_policy["spec"]["egress"] for port in rule.get("ports", [])}
 assert 19000 in custom_egress
+assert 19443 in custom_egress
 print("Helm render assertions passed")
 PY
 
