@@ -19,7 +19,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: 'go run ./web/e2e/testserver',
+    command: "go run -ldflags='-s -w' ./web/e2e/testserver",
     cwd: repositoryRoot,
     url: 'http://127.0.0.1:4173/healthz',
     reuseExistingServer: false,
