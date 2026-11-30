@@ -1,0 +1,40 @@
+import { vi } from 'vitest';
+import { ApiError, createPolicy, getPacket, listPackets, login } from './api';
+
+it('uses cookie authentication and parses structured packet filters', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ packets: [], nextCursor: 'next' }), { status: 200 }));
+  await listPackets({ namespace: 'shop', session: 'session id', protocol: 'TCP', srcPort: 1234, q: 'needle' }, fetcher);
+  const [url, init] = fetcher.mock.calls[0];
+  const parsed = new URL(url, 'https://kubecap.test');
+  expect(parsed.pathname).toBe('/api/v1/packets');
+  expect(parsed.searchParams.get('namespace')).toBe('shop');
+  expect(parsed.searchParams.get('session')).toBe('session id');
+  expect(parsed.searchParams.get('protocol')).toBe('TCP');
+  expect(parsed.searchParams.get('srcPort')).toBe('1234');
+  expect(parsed.searchParams.get('q')).toBe('needle');
+  expect(init.credentials).toBe('same-origin');
+});
+
+it('logs in with a token and sends CSRF only on policy mutations', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ identity: 'alice', groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: 'csrf' }), { status: 200 }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ metadata: { name: 'p' } }), { status: 201 }));
+  await login('token-secret', fetcher);
+  expect(fetcher.mock.calls[0][1].headers['X-CSRF-Token']).toBeUndefined();
+  await createPolicy({ metadata: { name: 'p', namespace: 'shop' }, spec: { workloadRef: { kind: 'Deployment', name: 'web' } } }, 'csrf', fetcher);
+  expect(fetcher.mock.calls[1][1].headers['X-CSRF-Token']).toBe('csrf');
+  expect(fetcher.mock.calls[1][1].headers.Origin).toBeUndefined();
+});
+
+it('loads raw packet bytes only through the selected packet detail endpoint', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'id', rawBase64: 'R0VU' }), { status: 200 }));
+  const packet = await getPacket('shop', 'session:1:2', fetcher);
+  expect(packet.rawBase64).toBe('R0VU');
+  expect(fetcher.mock.calls[0][0]).toBe('/api/v1/packets/session%3A1%3A2?namespace=shop');
+});
+
+it('exposes HTTP status for permission-specific messaging', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'denied' } }), { status: 403 }));
+  await expect(getPacket('shop', 'id', fetcher)).rejects.toMatchObject({ status: 403, message: 'denied' });
+  await expect(getPacket('shop', 'id', fetcher)).rejects.toBeInstanceOf(ApiError);
+});
