@@ -388,6 +388,36 @@ func TestCaptureStreamCancellationUsesContextStatus(t *testing.T) {
 	}
 }
 
+func TestCaptureNormalizesMismatchedEngineCancellation(t *testing.T) {
+	tests := []struct {
+		name      string
+		code      codes.Code
+		ctx       func() (context.Context, context.CancelFunc)
+		engineErr error
+	}{
+		{name: "canceled stream with engine deadline", code: codes.Canceled, ctx: func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(context.Background())
+		}, engineErr: context.DeadlineExceeded},
+		{name: "deadlined stream with engine cancellation", code: codes.DeadlineExceeded, ctx: func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}, engineErr: context.Canceled},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := test.ctx()
+			cancel()
+			service := Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
+				<-ctx.Done()
+				return fmt.Errorf("engine stopped: %w", test.engineErr)
+			})}
+			stream := &directCaptureStream{ctx: ctx, send: func(*agentv1.CaptureEvent) error { return nil }}
+			if err := service.Capture(validProtoRequest(), stream); status.Code(err) != test.code {
+				t.Fatalf("Capture() error = %v, want %v", err, test.code)
+			}
+		})
+	}
+}
+
 func TestCaptureCancellationPreservesEngineFailure(t *testing.T) {
 	started := make(chan struct{})
 	cleanupErr := errors.New("detach filter failed")

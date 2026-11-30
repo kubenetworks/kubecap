@@ -137,7 +137,7 @@ func captureTerminalError(streamCtx context.Context, sendErr, engineErr error) e
 		return sendErr
 	}
 	if engineErr != nil {
-		if streamErr != nil && cancellationOnly(engineErr) && errors.Is(engineErr, streamErr) {
+		if streamErr != nil && cancellationOnly(engineErr) {
 			return status.Error(contextCode(streamErr), streamErr.Error())
 		}
 		return status.Error(codes.Internal, engineErr.Error())
