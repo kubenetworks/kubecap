@@ -317,16 +317,23 @@ func (m *Manager) register(subscriber *captureSubscriber) (*captureSubscriber, e
 }
 
 func (m *Manager) cleanupCapture(subscriber *captureSubscriber, attachment *tcAttachment) error {
-	var cleanupErr error
+	var cleanupErr, detachErr error
 	if attachment != nil {
 		for _, filter := range []*netlink.BpfFilter{attachment.ingress, attachment.egress} {
 			if filter == nil {
 				continue
 			}
 			if err := m.tc.FilterDel(filter); err != nil && !isMissingTCObject(err) {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("detach %s filter: %w", filter.Name, err))
+				filterErr := fmt.Errorf("detach %s filter: %w", filter.Name, err)
+				detachErr = errors.Join(detachErr, filterErr)
+				cleanupErr = errors.Join(cleanupErr, filterErr)
 			}
 		}
+	}
+	if detachErr != nil {
+		// Publish terminal ownership loss before unregistering or starting a
+		// potentially blocking map deletion, closing the fresh-registration window.
+		m.failAll(detachErr)
 	}
 
 	m.mu.Lock()
@@ -349,7 +356,7 @@ func (m *Manager) cleanupCapture(subscriber *captureSubscriber, attachment *tcAt
 	return cleanupErr
 }
 
-func (m *Manager) attach(hostIfIndex int) (_ *tcAttachment, returnErr error) {
+func (m *Manager) attach(hostIfIndex int) (*tcAttachment, error) {
 	m.attachMu.Lock()
 	defer m.attachMu.Unlock()
 
@@ -379,21 +386,18 @@ func (m *Manager) attach(hostIfIndex int) (_ *tcAttachment, returnErr error) {
 		egressFD = m.objects.CaptureEgress.FD()
 	}
 	attachment := &tcAttachment{}
-	attachment.ingress = newKubeCAPFilter(hostIfIndex, netlink.HANDLE_MIN_INGRESS, priority, ingressFD)
-	if err := m.tc.FilterAdd(attachment.ingress); err != nil {
-		return nil, fmt.Errorf("attach ingress filter to host interface %d: %w", hostIfIndex, err)
+	ingress := newKubeCAPFilter(hostIfIndex, netlink.HANDLE_MIN_INGRESS, priority, ingressFD)
+	if err := m.tc.FilterAdd(ingress); err != nil {
+		return attachment, fmt.Errorf("attach ingress filter to host interface %d: %w", hostIfIndex, err)
 	}
-	defer func() {
-		if returnErr != nil && attachment.ingress != nil {
-			if err := m.tc.FilterDel(attachment.ingress); err != nil && !isMissingTCObject(err) {
-				returnErr = errors.Join(returnErr, fmt.Errorf("clean up ingress filter: %w", err))
-			}
-		}
-	}()
-	attachment.egress = newKubeCAPFilter(hostIfIndex, netlink.HANDLE_MIN_EGRESS, priority, egressFD)
-	if err := m.tc.FilterAdd(attachment.egress); err != nil {
-		return nil, fmt.Errorf("attach egress filter to host interface %d: %w", hostIfIndex, err)
+	attachment.ingress = ingress
+	egress := newKubeCAPFilter(hostIfIndex, netlink.HANDLE_MIN_EGRESS, priority, egressFD)
+	if err := m.tc.FilterAdd(egress); err != nil {
+		// Return partial ownership so RunCapture's deferred cleanup publishes any
+		// ingress detach failure to successors and Close.
+		return attachment, fmt.Errorf("attach egress filter to host interface %d: %w", hostIfIndex, err)
 	}
+	attachment.egress = egress
 	return attachment, nil
 }
 
