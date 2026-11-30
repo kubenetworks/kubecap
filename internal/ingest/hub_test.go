@@ -56,6 +56,21 @@ func TestHubSlowSubscriberReceivesLatestGap(t *testing.T) {
 	}
 }
 
+func TestHubGapBoundaryIdentifiesUndeliveredPacket(t *testing.T) {
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 1)
+	defer cancel()
+
+	h.Publish(testLivePacket("s", 41))
+	h.Publish(testLivePacket("s", 42))
+	event := receiveLiveEvent(t, events)
+	if event.Gap == nil || event.Gap.LastSequence != 42 {
+		t.Fatalf("gap = %#v, want undelivered boundary sequence 42", event.Gap)
+	}
+	// Consumers must recover sequence 42 inclusively and deduplicate it if live
+	// delivery also provides the same canonical packet.
+}
+
 func TestHubBoundsClientRegistrations(t *testing.T) {
 	h := NewHub(1)
 	_, cancelFirst := h.Subscribe("first", 1)

@@ -123,6 +123,7 @@ it('buffers packets while paused and displays them on resume', async () => {
   await user.click(screen.getByRole('button', { name: /pause live/i }));
   act(() => receive?.({ type: 'packet', packet }));
   expect(screen.queryByText('GET /live HTTP/1.1')).not.toBeInTheDocument();
+  expect(screen.getByText(/1 buffered/i)).toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: /resume live/i }));
   expect(await screen.findByText('GET /live HTTP/1.1')).toBeInTheDocument();
 });
@@ -158,6 +159,124 @@ it('queues a newer gap that arrives during HTTP recovery', async () => {
   await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(2));
   expect(await screen.findByText(/recovered live data gap after sequence 9/i)).toBeInTheDocument();
   expect(await screen.findByText('recovered second gap')).toBeInTheDocument();
+});
+
+type Page = { packets: Packet[]; nextCursor?: string };
+
+it('exhausts recovery cursors with fixed bounds and buffers live events until success', async () => {
+  let receive: ((event: LiveEvent) => void) | undefined;
+  let resolveSecond!: (page: Page) => void;
+  const existing = Array.from({ length: 1001 }, (_, sequence) => ({
+    ...packet, id: `existing-${sequence}`, sequence, summary: `existing ${sequence}`,
+  }));
+  const live = { ...packet, id: 'live-1001', sequence: 1001, summary: 'live during recovery' };
+  const client = makeClient({
+    listPackets: vi.fn()
+      .mockResolvedValueOnce({ packets: existing.slice(0, 1000), nextCursor: 'page-two' })
+      .mockImplementationOnce(() => new Promise<Page>((resolve) => { resolveSecond = resolve; }))
+      .mockResolvedValueOnce({ packets: [] }),
+    connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 1000 }]} />);
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(2));
+  act(() => receive?.({ type: 'packet', packet: live }));
+  expect(screen.queryByRole('row', { name: /live during recovery/ })).not.toBeInTheDocument();
+  await act(async () => { resolveSecond({ packets: [existing[1000]], nextCursor: 'page-three' }); });
+  expect(await screen.findByRole('row', { name: /existing 1000/ })).toBeInTheDocument();
+  expect(await screen.findByRole('row', { name: /live during recovery/ })).toBeInTheDocument();
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(3));
+  expect(screen.getAllByRole('row', { name: /existing 1000/ })).toHaveLength(1);
+  const calls = vi.mocked(client.listPackets).mock.calls;
+  expect(calls.map((call) => call[0].cursor)).toEqual([undefined, 'page-two', 'page-three']);
+  expect(calls[1][0].from).toBe(calls[0][0].from);
+  expect(calls[1][0].to).toBe(calls[0][0].to);
+  expect(calls[2][0].from).toBe(calls[0][0].from);
+  expect(calls[2][0].to).toBe(calls[0][0].to);
+  expect(screen.queryByRole('row', { name: /existing 999/ })).not.toBeInTheDocument();
+});
+
+it('keeps retry state and partial rows private when a later recovery page fails', async () => {
+  const boundary = { ...packet, id: 'boundary-8', sequence: 8, summary: 'partial boundary' };
+  const client = makeClient({ listPackets: vi.fn()
+    .mockResolvedValueOnce({ packets: [boundary], nextCursor: 'page-two' })
+    .mockRejectedValueOnce(new Error('page unavailable')) });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 8 }]} />);
+  expect(await screen.findByText(/HTTP recovery failed: page unavailable/i)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /retry recovery/i })).toBeInTheDocument();
+  expect(screen.queryByRole('row', { name: /partial boundary/ })).not.toBeInTheDocument();
+});
+
+it('merges live packets that arrive while a snapshot query is pending', async () => {
+  const user = userEvent.setup();
+  let receive: ((event: LiveEvent) => void) | undefined;
+  let resolveSnapshot!: (page: Page) => void;
+  const client = makeClient({
+    listPackets: vi.fn(() => new Promise<Page>((resolve) => { resolveSnapshot = resolve; })),
+    connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+  await waitFor(() => expect(receive).toBeDefined());
+  await user.click(screen.getByRole('button', { name: /apply filters/i }));
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalled());
+  act(() => receive?.({ type: 'packet', packet }));
+  await act(async () => { resolveSnapshot({ packets: [] }); });
+  expect(screen.getByRole('row', { name: /GET \/live/ })).toBeInTheDocument();
+});
+
+it('keeps snapshot-time live packets paused and updates their buffered count', async () => {
+  const user = userEvent.setup();
+  let receive: ((event: LiveEvent) => void) | undefined;
+  let resolveSnapshot!: (page: Page) => void;
+  const client = makeClient({
+    listPackets: vi.fn(() => new Promise<Page>((resolve) => { resolveSnapshot = resolve; })),
+    connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+  await waitFor(() => expect(receive).toBeDefined());
+  await user.click(screen.getByRole('button', { name: /pause live/i }));
+  await user.click(screen.getByRole('button', { name: /apply filters/i }));
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalled());
+  act(() => receive?.({ type: 'packet', packet }));
+  await act(async () => { resolveSnapshot({ packets: [] }); });
+  expect(screen.queryByRole('row', { name: /GET \/live/ })).not.toBeInTheDocument();
+  expect(screen.getByText(/1 buffered/i)).toBeInTheDocument();
+});
+
+it('invalidates pending detail on logout before a different identity logs in', async () => {
+  const user = userEvent.setup();
+  let resolveDetail!: (value: Packet) => void;
+  const client = makeClient({
+    login: vi.fn().mockResolvedValue({ identity: 'bob', groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: 'new-csrf' }),
+    getPacket: vi.fn(() => new Promise<Packet>((resolve) => { resolveDetail = resolve; })),
+  });
+  render(<App client={client} initialNamespace="shop" initialEvents={[{ type: 'packet', packet: { ...packet, rawBase64: undefined } }]} />);
+  await user.click(screen.getByRole('row', { name: /GET \/live/ }));
+  await user.click(screen.getByRole('button', { name: /sign out/i }));
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'bob-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByText(/signed in as bob/i)).toBeInTheDocument();
+  await act(async () => { resolveDetail(packet); });
+  expect(screen.queryByRole('heading', { name: /packet 9/i })).not.toBeInTheDocument();
+  expect(screen.queryByText('GET /')).not.toBeInTheDocument();
+  expect(screen.getByText(/select a packet to recursively inspect/i)).toBeInTheDocument();
+});
+
+it('invalidates pending recovery on logout and identity change', async () => {
+  const user = userEvent.setup();
+  let resolveRecovery!: (page: Page) => void;
+  const client = makeClient({
+    login: vi.fn().mockResolvedValue({ identity: 'bob', groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: 'new-csrf' }),
+    listPackets: vi.fn(() => new Promise<Page>((resolve) => { resolveRecovery = resolve; })),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 8 }]} />);
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalled());
+  await user.click(screen.getByRole('button', { name: /sign out/i }));
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'bob-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByText(/signed in as bob/i)).toBeInTheDocument();
+  await act(async () => { resolveRecovery({ packets: [packet] }); });
+  expect(screen.queryByRole('row', { name: /GET \/live/ })).not.toBeInTheDocument();
+  expect(screen.queryByText(/live data gap/i)).not.toBeInTheDocument();
 });
 
 it('submits structured packet filters instead of one opaque query', async () => {
