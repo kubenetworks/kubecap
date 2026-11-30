@@ -47,7 +47,7 @@ func main() {
 	}
 }
 
-func run(parent context.Context, listen string) error {
+func run(parent context.Context, listen string) (result error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	config, err := ctrl.GetConfig()
@@ -86,7 +86,12 @@ func run(parent context.Context, listen string) error {
 	if err != nil {
 		return err
 	}
-	defer store.Close()
+	storeOwned := true
+	defer func() {
+		if storeOwned {
+			result = errors.Join(result, closeStoreWithin(store, cleanupTimeout))
+		}
+	}()
 	metadataTTL, err := time.ParseDuration(environmentDefault("CLICKHOUSE_METADATA_TTL", "168h"))
 	if err != nil {
 		return fmt.Errorf("CLICKHOUSE_METADATA_TTL: %w", err)
@@ -154,13 +159,18 @@ func run(parent context.Context, listen string) error {
 	if err != nil {
 		return err
 	}
+	secureCookies, err := environmentBool("SECURE_COOKIES", false)
+	if err != nil {
+		return err
+	}
 	application := &http.Server{
 		Addr: listen, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 		Handler: serverapi.NewRouter(serverapi.Dependencies{
 			Authenticator: auth.NewAuthenticator(clientset.AuthenticationV1().TokenReviews(), auth.NewSessionStore(8*time.Hour)),
 			Authorizer:    auth.NewAuthorizer(clientset.AuthorizationV1().SubjectAccessReviews()),
 			Store:         store, Hub: hub, Kubernetes: manager.GetClient(), Metrics: metrics,
-			Audit: observability.NewAuditLogger(os.Stderr), AllowedOrigins: splitEnvironment("ALLOWED_ORIGINS"), LiveQueueSize: liveQueueSize,
+			Audit: observability.NewAuditLogger(os.Stderr), AllowedOrigins: splitEnvironment("ALLOWED_ORIGINS"),
+			SecureCookies: secureCookies, LiveQueueSize: liveQueueSize,
 		}),
 	}
 	adminPort, err := environmentInt("ADMIN_PORT", 9090)
@@ -186,22 +196,8 @@ func run(parent context.Context, listen string) error {
 	case runErr = <-errCh:
 	}
 	cancel()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	defer shutdownCancel()
-	shutdownResults := make(chan error, 2)
-	go func() { shutdownResults <- application.Shutdown(shutdownCtx) }()
-	go func() { shutdownResults <- admin.Shutdown(shutdownCtx) }()
-	var shutdownErr error
-	for range 2 {
-		shutdownErr = errors.Join(shutdownErr, <-shutdownResults)
-	}
-	waited := make(chan struct{})
-	go func() { workers.Wait(); close(waited) }()
-	select {
-	case <-waited:
-	case <-shutdownCtx.Done():
-		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("component cleanup exceeded 10 seconds"))
-	}
+	storeOwned = false
+	shutdownErr := shutdownServer(application, admin, &workers, store, cleanupTimeout)
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return errors.Join(runErr, shutdownErr)
 	}
@@ -290,6 +286,18 @@ func environmentInt(name string, fallback int) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed <= 0 {
 		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return parsed, nil
+}
+
+func environmentBool(name string, fallback bool) (bool, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean", name)
 	}
 	return parsed, nil
 }

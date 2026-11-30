@@ -57,7 +57,10 @@ type Dependencies struct {
 	Metrics             *observability.Metrics
 	Audit               *observability.AuditLogger
 	AllowedOrigins      []string
-	LiveQueueSize       int
+	// SecureCookies is set only by trusted deployment configuration when an
+	// HTTPS proxy terminates TLS before requests reach this process.
+	SecureCookies bool
+	LiveQueueSize int
 }
 
 type Router struct {

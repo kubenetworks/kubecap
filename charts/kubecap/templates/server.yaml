@@ -57,6 +57,14 @@ spec:
               value: {{ .Values.agent.port | quote }}
             - name: AGENT_NAMESPACE
               value: {{ .Release.Namespace }}
+            - name: ALLOWED_ORIGINS
+              {{- if .Values.ingress.enabled }}
+              value: {{ printf "https://%s" .Values.ingress.host | quote }}
+              {{- else }}
+              value: ""
+              {{- end }}
+            - name: SECURE_COOKIES
+              value: {{ .Values.ingress.enabled | quote }}
             - name: ADMIN_PORT
               value: {{ .Values.server.adminPort | quote }}
             - name: INGEST_QUEUE_SIZE

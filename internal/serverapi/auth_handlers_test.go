@@ -174,7 +174,7 @@ type apiTest struct {
 	clickReady    func(context.Context) error
 }
 
-func newAPITest(t *testing.T) *apiTest {
+func newAPITest(t *testing.T, secureCookies ...bool) *apiTest {
 	t.Helper()
 	at := &apiTest{
 		store:     &fakeStore{},
@@ -248,6 +248,7 @@ func newAPITest(t *testing.T) *apiTest {
 		Metrics:             observability.NewMetrics(at.metrics),
 		Audit:               observability.NewAuditLogger(at.audit),
 		AllowedOrigins:      []string{testOrigin},
+		SecureCookies:       len(secureCookies) != 0 && secureCookies[0],
 		LiveQueueSize:       16,
 	})
 	return at
@@ -346,6 +347,37 @@ func TestLoginSetsSecureOpaqueCookiesAndDoesNotEchoToken(t *testing.T) {
 	}
 	if second.session.Secure || second.csrf.Secure {
 		t.Fatal("plain HTTP localhost login must not force Secure cookies")
+	}
+}
+
+func TestTLSTerminatingProxySetsSecureLoginAndLogoutCookies(t *testing.T) {
+	at := newAPITest(t, true)
+	login, rr := at.login(t, "valid-token", false) // proxy-terminated TLS: req.TLS is nil
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if login.session == nil || !login.session.Secure || login.csrf == nil || !login.csrf.Secure {
+		t.Fatalf("proxy login cookies are not Secure: session=%v csrf=%v", login.session, login.csrf)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logout", nil)
+	req.Header.Set("Origin", testOrigin)
+	req.Header.Set("X-CSRF-Token", login.csrf.Value)
+	req.AddCookie(login.session)
+	req.AddCookie(login.csrf)
+	req.TLS = nil
+	logout := at.serve(req)
+	if logout.Code != http.StatusNoContent {
+		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
+	}
+	cookies := logout.Result().Cookies()
+	if len(cookies) != 2 {
+		t.Fatalf("logout returned %d cookies, want 2", len(cookies))
+	}
+	for _, cookie := range cookies {
+		if !cookie.Secure || cookie.MaxAge >= 0 {
+			t.Errorf("logout cookie %s is not a Secure deletion cookie: %+v", cookie.Name, cookie)
+		}
 	}
 }
 

@@ -5,37 +5,46 @@
 {{- $parsedPort := regexFind ":[0-9]+$" $dsn.host }}
 {{- if $parsedPort }}{{ $clickhousePort = int (trimPrefix ":" $parsedPort) }}{{ end }}
 {{- end }}
+{{- $namespaceSelector := .Values.networkPolicy.ingressNamespaceSelector }}
+{{- $podSelector := .Values.networkPolicy.ingressPodSelector }}
+{{- if and .Values.ingress.enabled (not $namespaceSelector) (not $podSelector) (not .Values.networkPolicy.allowCIDRs) }}
+{{- fail "NetworkPolicy requires an Ingress namespace/pod selector or allowCIDRs" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ include "kubecap.serverName" . }}
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/part-of: kubecap
+      app.kubernetes.io/name: {{ include "kubecap.serverName" . }}
       app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
-        - podSelector: {}
-      ports:
-        - port: {{ .Values.server.service.port }}
-        - port: {{ .Values.server.adminPort }}
-        - port: {{ .Values.agent.port }}
-        - port: 9000
-    {{- if .Values.networkPolicy.allowCIDRs }}
-    - from:
+        {{- if or $namespaceSelector $podSelector }}
+        - {{- if $namespaceSelector }}
+          namespaceSelector:
+            {{- toYaml $namespaceSelector | nindent 12 }}
+          {{- end }}
+          {{- if $podSelector }}
+          podSelector:
+            {{- toYaml $podSelector | nindent 12 }}
+          {{- end }}
+        {{- end }}
         {{- range .Values.networkPolicy.allowCIDRs }}
         - ipBlock:
             cidr: {{ . | quote }}
         {{- end }}
       ports:
         - port: {{ .Values.server.service.port }}
+    # Metrics remains a separate same-namespace scrape path; arbitrary local
+    # pods cannot reach the web/API listener through this rule.
+    - from:
+        - podSelector: {}
+      ports:
         - port: {{ .Values.server.adminPort }}
-        - port: {{ .Values.agent.port }}
-        - port: 9000
-    {{- end }}
   egress:
     - to:
         - podSelector: {}
@@ -51,4 +60,46 @@ spec:
           protocol: TCP
         - port: {{ $clickhousePort }}
           protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubecap.agentName" . }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kubecap.agentName" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "kubecap.serverName" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - port: {{ .Values.agent.port }}
+{{- if .Values.clickhouse.embedded.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kubecap.clickhouseName" . }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kubecap.clickhouseName" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "kubecap.serverName" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - port: 9000
+{{- end }}
 {{- end }}

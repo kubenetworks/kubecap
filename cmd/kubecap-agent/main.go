@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -78,22 +79,11 @@ func run(ctx context.Context, listen string) error {
 			runErr = nil
 		}
 	}
-	if ctx.Err() != nil || runErr == nil {
-		gracefulDone := make(chan struct{})
-		go func() { server.GracefulStop(); close(gracefulDone) }()
-		select {
-		case <-gracefulDone:
-		case <-time.After(cleanupTimeout):
-			server.Stop()
-			<-gracefulDone
-			runErr = errors.Join(runErr, fmt.Errorf("graceful gRPC shutdown exceeded 10 seconds"))
-		}
-	}
-	var closeErr error
+	var engineCloser io.Closer
 	if closer, ok := ebpfEngine.(interface{ Close() error }); ok {
-		closeErr = closer.Close()
+		engineCloser = closer
 	}
-	return errors.Join(runErr, closeErr)
+	return errors.Join(runErr, stopAgent(server, engineCloser, cleanupTimeout))
 }
 
 func environmentDefault(name, fallback string) string {
