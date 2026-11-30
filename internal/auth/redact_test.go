@@ -46,6 +46,27 @@ func TestRedactTargetMalformedAbsoluteURLDoesNotLeakUserinfo(t *testing.T) {
 	}
 }
 
+var userinfoEdgeTargets = []struct {
+	name   string
+	target string
+	want   string
+}{
+	{name: "absolute URL with empty host", target: "https://alice:secret@", want: "https:"},
+	{name: "network path with empty host", target: "//alice:secret@", want: "/"},
+	{name: "malformed network path", target: "//alice:secret@%zz/path", want: "/"},
+}
+
+func TestRedactTargetClosesEmptyHostAndMalformedNetworkUserinfoLeaks(t *testing.T) {
+	for _, test := range userinfoEdgeTargets {
+		t.Run(test.name, func(t *testing.T) {
+			got := RedactTarget(test.target)
+			if got != test.want || strings.Contains(got, "alice") || strings.Contains(got, "secret") {
+				t.Fatalf("RedactTarget(%q)=%q, want safe %q", test.target, got, test.want)
+			}
+		})
+	}
+}
+
 func TestRedactHeadersRemovesSensitiveValuesCaseInsensitively(t *testing.T) {
 	headers := http.Header{
 		"Authorization":       {"Bearer authorization-secret"},
@@ -82,6 +103,43 @@ func TestRedactSummaryUsesOnlyMethodAndSafeTarget(t *testing.T) {
 	}
 	if strings.Contains(got, "userinfo-secret") || strings.Contains(got, "query-secret") {
 		t.Fatalf("summary leaked a secret: %q", got)
+	}
+}
+
+func TestRedactSummaryClosesEmptyHostAndMalformedNetworkUserinfoLeaks(t *testing.T) {
+	for _, test := range userinfoEdgeTargets {
+		t.Run(test.name, func(t *testing.T) {
+			got := RedactSummary("GET", test.target)
+			if got != "GET "+test.want || strings.Contains(got, "alice") || strings.Contains(got, "secret") {
+				t.Fatalf("RedactSummary(%q)=%q, want safe %q", test.target, got, "GET "+test.want)
+			}
+		})
+	}
+}
+
+func TestRedactNestedMessageClosesEmptyHostAndMalformedNetworkUserinfoLeaks(t *testing.T) {
+	for _, test := range userinfoEdgeTargets {
+		t.Run(test.name, func(t *testing.T) {
+			details, err := json.Marshal(map[string]any{"request": map[string]any{"target": test.target}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := RedactMessage(traffic.ProtocolMessage{DetailsJSON: string(details)})
+			if strings.Contains(message.DetailsJSON, "alice") || strings.Contains(message.DetailsJSON, "secret") {
+				t.Fatalf("nested message leaked userinfo: %s", message.DetailsJSON)
+			}
+			var decoded struct {
+				Request struct {
+					Target string `json:"target"`
+				} `json:"request"`
+			}
+			if err := json.Unmarshal([]byte(message.DetailsJSON), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if decoded.Request.Target != test.want {
+				t.Fatalf("nested target=%q, want %q", decoded.Request.Target, test.want)
+			}
+		})
 	}
 }
 
