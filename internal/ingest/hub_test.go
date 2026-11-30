@@ -74,6 +74,32 @@ func TestHubBoundsClientRegistrations(t *testing.T) {
 	}
 }
 
+func TestHubQueueDepthTracksBacklogAcrossSubscribers(t *testing.T) {
+	h := NewHub(2)
+	first, cancelFirst := h.Subscribe("s", 2)
+	defer cancelFirst()
+	second, cancelSecond := h.Subscribe("s", 2)
+	defer cancelSecond()
+
+	h.Publish(testLivePacket("s", 1))
+	if got := h.QueueDepth("s"); got != 2 {
+		t.Fatalf("depth after enqueue=%d, want 2", got)
+	}
+	receiveLiveEvent(t, first)
+	if got := h.QueueDepth("s"); got != 1 {
+		t.Fatalf("depth after channel read=%d, want 1", got)
+	}
+	cancelFirst()
+	if got := h.QueueDepth("s"); got != 1 {
+		t.Fatalf("depth after first unsubscribe=%d, want 1", got)
+	}
+	receiveLiveEvent(t, second)
+	cancelSecond()
+	if got := h.QueueDepth("s"); got != 0 {
+		t.Fatalf("final depth=%d, want 0", got)
+	}
+}
+
 func TestHubConcurrentPublishSubscribeAndUnsubscribe(t *testing.T) {
 	h := NewHub(32)
 	var wait sync.WaitGroup

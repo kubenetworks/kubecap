@@ -4,6 +4,7 @@
 package observability
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -173,11 +174,14 @@ func NewAdminHandler(gatherer prometheus.Gatherer) http.Handler {
 
 // NewAdminServer configures a separate Pod-bound listener for Prometheus. The
 // caller owns ListenAndServe and shutdown as part of the Server lifecycle.
-func NewAdminServer(podIP string, port int, gatherer prometheus.Gatherer) *http.Server {
+func NewAdminServer(podIP string, port int, gatherer prometheus.Gatherer) (*http.Server, error) {
+	if net.ParseIP(podIP) == nil {
+		return nil, fmt.Errorf("pod IP must be a valid IP address")
+	}
 	return &http.Server{
 		Addr: AdminAddress(podIP, port), Handler: NewAdminHandler(gatherer),
 		ReadHeaderTimeout: 5 * time.Second,
-	}
+	}, nil
 }
 
 // AdminAddress returns a Pod-scoped scrape address, including IPv6 brackets.

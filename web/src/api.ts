@@ -23,6 +23,7 @@ export async function exportPCAP(
   const response = await fetchImpl(`/api/v1/export.pcap?${query}`, {
     method: 'GET',
     credentials: 'same-origin',
+    referrerPolicy: 'same-origin',
     headers: { 'X-CSRF-Token': csrfToken },
   });
   if (!response.ok) {

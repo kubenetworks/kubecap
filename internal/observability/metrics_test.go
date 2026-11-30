@@ -87,7 +87,10 @@ func TestAuditEventsAreStructuredAndExcludeSecrets(t *testing.T) {
 
 func TestAdminServerBindsMetricsToPodAddress(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	server := NewAdminServer("10.42.0.8", 9091, registry)
+	server, err := NewAdminServer("10.42.0.8", 9091, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if server.Addr != "10.42.0.8:9091" || server.Handler == nil || server.ReadHeaderTimeout != 5*time.Second {
 		t.Fatalf("unsafe admin server: %#v", server)
 	}
@@ -95,6 +98,15 @@ func TestAdminServerBindsMetricsToPodAddress(t *testing.T) {
 	server.Handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("admin metrics status=%d", rr.Code)
+	}
+}
+
+func TestAdminServerRejectsMissingOrInvalidPodIP(t *testing.T) {
+	for _, podIP := range []string{"", "not-an-ip", "10.42.0.999"} {
+		server, err := NewAdminServer(podIP, 9090, prometheus.NewRegistry())
+		if err == nil || server != nil {
+			t.Errorf("NewAdminServer(%q) = %#v, %v; want nil server and non-nil error", podIP, server, err)
+		}
 	}
 }
 

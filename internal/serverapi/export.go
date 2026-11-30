@@ -17,7 +17,7 @@ import (
 const exportSnapLen = 1 << 20
 
 func (r *Router) exportPCAP(w http.ResponseWriter, req *http.Request) {
-	if !r.requireMutation(w, req) {
+	if !r.requireExport(w, req) {
 		return
 	}
 	namespace := req.URL.Query().Get("namespace")
