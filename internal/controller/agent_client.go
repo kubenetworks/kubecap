@@ -1,0 +1,280 @@
+package controller
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"os"
+	"strconv"
+	"time"
+
+	agentv1 "github.com/kubenetworks/kubecap/api/agent/v1"
+	agentrpc "github.com/kubenetworks/kubecap/internal/agent/rpc"
+	"github.com/kubenetworks/kubecap/internal/capture"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
+)
+
+const DefaultAgentPort = 9443
+
+// AgentStream contains the production Info handshake followed by packet and
+// statistics streams. Err is closed with the other channels when the stream is
+// completely finished; a non-nil value is the terminal receive/protocol error.
+type AgentStream struct {
+	Info    capture.Info
+	Packets <-chan capture.Packet
+	Stats   <-chan capture.Stats
+	Err     <-chan error
+}
+
+type AgentClient interface {
+	Capture(context.Context, string, capture.Request) (AgentStream, error)
+}
+
+type AgentClientConfig struct {
+	CAPath, CertPath, KeyPath string
+	Port                      int
+}
+
+type grpcAgentClient struct {
+	tlsConfig *tls.Config
+	port      int
+}
+
+func NewAgentClient(config AgentClientConfig) (AgentClient, error) {
+	certificate, err := tls.LoadX509KeyPair(config.CertPath, config.KeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load Server client certificate: %w", err)
+	}
+	caPEM, err := os.ReadFile(config.CAPath)
+	if err != nil {
+		return nil, fmt.Errorf("read Agent CA: %w", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("parse Agent CA %q", config.CAPath)
+	}
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12,
+		// Dynamic Agent Pod IPs are intentionally not certificate identities.
+		// VerifyPeerCertificate performs ordinary CA/ServerAuth verification and
+		// then requires the fixed Agent URI SAN on the verified leaf.
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: func(rawCertificates [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCertificates) == 0 {
+				return fmt.Errorf("Agent provided no certificate")
+			}
+			leaf, err := x509.ParseCertificate(rawCertificates[0])
+			if err != nil {
+				return fmt.Errorf("parse Agent certificate: %w", err)
+			}
+			intermediates := x509.NewCertPool()
+			for _, der := range rawCertificates[1:] {
+				certificate, err := x509.ParseCertificate(der)
+				if err != nil {
+					return fmt.Errorf("parse Agent intermediate certificate: %w", err)
+				}
+				intermediates.AddCert(certificate)
+			}
+			chains, err := leaf.Verify(x509.VerifyOptions{
+				Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			})
+			if err != nil {
+				return fmt.Errorf("verify Agent certificate chain: %w", err)
+			}
+			if len(chains) == 0 || len(chains[0]) == 0 {
+				return fmt.Errorf("Agent certificate has no verified chain")
+			}
+			return agentrpc.VerifyURI(chains[0][0], agentrpc.AgentURI)
+		},
+	}
+	port := config.Port
+	if port == 0 {
+		port = DefaultAgentPort
+	}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid Agent port %d", port)
+	}
+	return &grpcAgentClient{tlsConfig: tlsConfig, port: port}, nil
+}
+
+func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request capture.Request) (AgentStream, error) {
+	if err := capture.ValidateRequest(request); err != nil {
+		return AgentStream{}, err
+	}
+	if request.SnapLen < 0 || uint64(request.SnapLen) > math.MaxUint32 {
+		return AgentStream{}, fmt.Errorf("snapLen %d exceeds protobuf uint32", request.SnapLen)
+	}
+	if podIP == "" {
+		return AgentStream{}, fmt.Errorf("Agent Pod IP is required")
+	}
+	protoRequest := requestToProto(request)
+	streamContext, cancel := context.WithCancel(ctx)
+	connection, err := grpc.NewClient(
+		net.JoinHostPort(podIP, strconv.Itoa(c.port)),
+		grpc.WithTransportCredentials(credentials.NewTLS(c.tlsConfig.Clone())),
+	)
+	if err != nil {
+		cancel()
+		return AgentStream{}, fmt.Errorf("create Agent connection: %w", err)
+	}
+	rpcStream, err := agentv1.NewAgentClient(connection).Capture(streamContext, protoRequest)
+	if err != nil {
+		cancel()
+		_ = connection.Close()
+		return AgentStream{}, fmt.Errorf("start Agent capture: %w", err)
+	}
+	first, err := rpcStream.Recv()
+	if err != nil {
+		cancel()
+		_ = connection.Close()
+		return AgentStream{}, fmt.Errorf("receive initial Agent Info: %w", err)
+	}
+	if first == nil || first.GetInfo() == nil {
+		cancel()
+		_ = connection.Close()
+		return AgentStream{}, fmt.Errorf("first Agent capture event must be Info")
+	}
+	info := infoFromProto(first.GetInfo())
+	packets := make(chan capture.Packet, 256)
+	stats := make(chan capture.Stats, 16)
+	errorsChannel := make(chan error, 1)
+	go pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel)
+	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel}, nil
+}
+
+func pumpAgentStream(
+	ctx context.Context, cancel context.CancelFunc, connection *grpc.ClientConn,
+	stream grpc.ServerStreamingClient[agentv1.CaptureEvent], request capture.Request,
+	packets chan<- capture.Packet, stats chan<- capture.Stats, errorsChannel chan<- error,
+) {
+	var terminalErr error
+	defer func() {
+		cancel()
+		closeErr := connection.Close()
+		if terminalErr == nil && closeErr != nil && ctx.Err() == nil {
+			terminalErr = fmt.Errorf("close Agent connection: %w", closeErr)
+		}
+		if terminalErr != nil {
+			errorsChannel <- terminalErr
+		}
+		close(packets)
+		close(stats)
+		close(errorsChannel)
+	}()
+	for {
+		event, err := stream.Recv()
+		if err != nil {
+			code := status.Code(err)
+			cancellation := err == io.EOF || code == codes.Canceled || code == codes.DeadlineExceeded
+			if ctx.Err() != nil && cancellation {
+				terminalErr = ctx.Err()
+			} else if err != io.EOF {
+				// A real terminal RPC result is more precise than a concurrent
+				// caller cancellation and must remain visible to reconciliation.
+				terminalErr = fmt.Errorf("receive Agent capture event: %w", err)
+			}
+			return
+		}
+		if event == nil {
+			terminalErr = fmt.Errorf("Agent sent an empty capture event")
+			return
+		}
+		switch payload := event.Payload.(type) {
+		case *agentv1.CaptureEvent_Info:
+			terminalErr = fmt.Errorf("Agent sent duplicate Info")
+			return
+		case *agentv1.CaptureEvent_Batch:
+			if payload.Batch == nil {
+				terminalErr = fmt.Errorf("Agent sent a nil packet batch")
+				return
+			}
+			for _, protoPacket := range payload.Batch.Packets {
+				if protoPacket == nil {
+					terminalErr = fmt.Errorf("Agent sent a nil packet")
+					return
+				}
+				if protoPacket.SessionId != request.SessionID || protoPacket.Generation != request.Generation {
+					terminalErr = fmt.Errorf(
+						"Agent packet identity mismatch: got Session %q generation %d, want %q generation %d",
+						protoPacket.SessionId, protoPacket.Generation, request.SessionID, request.Generation,
+					)
+					return
+				}
+				if protoPacket.LinkType > math.MaxUint16 {
+					terminalErr = fmt.Errorf("Agent packet link type %d exceeds uint16", protoPacket.LinkType)
+					return
+				}
+				packet := capture.Packet{
+					SessionID: protoPacket.SessionId, Generation: protoPacket.Generation, Sequence: protoPacket.Sequence,
+					Timestamp: time.Unix(0, protoPacket.TimestampNs).UTC(), LinkType: uint16(protoPacket.LinkType),
+					Direction: capture.Direction(protoPacket.Direction), OriginalLength: protoPacket.OriginalLength,
+					Data: append([]byte(nil), protoPacket.CapturedBytes...),
+				}
+				select {
+				case packets <- packet:
+				case <-ctx.Done():
+					terminalErr = ctx.Err()
+					return
+				}
+			}
+		case *agentv1.CaptureEvent_Stats:
+			if payload.Stats == nil {
+				terminalErr = fmt.Errorf("Agent sent nil Stats")
+				return
+			}
+			converted := capture.Stats{
+				Received: payload.Stats.Received, Sent: payload.Stats.Sent,
+				RateDropped: payload.Stats.RateDropped, RingBufferDropped: payload.Stats.RingBufferDropped,
+				QueueDropped: payload.Stats.QueueDropped,
+			}
+			select {
+			case stats <- converted:
+			case <-ctx.Done():
+				terminalErr = ctx.Err()
+				return
+			}
+		default:
+			terminalErr = fmt.Errorf("Agent sent an event with no payload")
+			return
+		}
+	}
+}
+
+func requestToProto(request capture.Request) *agentv1.CaptureRequest {
+	return &agentv1.CaptureRequest{
+		SessionId: request.SessionID, Generation: request.Generation, PodUid: request.PodUID,
+		ContainerId: request.ContainerID, Mode: string(request.Mode), Interface: request.Interface,
+		Filter: &agentv1.Filter{
+			Protocols:        append([]string(nil), request.Filter.Protocols...),
+			SourceCidrs:      append([]string(nil), request.Filter.SourceCIDRs...),
+			DestinationCidrs: append([]string(nil), request.Filter.DestinationCIDRs...),
+			SourcePorts:      portRangesToProto(request.Filter.SourcePorts),
+			DestinationPorts: portRangesToProto(request.Filter.DestinationPorts),
+		},
+		BpfFilter: request.BPFFilter, SnapLen: uint32(request.SnapLen),
+		MaxPacketsPerSecond: request.MaxPacketsPerSecond, MaxBytesPerSecond: request.MaxBytesPerSecond,
+		HostNetwork: request.HostNetwork, ConfigurationVersion: request.ConfigurationVersion,
+	}
+}
+
+func portRangesToProto(ranges []capture.PortRange) []*agentv1.PortRange {
+	converted := make([]*agentv1.PortRange, len(ranges))
+	for i, value := range ranges {
+		converted[i] = &agentv1.PortRange{First: uint32(value.First), Last: uint32(value.Last)}
+	}
+	return converted
+}
+
+func infoFromProto(info *agentv1.Info) capture.Info {
+	return capture.Info{
+		Mode: capture.Mode(info.Mode), LinkType: uint16(info.LinkType), HostInterface: info.HostInterface,
+		FallbackReason: info.FallbackReason,
+	}
+}
