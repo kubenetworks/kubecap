@@ -12,7 +12,7 @@
 
 - Set the module path to `github.com/kubenetworks/kubecap`; do not retain `github.com/wencaiwule/kubecap`.
 - Keep `go 1.24.0` and `toolchain go1.24.7`; do not select dependencies requiring Go 1.25 or 1.26.
-- Pin `github.com/cilium/ebpf v0.20.0`, `github.com/ClickHouse/clickhouse-go/v2 v2.40.3`, `google.golang.org/grpc v1.76.0`, and `google.golang.org/protobuf v1.36.10`.
+- Pin `github.com/cilium/ebpf v0.20.0`, `github.com/ClickHouse/clickhouse-go/v2 v2.40.3`, `google.golang.org/grpc v1.76.0`, `google.golang.org/protobuf v1.36.10`, `github.com/testcontainers/testcontainers-go v0.39.0`, `github.com/vishvananda/netlink v1.3.1`, `github.com/gorilla/websocket v1.5.3`, and `helm.sh/helm/v3 v3.18.4`.
 - Agent and Server run only on Linux and support amd64/arm64 images; CLI builds on macOS, Linux, and Windows.
 - eBPF requires Linux 5.8+, BTF, CO-RE, amd64/arm64; generated BPF objects are committed and normal builds do not require Clang.
 - eBPF `snapLen` is 64–2048. `snapLen=0`, values over 2048, non-default interfaces, and non-empty `bpfFilter` use libpcap only in `auto`; explicit `ebpf` rejects them.
@@ -1203,7 +1203,7 @@ func (m *Manager) Close() error
 
 - [ ] **Step 4: Run unit and Linux integration tests**
 
-Run: `go test ./internal/agent/ebpf -v`
+Run: `go get github.com/vishvananda/netlink@v1.3.1 && go test ./internal/agent/ebpf -v`
 Expected: non-Linux tests PASS using the unsupported implementation; privileged Linux integration verifies attach, detach, and stale cleanup.
 
 - [ ] **Step 5: Commit**
@@ -1772,6 +1772,7 @@ func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(tr
 - [ ] **Step 4: Run integration and race tests**
 
 ```bash
+go get github.com/testcontainers/testcontainers-go@v0.39.0
 go test -tags=integration ./internal/storage/clickhouse -v
 go test -race ./internal/storage/clickhouse
 ```
@@ -2196,7 +2197,7 @@ WebSocket upgrades require a valid cookie, allowed Origin, namespace `viewtraffi
 
 - [ ] **Step 4: Run API tests**
 
-Run: `go test -race ./internal/serverapi -v`
+Run: `go get github.com/gorilla/websocket@v1.5.3 && go test -race ./internal/serverapi -v`
 Expected: PASS for login cookie flags, CSRF, policy defaults including explicit `storeRaw=false`, namespace denial, redaction, WebSocket authorization, mixed-link-type 409, and valid PCAP bytes.
 
 - [ ] **Step 5: Commit**
@@ -2443,6 +2444,7 @@ Server/Agent `main` packages propagate errors to nonzero exits and handle SIGINT
 - [ ] **Step 4: Build all targets and render charts**
 
 ```bash
+go get helm.sh/helm/v3@v3.18.4
 go mod tidy
 go list -m github.com/cilium/ebpf github.com/ClickHouse/clickhouse-go/v2 google.golang.org/grpc google.golang.org/protobuf
 go test ./internal/cli ./internal/platformtls ./cmd/...
