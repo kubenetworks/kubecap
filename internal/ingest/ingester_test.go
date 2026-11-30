@@ -1,0 +1,520 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"net"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/kubenetworks/kubecap/internal/capture"
+	"github.com/kubenetworks/kubecap/internal/protocol"
+	"github.com/kubenetworks/kubecap/internal/traffic"
+)
+
+const timeMillisecond = time.Millisecond
+
+type writtenBatch struct {
+	packets  []traffic.PacketRecord
+	raw      []traffic.RawPacket
+	messages []traffic.ProtocolMessage
+}
+
+type recordingWriter struct {
+	mu          sync.Mutex
+	batches     []writtenBatch
+	err         error
+	beforeWrite func()
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	written     chan struct{}
+}
+
+func (w *recordingWriter) WriteBatch(_ context.Context, packets []traffic.PacketRecord, raw []traffic.RawPacket, messages []traffic.ProtocolMessage) error {
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+	}
+	if w.started != nil {
+		w.startOnce.Do(func() { close(w.started) })
+		<-w.release
+	}
+	batch := writtenBatch{
+		packets:  append([]traffic.PacketRecord(nil), packets...),
+		raw:      append([]traffic.RawPacket(nil), raw...),
+		messages: append([]traffic.ProtocolMessage(nil), messages...),
+	}
+	w.mu.Lock()
+	w.batches = append(w.batches, batch)
+	w.mu.Unlock()
+	if w.written != nil {
+		select {
+		case w.written <- struct{}{}:
+		default:
+		}
+	}
+	return w.err
+}
+
+func (w *recordingWriter) snapshot() []writtenBatch {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]writtenBatch(nil), w.batches...)
+}
+
+func TestPublishAfterWrite(t *testing.T) {
+	h := NewHub(1)
+	packets, cancel := h.Subscribe("s", 1)
+	defer cancel()
+	w := &recordingWriter{beforeWrite: func() {
+		select {
+		case event := <-packets:
+			t.Fatalf("published before persistence returned: %#v", event)
+		default:
+		}
+	}}
+	i := NewIngester(w, h, Config{QueueSize: 1, BatchSize: 1, BatchInterval: timeMillisecond})
+	input := make(chan capture.Packet, 1)
+	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	close(input)
+
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
+		t.Fatal(err)
+	}
+	batches := w.snapshot()
+	if len(batches) != 1 || len(batches[0].packets) != 1 || len(batches[0].raw) != 1 {
+		t.Fatalf("written batches = %#v", batches)
+	}
+	if len(batches[0].packets[0].ApplicationPayload) != 0 {
+		t.Fatal("transient application payload was retained for persistence")
+	}
+	event := receiveLiveEvent(t, packets)
+	if event.Packet == nil || event.Packet.Key.Sequence != 1 {
+		t.Fatalf("published event = %#v", event)
+	}
+	if len(event.Packet.ApplicationPayload) != 0 {
+		t.Fatal("transient application payload was published")
+	}
+}
+
+func TestPersistenceFailureDoesNotPublish(t *testing.T) {
+	writeError := errors.New("storage unavailable")
+	w := &recordingWriter{err: writeError}
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 1)
+	defer cancel()
+	i := NewIngester(w, h, Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	input := make(chan capture.Packet, 1)
+	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	close(input)
+
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); !errors.Is(err, writeError) {
+		t.Fatalf("RunSession error = %v, want %v", err, writeError)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("failed batch was published: %#v", event)
+	default:
+	}
+	if stats := i.Stats(); stats.Persisted != 0 || stats.Published != 0 {
+		t.Fatalf("failed write counters = %#v", stats)
+	}
+}
+
+func TestInputCloseDrainsCompleteAndPartialBatches(t *testing.T) {
+	w := &recordingWriter{}
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 8)
+	defer cancel()
+	i := NewIngester(w, h, Config{QueueSize: 8, BatchSize: 2, BatchInterval: time.Hour})
+	input := make(chan capture.Packet, 5)
+	for sequence := uint64(1); sequence <= 5; sequence++ {
+		input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: sequence, LinkType: 1, Data: minimalEthernetFrame()}
+	}
+	close(input)
+
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
+		t.Fatal(err)
+	}
+	batches := w.snapshot()
+	if len(batches) != 3 {
+		t.Fatalf("batch count = %d, want 3", len(batches))
+	}
+	for index, want := range []int{2, 2, 1} {
+		if got := len(batches[index].packets); got != want {
+			t.Errorf("batch %d packets = %d, want %d", index, got, want)
+		}
+		if got := len(batches[index].raw); got != want {
+			t.Errorf("batch %d raw packets = %d, want %d", index, got, want)
+		}
+	}
+	for sequence := uint64(1); sequence <= 5; sequence++ {
+		if event := receiveLiveEvent(t, events); event.Packet == nil || event.Packet.Key.Sequence != sequence {
+			t.Fatalf("event %d = %#v", sequence, event)
+		}
+	}
+	stats := i.Stats()
+	if stats.Received != 5 || stats.Persisted != 5 || stats.Published != 5 || stats.QueueDropped != 0 {
+		t.Fatalf("stats = %#v", stats)
+	}
+}
+
+func TestBatchIntervalFlushesWhileInputRemainsOpen(t *testing.T) {
+	w := &recordingWriter{written: make(chan struct{}, 1)}
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 1)
+	defer cancel()
+	i := NewIngester(w, h, Config{QueueSize: 2, BatchSize: 10, BatchInterval: 10 * timeMillisecond})
+	input := make(chan capture.Packet, 1)
+	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	done := make(chan error, 1)
+	go func() { done <- i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input) }()
+
+	select {
+	case <-w.written:
+	case <-time.After(2 * time.Second):
+		t.Fatal("partial batch was not flushed at the configured interval")
+	}
+	if event := receiveLiveEvent(t, events); event.Packet == nil {
+		t.Fatalf("interval event = %#v", event)
+	}
+	close(input)
+	if err := waitRunSession(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBoundedQueueDropsAndCountsOverflow(t *testing.T) {
+	w := &recordingWriter{started: make(chan struct{}), release: make(chan struct{})}
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 4)
+	defer cancel()
+	i := NewIngester(w, h, Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	input := make(chan capture.Packet)
+	done := make(chan error, 1)
+	go func() { done <- i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input) }()
+
+	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first batch did not reach blocking writer")
+	}
+	for sequence := uint64(2); sequence <= 4; sequence++ {
+		input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: sequence, LinkType: 1, Data: minimalEthernetFrame()}
+	}
+	close(input)
+	waitForStats(t, i, Stats{Received: 4, QueueDropped: 2})
+	close(w.release)
+	if err := waitRunSession(t, done); err != nil {
+		t.Fatal(err)
+	}
+
+	stats := i.Stats()
+	if stats.Received != 4 || stats.QueueDropped != 2 || stats.Persisted != 2 || stats.Published != 2 {
+		t.Fatalf("stats = %#v", stats)
+	}
+	for _, sequence := range []uint64{1, 2} {
+		if event := receiveLiveEvent(t, events); event.Packet == nil || event.Packet.Key.Sequence != sequence {
+			t.Fatalf("retained event = %#v, want sequence %d", event, sequence)
+		}
+	}
+}
+
+func TestContextCancellationReturnsWithOpenInput(t *testing.T) {
+	i := NewIngester(&recordingWriter{}, NewHub(1), Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	input := make(chan capture.Packet)
+	done := make(chan error, 1)
+	go func() { done <- i.RunSession(ctx, traffic.SessionMetadata{SessionID: "s"}, input) }()
+	cancel()
+	if err := waitRunSession(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSession error = %v, want context cancellation", err)
+	}
+}
+
+func TestWriterErrorStopsPumpWithOpenInput(t *testing.T) {
+	writeError := errors.New("write failed")
+	i := NewIngester(&recordingWriter{err: writeError}, NewHub(1), Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	input := make(chan capture.Packet)
+	done := make(chan error, 1)
+	go func() { done <- i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input) }()
+	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	if err := waitRunSession(t, done); !errors.Is(err, writeError) {
+		t.Fatalf("RunSession error = %v, want write failure", err)
+	}
+}
+
+func TestConnectionTrackerUsesSYNThenStableCanonicalIdentity(t *testing.T) {
+	tracker := newConnectionTracker()
+	syn := testTransportRecord("10.0.0.2", "10.0.0.1", 50000, 80, "TCP")
+	syn.SYN = true
+	connectionID, direction, ok := tracker.connectionFor(syn)
+	if !ok || direction != protocol.DirectionClientToServer {
+		t.Fatalf("SYN direction = %v, ok=%v", direction, ok)
+	}
+	response := testTransportRecord("10.0.0.1", "10.0.0.2", 80, 50000, "TCP")
+	responseID, responseDirection, ok := tracker.connectionFor(response)
+	if !ok || responseID != connectionID || responseDirection != protocol.DirectionServerToClient {
+		t.Fatalf("response identity=%d/%d direction=%v ok=%v", responseID, connectionID, responseDirection, ok)
+	}
+
+	midstream := newConnectionTracker()
+	high := testTransportRecord("10.0.0.2", "10.0.0.1", 50001, 80, "TCP")
+	_, highDirection, _ := midstream.connectionFor(high)
+	low := testTransportRecord("10.0.0.1", "10.0.0.2", 80, 50001, "TCP")
+	lowID, lowDirection, _ := midstream.connectionFor(low)
+	highID, repeatedHighDirection, _ := midstream.connectionFor(high)
+	if highID != lowID || highDirection != protocol.DirectionServerToClient || repeatedHighDirection != protocol.DirectionServerToClient || lowDirection != protocol.DirectionClientToServer {
+		t.Fatalf("canonical identity/directions are unstable: high=%d/%v low=%d/%v repeat=%d/%v", highID, highDirection, lowID, lowDirection, highID, repeatedHighDirection)
+	}
+
+	udp := testTransportRecord("10.0.0.2", "10.0.0.1", 50000, 80, "UDP")
+	udpID, _, ok := tracker.connectionFor(udp)
+	if !ok || udpID == connectionID {
+		t.Fatalf("transport was not included in connection identity: TCP=%d UDP=%d ok=%v", connectionID, udpID, ok)
+	}
+}
+
+func TestConnectionTrackerDoesNotRetainStatelessOrUndetectedTraffic(t *testing.T) {
+	tracker := newConnectionTracker()
+	for port := uint16(10000); port < 10100; port++ {
+		midstream := testTransportRecord("10.0.0.2", "10.0.0.1", port, 80, "TCP")
+		tracker.connectionFor(midstream)
+		udp := testTransportRecord("10.0.0.2", "10.0.0.1", port, 53, "UDP")
+		tracker.connectionFor(udp)
+	}
+	if got := len(tracker.connections); got != 0 {
+		t.Fatalf("stateless midstream/UDP traffic retained %d connection entries", got)
+	}
+}
+
+func TestConnectionTrackerBoundsAndReleasesSYNState(t *testing.T) {
+	tracker := newConnectionTracker()
+	tracker.maxConnections = 1
+	first := testTransportRecord("10.0.0.1", "10.0.0.2", 40000, 80, "TCP")
+	first.SYN = true
+	tracker.connectionFor(first)
+	second := testTransportRecord("10.0.0.1", "10.0.0.2", 40001, 80, "TCP")
+	second.SYN = true
+	tracker.connectionFor(second)
+	if got := len(tracker.connections); got != 1 {
+		t.Fatalf("connection entries = %d, want configured maximum 1", got)
+	}
+
+	firstFIN := first
+	firstFIN.SYN = false
+	firstFIN.FIN = true
+	tracker.connectionFor(firstFIN)
+	if got := len(tracker.connections); got != 1 {
+		t.Fatal("one-sided FIN removed connection before the peer closed")
+	}
+	secondFIN := testTransportRecord("10.0.0.2", "10.0.0.1", 80, 40000, "TCP")
+	secondFIN.FIN = true
+	tracker.connectionFor(secondFIN)
+	if got := len(tracker.connections); got != 0 {
+		t.Fatal("two-sided FIN retained connection orientation")
+	}
+
+	tracker.connectionFor(first)
+	firstRST := first
+	firstRST.SYN = false
+	firstRST.RST = true
+	tracker.connectionFor(firstRST)
+	if got := len(tracker.connections); got != 0 {
+		t.Fatal("RST retained connection orientation")
+	}
+}
+
+func TestRunSessionParsesBidirectionalHTTPWithoutSYN(t *testing.T) {
+	w := &recordingWriter{}
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 4, BatchSize: 1, BatchInterval: time.Hour})
+	request := []byte("GET /orders?token=secret HTTP/1.1\r\nHost: shop.example\r\n\r\n")
+	response := []byte("HTTP/1.1 204 No Content\r\n\r\n")
+	input := make(chan capture.Packet, 2)
+	input <- tcpCapturePacket(t, "s", 10, "10.0.0.2", "10.0.0.1", 50000, 80, 100, false, false, false, request, capture.DirectionEgress)
+	input <- tcpCapturePacket(t, "s", 11, "10.0.0.1", "10.0.0.2", 80, 50000, 900, false, false, false, response, capture.DirectionIngress)
+	close(input)
+
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
+		t.Fatal(err)
+	}
+	var messages []traffic.ProtocolMessage
+	for _, batch := range w.snapshot() {
+		if len(batch.packets) != 1 || len(batch.packets[0].ApplicationPayload) != 0 {
+			t.Fatalf("packet persistence retained transient payload: %#v", batch.packets)
+		}
+		messages = append(messages, batch.messages...)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("protocol messages = %#v", messages)
+	}
+	if messages[0].FlowID != messages[1].FlowID {
+		t.Fatalf("bidirectional flow IDs differ: %d != %d", messages[0].FlowID, messages[1].FlowID)
+	}
+	if messages[0].Protocol != "HTTP/1.1" || messages[0].Method != "GET" || messages[0].Target != "/orders?token=secret" || messages[0].Direction != "egress" {
+		t.Fatalf("request message = %#v", messages[0])
+	}
+	if messages[1].HTTPStatus == nil || *messages[1].HTTPStatus != 204 || messages[1].Direction != "ingress" {
+		t.Fatalf("response message = %#v", messages[1])
+	}
+	if messages[1].RequestMessageSequence == nil || *messages[1].RequestMessageSequence != messages[0].MessageSequence {
+		t.Fatalf("response correlation = %#v, request ID %d", messages[1].RequestMessageSequence, messages[0].MessageSequence)
+	}
+	if !reflect.DeepEqual(messages[0].PacketSequences, []uint64{10}) || !reflect.DeepEqual(messages[1].PacketSequences, []uint64{11}) {
+		t.Fatalf("packet associations = %v and %v", messages[0].PacketSequences, messages[1].PacketSequences)
+	}
+}
+
+func TestRunSessionParsesUDPDNSDatagram(t *testing.T) {
+	w := &recordingWriter{}
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	input := make(chan capture.Packet, 1)
+	input <- udpDNSCapturePacket(t, 20)
+	close(input)
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
+		t.Fatal(err)
+	}
+	batches := w.snapshot()
+	if len(batches) != 1 || len(batches[0].messages) != 1 {
+		t.Fatalf("DNS batches = %#v", batches)
+	}
+	message := batches[0].messages[0]
+	if message.Protocol != "DNS" || message.DNSQuery != "api.example.test" || message.DNSType != "A" || message.DNSResponseCode != "NOERROR" {
+		t.Fatalf("DNS message = %#v", message)
+	}
+	if !reflect.DeepEqual(message.PacketSequences, []uint64{20}) {
+		t.Fatalf("DNS packet associations = %v", message.PacketSequences)
+	}
+}
+
+func TestIngesterConcurrentSessions(t *testing.T) {
+	const sessions = 8
+	const packetsPerSession = 20
+	w := &recordingWriter{}
+	h := NewHub(sessions)
+	i := NewIngester(w, h, Config{QueueSize: packetsPerSession, BatchSize: 3, BatchInterval: timeMillisecond})
+	var wait sync.WaitGroup
+	for session := 0; session < sessions; session++ {
+		sessionID := string(rune('a' + session))
+		events, cancel := h.Subscribe(sessionID, packetsPerSession)
+		input := make(chan capture.Packet, packetsPerSession)
+		for sequence := 1; sequence <= packetsPerSession; sequence++ {
+			input <- capture.Packet{SessionID: sessionID, Generation: 1, Sequence: uint64(sequence), LinkType: 1, Data: minimalEthernetFrame()}
+		}
+		close(input)
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: sessionID}, input); err != nil {
+				t.Errorf("session %s: %v", sessionID, err)
+			}
+		}()
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			defer cancel()
+			for sequence := 1; sequence <= packetsPerSession; sequence++ {
+				event := receiveLiveEvent(t, events)
+				if event.Gap != nil || event.Packet == nil || event.Packet.Key.Sequence != uint64(sequence) {
+					t.Errorf("session %s event %d = %#v", sessionID, sequence, event)
+					return
+				}
+			}
+		}()
+	}
+	wait.Wait()
+	stats := i.Stats()
+	if stats.Received != sessions*packetsPerSession || stats.Persisted != sessions*packetsPerSession || stats.Published != sessions*packetsPerSession || stats.QueueDropped != 0 {
+		t.Fatalf("concurrent stats = %#v", stats)
+	}
+}
+
+func testTransportRecord(srcIP, dstIP string, srcPort, dstPort uint16, transport string) traffic.PacketRecord {
+	return traffic.PacketRecord{SrcIP: srcIP, DstIP: dstIP, SrcPort: &srcPort, DstPort: &dstPort, TransportProtocol: transport}
+}
+
+func waitRunSession(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunSession did not return")
+		return nil
+	}
+}
+
+func waitForStats(t *testing.T, ingester *Ingester, want Stats) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := ingester.Stats()
+		if got.Received == want.Received && got.QueueDropped == want.QueueDropped {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stats = %#v, want received=%d dropped=%d", got, want.Received, want.QueueDropped)
+		}
+		time.Sleep(timeMillisecond)
+	}
+}
+
+func minimalEthernetFrame() []byte {
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IP{10, 0, 0, 1}, DstIP: net.IP{10, 0, 0, 2}}
+	tcp := &layers.TCP{SrcPort: 12345, DstPort: 80, SYN: true, Window: 65535}
+	if err := tcp.SetNetworkLayerForChecksum(ip); err != nil {
+		panic(err)
+	}
+	eth := &layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
+	data, err := serializeTestLayers(eth, ip, tcp)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func tcpCapturePacket(t *testing.T, sessionID string, sequence uint64, srcIP, dstIP string, srcPort, dstPort uint16, tcpSequence uint32, syn, ack, fin bool, payload []byte, direction capture.Direction) capture.Packet {
+	t.Helper()
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.ParseIP(srcIP), DstIP: net.ParseIP(dstIP)}
+	tcp := &layers.TCP{SrcPort: layers.TCPPort(srcPort), DstPort: layers.TCPPort(dstPort), Seq: tcpSequence, SYN: syn, ACK: ack, FIN: fin, Window: 65535}
+	if err := tcp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	eth := &layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
+	values := []gopacket.SerializableLayer{eth, ip, tcp}
+	if len(payload) > 0 {
+		values = append(values, gopacket.Payload(payload))
+	}
+	data, err := serializeTestLayers(values...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return capture.Packet{SessionID: sessionID, Generation: 1, Sequence: sequence, Timestamp: time.Unix(100, int64(sequence)).UTC(), LinkType: 1, Direction: direction, OriginalLength: uint32(len(data)), Data: data}
+}
+
+func udpDNSCapturePacket(t *testing.T, sequence uint64) capture.Packet {
+	t.Helper()
+	query := &layers.DNS{ID: 0x1234, RD: true, Questions: []layers.DNSQuestion{{Name: []byte("api.example.test"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}}}
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IP{10, 0, 0, 1}, DstIP: net.IP{8, 8, 8, 8}}
+	udp := &layers.UDP{SrcPort: 53000, DstPort: 53}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	eth := &layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
+	data, err := serializeTestLayers(eth, ip, udp, query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return capture.Packet{SessionID: "s", Generation: 1, Sequence: sequence, Timestamp: time.Unix(100, 0).UTC(), LinkType: 1, Direction: capture.DirectionEgress, OriginalLength: uint32(len(data)), Data: data}
+}
+
+func serializeTestLayers(values ...gopacket.SerializableLayer) ([]byte, error) {
+	buffer := gopacket.NewSerializeBuffer()
+	err := gopacket.SerializeLayers(buffer, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, values...)
+	return append([]byte(nil), buffer.Bytes()...), err
+}

@@ -204,7 +204,10 @@ func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, p
 
 func (p *httpMessageParser) parseHeader(r *Reassembler, flow *flowState, state *httpMessageState) error {
 	header := state.header
-	isResponse := p.responses || (p.legacy && bytes.HasPrefix(header, []byte("HTTP/")))
+	// Without an observed handshake, canonical endpoint ordering can label the
+	// actual client as either stream direction. Detect response framing from the
+	// start line rather than guessing request/response roles from that label.
+	isResponse := bytes.HasPrefix(header, []byte("HTTP/"))
 	reader := bufio.NewReader(bytes.NewReader(header))
 	if isResponse {
 		var hint *http.Request

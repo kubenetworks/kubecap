@@ -1,0 +1,116 @@
+package ingest
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kubenetworks/kubecap/internal/traffic"
+)
+
+func TestHubRoutesBySessionAndUnsubscribeCloses(t *testing.T) {
+	h := NewHub(2)
+	events, cancel := h.Subscribe("session-a", 2)
+	other, cancelOther := h.Subscribe("session-b", 2)
+	defer cancelOther()
+
+	h.Publish(testLivePacket("session-a", 1))
+	event := receiveLiveEvent(t, events)
+	if event.Packet == nil || event.Packet.Key.Sequence != 1 || event.Gap != nil {
+		t.Fatalf("event = %#v", event)
+	}
+	select {
+	case event := <-other:
+		t.Fatalf("packet crossed session boundary: %#v", event)
+	default:
+	}
+
+	cancel()
+	cancel()
+	if _, ok := <-events; ok {
+		t.Fatal("unsubscribed channel remains open")
+	}
+	h.Publish(testLivePacket("session-a", 2))
+}
+
+func TestHubSlowSubscriberReceivesLatestGap(t *testing.T) {
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 1)
+	defer cancel()
+
+	h.Publish(testLivePacket("s", 1))
+	h.Publish(testLivePacket("s", 2))
+	h.Publish(testLivePacket("s", 3))
+
+	event := receiveLiveEvent(t, events)
+	if event.Packet != nil || event.Gap == nil {
+		t.Fatalf("slow subscriber event = %#v, want gap", event)
+	}
+	if event.Gap.SessionID != "s" || event.Gap.LastSequence != 3 {
+		t.Fatalf("gap = %#v, want session s through sequence 3", event.Gap)
+	}
+
+	h.Publish(testLivePacket("s", 4))
+	if event := receiveLiveEvent(t, events); event.Packet == nil || event.Packet.Key.Sequence != 4 {
+		t.Fatalf("subscriber did not resume after gap: %#v", event)
+	}
+}
+
+func TestHubBoundsClientRegistrations(t *testing.T) {
+	h := NewHub(1)
+	_, cancelFirst := h.Subscribe("first", 1)
+	rejected, cancelRejected := h.Subscribe("second", 1)
+	defer cancelRejected()
+	if _, ok := <-rejected; ok {
+		t.Fatal("registration above maxClients was accepted")
+	}
+
+	cancelFirst()
+	events, cancelThird := h.Subscribe("third", 1)
+	defer cancelThird()
+	h.Publish(testLivePacket("third", 1))
+	if event := receiveLiveEvent(t, events); event.Packet == nil {
+		t.Fatalf("slot was not released by unsubscribe: %#v", event)
+	}
+}
+
+func TestHubConcurrentPublishSubscribeAndUnsubscribe(t *testing.T) {
+	h := NewHub(32)
+	var wait sync.WaitGroup
+	for client := 0; client < 16; client++ {
+		events, cancel := h.Subscribe("s", 1)
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for range events {
+			}
+		}()
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			cancel()
+		}()
+	}
+	for sequence := uint64(1); sequence <= 1000; sequence++ {
+		h.Publish(testLivePacket("s", sequence))
+	}
+	wait.Wait()
+}
+
+func testLivePacket(sessionID string, sequence uint64) traffic.PacketRecord {
+	return traffic.PacketRecord{Key: traffic.PacketKey{SessionID: sessionID, Generation: 1, Sequence: sequence}}
+}
+
+func receiveLiveEvent(t *testing.T, events <-chan traffic.LiveEvent) traffic.LiveEvent {
+	t.Helper()
+	select {
+	case event, ok := <-events:
+		if !ok {
+			t.Fatal("event channel closed unexpectedly")
+		}
+		return event
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live event")
+		return traffic.LiveEvent{}
+	}
+}
