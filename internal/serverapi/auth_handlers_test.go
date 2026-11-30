@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -67,13 +66,27 @@ type fakeStore struct {
 	coverageCalls int
 	streamCalls   int
 	pingErr       error
+	rawErr        error
 }
 
 func (s *fakeStore) QueryPackets(_ context.Context, filter clickhouse.PacketFilter) ([]traffic.PacketRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.packetFilter = filter
-	return append([]traffic.PacketRecord(nil), s.packets...), nil
+	packets := append([]traffic.PacketRecord(nil), s.packets...)
+	if filter.Summary != "" {
+		matching := packets[:0]
+		for _, packet := range packets {
+			if strings.Contains(strings.ToLower(packet.Summary), strings.ToLower(filter.Summary)) {
+				matching = append(matching, packet)
+			}
+		}
+		packets = matching
+	}
+	if filter.Limit > 0 && len(packets) > filter.Limit {
+		packets = packets[:filter.Limit]
+	}
+	return packets, nil
 }
 
 func (s *fakeStore) QueryMessages(_ context.Context, filter MessageFilter) ([]traffic.ProtocolMessage, error) {
@@ -86,13 +99,16 @@ func (s *fakeStore) QueryMessages(_ context.Context, filter MessageFilter) ([]tr
 func (s *fakeStore) ReadRawPacket(_ context.Context, key traffic.PacketKey) (traffic.RawPacket, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rawErr != nil {
+		return traffic.RawPacket{}, s.rawErr
+	}
 	for _, packet := range s.raw {
 		if packet.Key == key {
 			packet.Data = append([]byte(nil), packet.Data...)
 			return packet, nil
 		}
 	}
-	return traffic.RawPacket{}, fmt.Errorf("raw packet not found")
+	return traffic.RawPacket{}, clickhouse.ErrRawPacketNotFound
 }
 
 func (s *fakeStore) ExportCoverage(_ context.Context, filter clickhouse.PacketFilter) (ExportCoverage, error) {

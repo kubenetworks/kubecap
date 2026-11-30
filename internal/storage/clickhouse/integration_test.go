@@ -122,6 +122,143 @@ func TestProtocolMessageBatch(t *testing.T) {
 	}
 }
 
+func TestProtocolMessageCanonicalOrderBreaksEveryColumnTie(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+	if err := store.conn.Exec(ctx, "SYSTEM STOP MERGES"); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionID := "6a1432c2-63f2-4f53-9db0-54ed29f59084"
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	packets := make([]traffic.PacketRecord, 0, 2)
+	for sequence := uint64(1); sequence <= 2; sequence++ {
+		packets = append(packets, traffic.PacketRecord{
+			Key:      traffic.PacketKey{SessionID: sessionID, Generation: 4, Sequence: sequence},
+			Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop"}, Timestamp: base,
+		})
+	}
+	requestSequence := uint64(1)
+	status := uint16(100)
+	tests := []struct {
+		name    string
+		promote func(*traffic.ProtocolMessage)
+	}{
+		{name: "message timestamp", promote: func(m *traffic.ProtocolMessage) { m.Timestamp = m.Timestamp.Add(time.Second) }},
+		{name: "packet sequence", promote: func(m *traffic.ProtocolMessage) { m.Key.Sequence = 2 }},
+		{name: "protocol", promote: func(m *traffic.ProtocolMessage) { m.Protocol = "HTTP/2" }},
+		{name: "direction", promote: func(m *traffic.ProtocolMessage) { m.Direction = "ingress" }},
+		{name: "request sequence", promote: func(m *traffic.ProtocolMessage) { value := uint64(2); m.RequestMessageSequence = &value }},
+		{name: "method", promote: func(m *traffic.ProtocolMessage) { m.Method = "POST" }},
+		{name: "target", promote: func(m *traffic.ProtocolMessage) { m.Target = "/z" }},
+		{name: "HTTP status", promote: func(m *traffic.ProtocolMessage) { value := uint16(200); m.HTTPStatus = &value }},
+		{name: "DNS query", promote: func(m *traffic.ProtocolMessage) { m.DNSQuery = "z.example" }},
+		{name: "DNS type", promote: func(m *traffic.ProtocolMessage) { m.DNSType = "AAAA" }},
+		{name: "DNS response", promote: func(m *traffic.ProtocolMessage) { m.DNSResponseCode = "NXDOMAIN" }},
+		{name: "latency", promote: func(m *traffic.ProtocolMessage) { m.Latency = 20 * time.Nanosecond }},
+		{name: "details", promote: func(m *traffic.ProtocolMessage) { m.DetailsJSON = `{"value":"z"}` }},
+		{name: "packet sequences", promote: func(m *traffic.ProtocolMessage) { m.PacketSequences = []uint64{9} }},
+	}
+	messages := make([]traffic.ProtocolMessage, 0, len(tests)*4)
+	want := make(map[uint64]traffic.ProtocolMessage, len(tests)*2)
+	for index, test := range tests {
+		for reverse := 0; reverse < 2; reverse++ {
+			flowID := uint64(100 + index*2 + reverse)
+			low := traffic.ProtocolMessage{
+				Key:       traffic.PacketKey{SessionID: sessionID, Generation: 4, Sequence: 1},
+				Timestamp: base, FlowID: flowID, MessageSequence: 1, Protocol: "HTTP/1.1", Direction: "egress",
+				RequestMessageSequence: &requestSequence, Method: "GET", Target: "/", HTTPStatus: &status,
+				DNSQuery: "a.example", DNSType: "A", DNSResponseCode: "NOERROR", Latency: 10 * time.Nanosecond,
+				DetailsJSON: `{"value":"a"}`, PacketSequences: []uint64{1},
+			}
+			high := low
+			test.promote(&high)
+			if reverse == 0 {
+				messages = append(messages, low, high)
+			} else {
+				messages = append(messages, high, low)
+			}
+			want[flowID] = high
+		}
+	}
+	if err := store.WriteBatch(ctx, packets, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range messages {
+		if err := store.WriteBatch(ctx, nil, nil, []traffic.ProtocolMessage{message}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.QueryMessages(ctx, MessageFilter{Namespace: "shop", SessionID: sessionID, Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("canonical messages=%d, want %d: %#v", len(got), len(want), got)
+	}
+	for _, message := range got {
+		if expected := want[message.FlowID]; !reflect.DeepEqual(message, expected) {
+			t.Errorf("flow %d canonical winner:\n got: %#v\nwant: %#v", message.FlowID, message, expected)
+		}
+	}
+}
+
+func TestProtocolMessageFiltersSelectVersionsBeforeCanonicalRanking(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+	if err := store.conn.Exec(ctx, "SYSTEM STOP MERGES"); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionID := "f515d67b-e29a-43b1-96eb-19cb0b6716ee"
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	packets := []traffic.PacketRecord{
+		{Key: traffic.PacketKey{SessionID: sessionID, Generation: 8, Sequence: 1}, Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop"}, Timestamp: base.Add(10 * time.Second)},
+		{Key: traffic.PacketKey{SessionID: sessionID, Generation: 8, Sequence: 2}, Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "other"}, Timestamp: base.Add(10 * time.Second)},
+	}
+	message := func(flowID, sequence uint64, at time.Time, protocol string) traffic.ProtocolMessage {
+		return traffic.ProtocolMessage{
+			Key:       traffic.PacketKey{SessionID: sessionID, Generation: 8, Sequence: sequence},
+			Timestamp: at, FlowID: flowID, MessageSequence: 1, Protocol: protocol,
+			Method: "GET", Target: "/", DetailsJSON: `{"version":true}`, PacketSequences: []uint64{},
+		}
+	}
+	protocolMatch := message(201, 1, base.Add(10*time.Second), "DNS")
+	protocolNewer := message(201, 1, base.Add(20*time.Second), "HTTP/1.1")
+	timeMatch := message(202, 1, base.Add(10*time.Second), "HTTP/1.1")
+	timeNewer := message(202, 1, base.Add(40*time.Second), "HTTP/1.1")
+	namespaceMatch := message(203, 1, base.Add(10*time.Second), "HTTP/1.1")
+	namespaceNewer := message(203, 2, base.Add(20*time.Second), "HTTP/1.1")
+	if err := store.WriteBatch(ctx, packets, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range []traffic.ProtocolMessage{
+		protocolNewer, protocolMatch, timeNewer, timeMatch, namespaceNewer, namespaceMatch,
+	} {
+		if err := store.WriteBatch(ctx, nil, nil, []traffic.ProtocolMessage{message}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	protocolFlow := uint64(201)
+	got, err := store.QueryMessages(ctx, MessageFilter{Namespace: "shop", SessionID: sessionID, FlowID: &protocolFlow, Protocol: "DNS"})
+	if err != nil || !reflect.DeepEqual(got, []traffic.ProtocolMessage{protocolMatch}) {
+		t.Errorf("protocol-selective canonical query=%#v err=%v, want %#v", got, err, protocolMatch)
+	}
+	timeFlow := uint64(202)
+	got, err = store.QueryMessages(ctx, MessageFilter{Namespace: "shop", SessionID: sessionID, FlowID: &timeFlow, From: base, To: base.Add(30 * time.Second)})
+	if err != nil || !reflect.DeepEqual(got, []traffic.ProtocolMessage{timeMatch}) {
+		t.Errorf("time-selective canonical query=%#v err=%v, want %#v", got, err, timeMatch)
+	}
+	namespaceFlow := uint64(203)
+	got, err = store.QueryMessages(ctx, MessageFilter{Namespace: "shop", SessionID: sessionID, FlowID: &namespaceFlow})
+	if err != nil || !reflect.DeepEqual(got, []traffic.ProtocolMessage{namespaceMatch}) {
+		t.Errorf("namespace-selective canonical query=%#v err=%v, want %#v", got, err, namespaceMatch)
+	}
+}
+
 func TestPacketFiltersAndCursor(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
@@ -245,6 +382,34 @@ func TestPacketFiltersAndCursor(t *testing.T) {
 	}
 }
 
+func TestPacketSummaryFilterPrecedesCanonicalLimitAndCursor(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	sessionID := "9d5964ef-b9ca-4f4c-8cb4-c17e58319a17"
+	generation := uint64(1)
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	records := []traffic.PacketRecord{
+		{Key: traffic.PacketKey{SessionID: sessionID, Generation: generation, Sequence: 1}, Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop"}, Timestamp: base, Summary: "unrelated first row"},
+		{Key: traffic.PacketKey{SessionID: sessionID, Generation: generation, Sequence: 2}, Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop"}, Timestamp: base.Add(time.Second), Summary: "later row contains Needle"},
+		{Key: traffic.PacketKey{SessionID: sessionID, Generation: generation, Sequence: 3}, Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop"}, Timestamp: base.Add(2 * time.Second), Summary: "another needle"},
+	}
+	if err := store.WriteBatch(ctx, records, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	filter := PacketFilter{Namespace: "shop", SessionID: sessionID, Generation: &generation, Summary: "needle", Limit: 1}
+	first, err := store.QueryPackets(ctx, filter)
+	if err != nil || len(first) != 1 || first[0].Key.Sequence != 2 {
+		t.Fatalf("summary-filtered first page=%#v err=%v", first, err)
+	}
+	filter.Cursor = &PacketCursor{EventTime: first[0].Timestamp, SessionID: sessionID, Generation: generation, Sequence: 2}
+	second, err := store.QueryPackets(ctx, filter)
+	if err != nil || len(second) != 1 || second[0].Key.Sequence != 3 {
+		t.Fatalf("summary-filtered cursor page=%#v err=%v", second, err)
+	}
+}
+
 func TestCanonicalDedupAcrossPartitionsAndPages(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
@@ -325,7 +490,7 @@ func TestCanonicalDedupAcrossPartitionsAndPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(one.Data, []byte{9}) {
+	if !reflect.DeepEqual(one.Data, []byte{9}) || one.OriginalLength != current.OriginalLength {
 		t.Fatalf("canonical single raw packet = %#v", one)
 	}
 }
@@ -448,8 +613,11 @@ func TestExportCoverageAndRawStream(t *testing.T) {
 	}); !errors.Is(err, stop) || calls != 1 {
 		t.Fatalf("callback error = %v, calls = %d", err, calls)
 	}
-	if _, err := store.ReadRawPacket(ctx, packets[1].Key); err == nil {
-		t.Fatal("missing raw packet returned no error")
+	if _, err := store.ReadRawPacket(ctx, packets[1].Key); !errors.Is(err, ErrRawPacketNotFound) {
+		t.Fatalf("missing raw packet error=%v, want ErrRawPacketNotFound", err)
+	}
+	if _, err := store.ReadRawPacket(ctx, extraRaw.Key); !errors.Is(err, ErrRawPacketNotFound) {
+		t.Fatalf("orphan raw packet error=%v, want ErrRawPacketNotFound", err)
 	}
 }
 

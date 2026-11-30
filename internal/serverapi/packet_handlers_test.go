@@ -3,6 +3,7 @@ package serverapi
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -54,6 +55,32 @@ func TestPacketQueriesApplyAuthorizedNamespaceFiltersAndDefaults(t *testing.T) {
 	filter = at.store.packetFilter
 	if filter.Limit != 200 || filter.From.IsZero() || filter.To.IsZero() || filter.To.Sub(filter.From) != 15*time.Minute {
 		t.Fatalf("default query window/limit incorrect: %#v", filter)
+	}
+}
+
+func TestPacketSummaryFilterRunsBeforeStoreLimit(t *testing.T) {
+	at := newAPITest(t)
+	at.store.packets = []traffic.PacketRecord{
+		{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 1}, Metadata: traffic.SessionMetadata{Namespace: "shop"}, Summary: "unrelated first row"},
+		{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 2}, Metadata: traffic.SessionMetadata{Namespace: "shop"}, Summary: "later row contains Needle"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets?namespace=shop&q=needle&limit=1", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var response struct {
+		Packets []packetDTO `json:"packets"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Packets) != 1 || response.Packets[0].Sequence != 2 {
+		t.Fatalf("summary filter was not applied before limit: %s", rr.Body.String())
+	}
+	if at.store.packetFilter.Summary != "needle" {
+		t.Fatalf("summary filter not propagated: %#v", at.store.packetFilter)
 	}
 }
 
@@ -148,6 +175,34 @@ func TestPacketDetailSeparatesViewTrafficAndViewPayload(t *testing.T) {
 	rr = full.serve(req)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "rawBase64") || !strings.Contains(rr.Body.String(), "AAEC/w==") || !strings.Contains(rr.Body.String(), "header-secret") || !strings.Contains(rr.Body.String(), "query-secret") {
 		t.Fatalf("viewpayload detail incomplete: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestPacketDetailRawStorageFailureReturnsGeneric500(t *testing.T) {
+	at := newAPITest(t)
+	key := traffic.PacketKey{SessionID: "s", Generation: 7, Sequence: 9}
+	at.store.packets = []traffic.PacketRecord{{Key: key, Metadata: traffic.SessionMetadata{Namespace: "shop", SessionID: "s"}}}
+	at.store.rawErr = errors.New("ClickHouse secret storage internals")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets/"+encodePacketID(key)+"?namespace=shop", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "secret storage internals") || strings.Contains(rr.Body.String(), "rawBase64") {
+		t.Fatalf("raw storage failure leaked details or payload: %s", rr.Body.String())
+	}
+}
+
+func TestPacketDetailWithoutRawBytesStillReturnsMetadata(t *testing.T) {
+	at := newAPITest(t)
+	key := traffic.PacketKey{SessionID: "s", Generation: 7, Sequence: 9}
+	at.store.packets = []traffic.PacketRecord{{Key: key, Metadata: traffic.SessionMetadata{Namespace: "shop", SessionID: "s"}, Summary: "metadata only"}}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets/"+encodePacketID(key)+"?namespace=shop", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "metadata only") || strings.Contains(rr.Body.String(), "rawBase64") {
+		t.Fatalf("metadata-only detail status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
 

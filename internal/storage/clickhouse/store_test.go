@@ -181,6 +181,31 @@ func TestRawExportRejectsPagination(t *testing.T) {
 	}
 }
 
+func TestPacketSummaryConditionIsParameterized(t *testing.T) {
+	const summary = `%' OR 1=1 --`
+	conditions, args := packetConditions(PacketFilter{Summary: summary})
+	joined := strings.Join(conditions, " AND ")
+	if !strings.Contains(joined, "positionCaseInsensitive(summary, {summary:String}) > 0") {
+		t.Fatalf("summary predicate=%q", joined)
+	}
+	if strings.Contains(joined, summary) || len(args) != 1 {
+		t.Fatalf("summary was not parameterized: conditions=%q args=%#v", joined, args)
+	}
+}
+
+func TestMessageCanonicalOrderCoversEveryNonKeyColumn(t *testing.T) {
+	keys := map[string]bool{"sessionID": true, "generation": true, "flowID": true, "messageSequence": true}
+	for _, column := range strings.Split(messageColumns, ",") {
+		column = strings.TrimSpace(column)
+		if keys[column] {
+			continue
+		}
+		if !strings.Contains(messageCanonicalOrder, column+" DESC") {
+			t.Errorf("canonical message ordering omits %s: %s", column, messageCanonicalOrder)
+		}
+	}
+}
+
 func TestNormalizeLimit(t *testing.T) {
 	tests := []struct {
 		input, want int
