@@ -98,7 +98,7 @@ func NewRouter(dependencies Dependencies) http.Handler {
 		})
 	}
 	r.routes()
-	return r
+	return withStatic(r)
 }
 
 func (r *Router) routes() {

@@ -1,3 +1,92 @@
+import type {
+  AuthSession,
+  CaptureSession,
+  LiveEvent,
+  LiveStatus,
+  Packet,
+  PacketFilter,
+  PacketPage,
+  PolicyInput,
+  PolicyResource,
+  Workload,
+} from './types';
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+type Fetch = typeof globalThis.fetch;
+
+async function requestJSON<T>(path: string, init: RequestInit = {}, fetchImpl: Fetch = globalThis.fetch): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json', ...(init.headers as Record<string, string> | undefined) };
+  if (init.body) headers['Content-Type'] = 'application/json';
+  const response = await fetchImpl(path, { ...init, credentials: 'same-origin', headers });
+  if (!response.ok) {
+    let message = `request failed with status ${response.status}`;
+    try {
+      const body = await response.json() as { error?: { message?: string } };
+      if (body.error?.message) message = body.error.message;
+    } catch {
+      // Keep the generic status message when the server did not return its error DTO.
+    }
+    throw new ApiError(response.status, message);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+
+export function login(token: string, fetchImpl: Fetch = globalThis.fetch): Promise<AuthSession> {
+  return requestJSON('/api/v1/auth/token', { method: 'POST', body: JSON.stringify({ token }) }, fetchImpl);
+}
+
+export function logout(csrfToken: string, fetchImpl: Fetch = globalThis.fetch): Promise<void> {
+  return requestJSON('/api/v1/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrfToken } }, fetchImpl);
+}
+
+function packetQuery(filter: PacketFilter): string {
+  const query = new URLSearchParams({ namespace: filter.namespace });
+  for (const [key, value] of Object.entries(filter)) {
+    if (key !== 'namespace' && value !== undefined && value !== '') query.set(key, String(value));
+  }
+  return query.toString();
+}
+
+export async function listPackets(filter: PacketFilter, fetchImpl: Fetch = globalThis.fetch): Promise<PacketPage> {
+  return requestJSON(`/api/v1/packets?${packetQuery(filter)}`, {}, fetchImpl);
+}
+
+export function getPacket(namespace: string, id: string, fetchImpl: Fetch = globalThis.fetch): Promise<Packet> {
+  return requestJSON(`/api/v1/packets/${encodeURIComponent(id)}?${new URLSearchParams({ namespace })}`, {}, fetchImpl);
+}
+
+export async function listSessions(namespace: string, fetchImpl: Fetch = globalThis.fetch): Promise<CaptureSession[]> {
+  const result = await requestJSON<{ sessions: CaptureSession[] }>(`/api/v1/sessions?${new URLSearchParams({ namespace })}`, {}, fetchImpl);
+  return result.sessions;
+}
+
+export async function listWorkloads(namespace: string, fetchImpl: Fetch = globalThis.fetch): Promise<Workload[]> {
+  const result = await requestJSON<{ workloads: Workload[] }>(`/api/v1/workloads?${new URLSearchParams({ namespace })}`, {}, fetchImpl);
+  return result.workloads;
+}
+
+export async function listPolicies(namespace: string, fetchImpl: Fetch = globalThis.fetch): Promise<PolicyResource[]> {
+  const result = await requestJSON<{ policies: PolicyResource[] }>(`/api/v1/policies?${new URLSearchParams({ namespace })}`, {}, fetchImpl);
+  return result.policies;
+}
+
+export function createPolicy(policy: PolicyInput, csrfToken: string, fetchImpl: Fetch = globalThis.fetch): Promise<PolicyResource> {
+  const query = new URLSearchParams({ namespace: policy.metadata.namespace });
+  return requestJSON(`/api/v1/policies?${query}`, {
+    method: 'POST', headers: { 'X-CSRF-Token': csrfToken }, body: JSON.stringify(policy),
+  }, fetchImpl);
+}
+
 export interface ExportFilter {
   namespace: string;
   session: string;
@@ -27,7 +116,49 @@ export async function exportPCAP(
     headers: { 'X-CSRF-Token': csrfToken },
   });
   if (!response.ok) {
-    throw new Error(`export failed with status ${response.status}`);
+    throw new ApiError(response.status, `export failed with status ${response.status}`);
   }
   return response.blob();
 }
+
+export function connectLive(
+  namespace: string,
+  session: string,
+  onEvent: (event: LiveEvent) => void,
+  onStatus: (status: LiveStatus) => void,
+): () => void {
+  const url = new URL('/api/v1/live', window.location.href);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.search = new URLSearchParams({ namespace, session }).toString();
+  onStatus('connecting');
+  const socket = new WebSocket(url);
+  socket.onopen = () => onStatus('connected');
+  socket.onmessage = (message) => {
+    try {
+      const event = JSON.parse(String(message.data)) as LiveEvent;
+      if (event.type === 'packet' || event.type === 'gap') onEvent(event);
+    } catch {
+      onStatus('error');
+    }
+  };
+  socket.onerror = () => onStatus('error');
+  socket.onclose = () => onStatus('disconnected');
+  return () => socket.close();
+}
+
+export interface AnalyzerClient {
+  login(token: string): Promise<AuthSession>;
+  logout(csrfToken: string): Promise<void>;
+  listPackets(filter: PacketFilter): Promise<PacketPage>;
+  getPacket(namespace: string, id: string): Promise<Packet>;
+  listSessions(namespace: string): Promise<CaptureSession[]>;
+  listWorkloads(namespace: string): Promise<Workload[]>;
+  listPolicies(namespace: string): Promise<PolicyResource[]>;
+  createPolicy(policy: PolicyInput, csrfToken: string): Promise<PolicyResource>;
+  exportPCAP(filter: ExportFilter, csrfToken: string): Promise<Blob>;
+  connectLive(namespace: string, session: string, onEvent: (event: LiveEvent) => void, onStatus: (status: LiveStatus) => void): () => void;
+}
+
+export const defaultClient: AnalyzerClient = {
+  login, logout, listPackets, getPacket, listSessions, listWorkloads, listPolicies, createPolicy, exportPCAP, connectLive,
+};
