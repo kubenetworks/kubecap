@@ -179,8 +179,38 @@ func TestCapturePreservesEventOrderingAndStats(t *testing.T) {
 	}
 }
 
+func TestCaptureRequiresInfoHandshake(t *testing.T) {
+	info := capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
+	tests := []struct {
+		name   string
+		events []capture.Event
+	}{
+		{name: "packet before Info", events: []capture.Event{{Packet: &capture.Packet{Sequence: 1}}}},
+		{name: "Stats before Info", events: []capture.Event{{Stats: &capture.Stats{Received: 1}}}},
+		{name: "empty event before Info", events: []capture.Event{{}}},
+		{name: "Info combined with packet", events: []capture.Event{{Info: &capture.Info{Mode: capture.ModeEBPF}, Packet: &capture.Packet{Sequence: 1}}}},
+		{name: "duplicate Info", events: []capture.Event{info, info}},
+		{name: "clean completion without Info"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service := Service{Engine: engineFunc(func(_ context.Context, _ capture.Request, out chan<- capture.Event) error {
+				for _, event := range test.events {
+					out <- event
+				}
+				return nil
+			})}
+			stream := &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return nil }}
+			if err := service.Capture(validProtoRequest(), stream); status.Code(err) != codes.Internal {
+				t.Fatalf("Capture() error = %v, want Internal", err)
+			}
+		})
+	}
+}
+
 func TestCaptureBatchesAt256Packets(t *testing.T) {
 	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
+		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
 		for sequence := uint64(1); sequence <= 257; sequence++ {
 			out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: sequence}}
 		}
@@ -190,6 +220,10 @@ func TestCaptureBatchesAt256Packets(t *testing.T) {
 	stream, err := client.Capture(context.Background(), validProtoRequest())
 	if err != nil {
 		t.Fatal(err)
+	}
+	info, err := stream.Recv()
+	if err != nil || info.GetInfo() == nil {
+		t.Fatalf("Info event = %v, err = %v", info, err)
 	}
 	first, err := stream.Recv()
 	if err != nil || len(first.GetBatch().GetPackets()) != 256 {
@@ -207,6 +241,7 @@ func TestCaptureBatchesAt256Packets(t *testing.T) {
 func TestCaptureFlushesHeldPartialBatchOnTicker(t *testing.T) {
 	releaseEngine := make(chan struct{})
 	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
+		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
 		out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}}
 		select {
 		case <-releaseEngine:
@@ -221,6 +256,10 @@ func TestCaptureFlushesHeldPartialBatchOnTicker(t *testing.T) {
 	stream, err := client.Capture(ctx, validProtoRequest())
 	if err != nil {
 		t.Fatal(err)
+	}
+	info, err := stream.Recv()
+	if err != nil || info.GetInfo() == nil {
+		t.Fatalf("Info event = %v, err = %v", info, err)
 	}
 	started := time.Now()
 	event, err := stream.Recv()
@@ -249,8 +288,8 @@ func TestCapturePropagatesEngineError(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = stream.Recv()
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("Capture Recv() error = %v, want Internal", err)
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "capture failed") {
+		t.Fatalf("Capture Recv() error = %v, want Internal preserving engine error", err)
 	}
 }
 
@@ -375,16 +414,18 @@ func TestCaptureCancellationPreservesEngineFailure(t *testing.T) {
 
 func TestCaptureSendFailuresWaitForAndReportCleanup(t *testing.T) {
 	tests := []struct {
-		name  string
-		event func(*capture.Request) []capture.Event
+		name      string
+		allowInfo bool
+		event     func(*capture.Request) []capture.Event
 	}{
 		{name: "direct Info send", event: func(req *capture.Request) []capture.Event {
 			return []capture.Event{{Info: &capture.Info{Mode: capture.ModeEBPF}}}
 		}},
-		{name: "partial batch flush", event: func(req *capture.Request) []capture.Event {
+		{name: "partial batch flush", allowInfo: true, event: func(req *capture.Request) []capture.Event {
 			return []capture.Event{
-				{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}},
 				{Info: &capture.Info{Mode: capture.ModeEBPF}},
+				{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}},
+				{Stats: &capture.Stats{Received: 1}},
 			}
 		}},
 	}
@@ -403,7 +444,12 @@ func TestCaptureSendFailuresWaitForAndReportCleanup(t *testing.T) {
 				return errors.Join(ctx.Err(), cleanupErr)
 			})}
 			sendErr := status.Error(codes.Unavailable, "send failed")
-			stream := &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return sendErr }}
+			stream := &directCaptureStream{ctx: context.Background(), send: func(event *agentv1.CaptureEvent) error {
+				if test.allowInfo && event.GetInfo() != nil {
+					return nil
+				}
+				return sendErr
+			}}
 			result := make(chan error, 1)
 			go func() { result <- service.Capture(validProtoRequest(), stream) }()
 			select {
