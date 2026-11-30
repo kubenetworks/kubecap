@@ -44,8 +44,14 @@ const (
 	defaultReconnectMax = 5 * time.Second
 )
 
+var (
+	errCaptureSessionNotFound = errors.New("CaptureSession not found")
+	errCapturePolicyNotFound  = errors.New("CapturePolicy not found")
+	errTargetPodNotFound      = errors.New("target Pod not found")
+)
+
 type SessionIngester interface {
-	RunSessionWithStats(context.Context, traffic.SessionMetadata, <-chan capture.Packet, *ingest.SessionStatsHandle) error
+	RunSessionWithOptions(context.Context, traffic.SessionMetadata, <-chan capture.Packet, ingest.Options) error
 }
 
 type SessionReconciler struct {
@@ -80,6 +86,26 @@ type sessionCounters struct {
 	received, written, dropped uint64
 }
 
+func countersFromStatus(status kubecapv1.CaptureSessionStatus) sessionCounters {
+	return sessionCounters{received: status.Received, written: status.Written, dropped: status.Dropped}
+}
+
+func terminalFailedConfiguration(session *kubecapv1.CaptureSession, hash string) bool {
+	if session.Status.Phase != phaseFailed || session.Annotations[configHashAnnotation] != hash {
+		return false
+	}
+	for _, condition := range session.Status.Conditions {
+		if condition.Type != conditionReady {
+			continue
+		}
+		switch condition.Reason {
+		case "InvalidConfiguration", "HostNetworkUnsupported", "PodIdentityChanged", "WorkloadMismatch":
+			return true
+		}
+	}
+	return false
+}
+
 func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	r.reconcileMu.Lock()
 	defer r.reconcileMu.Unlock()
@@ -98,66 +124,81 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	pod := &corev1.Pod{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.PodName}, pod); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.stopActive(key)
-			return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodDeleted", "Target Pod was deleted", "", nil)
+			stopped := r.stopAndGetRun(key)
+			return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodDeleted", "Target Pod was deleted", "", stopped)
 		}
 		return ctrl.Result{}, err
 	}
 	policy := &kubecapv1.CapturePolicy{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.PolicyRef}, policy); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.stopActive(key)
-			return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "PolicyDeleted", "Referenced CapturePolicy no longer exists", "", nil)
+			stopped := r.stopAndGetRun(key)
+			if err := r.setSessionStatus(ctx, key, phasePending, "PolicyDeleted", "Waiting for a replacement CapturePolicy", "", stopped); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if pod.UID != "" && session.Spec.PodUID != string(pod.UID) {
-		r.stopActive(key)
-		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodReplaced", "Target Pod was replaced by a new UID", "", nil)
+		stopped := r.stopAndGetRun(key)
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodReplaced", "Target Pod was replaced by a new UID", "", stopped)
 	}
 	if pod.UID == "" || session.Spec.NodeName != pod.Spec.NodeName {
-		r.stopActive(key)
-		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "PodIdentityChanged", "Session Pod UID and node are immutable", "", nil)
+		stopped := r.stopAndGetRun(key)
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "PodIdentityChanged", "Session Pod UID and node are immutable", "", stopped)
 	}
 	hash := ConfigurationHash(policy.Spec)
-	if active := r.activeRun(key); active != nil && active.hash() == hash {
+	active := r.activeRun(key)
+	if active != nil && active.hash() == hash {
 		return ctrl.Result{}, r.updateActiveStatus(ctx, active)
 	}
-	r.stopActive(key)
-	if session.Status.Phase == phaseCompleted || session.Status.Phase == phaseFailed && session.Annotations[configHashAnnotation] == hash {
+	inherited := countersFromStatus(session.Status)
+	var stopped *captureRun
+	if active != nil {
+		stopped = r.stopAndGetRun(key)
+		inherited = stopped.snapshot()
+	}
+	if session.Status.Phase == phaseCompleted || terminalFailedConfiguration(session, hash) {
 		return ctrl.Result{}, nil
 	}
 	if pod.Spec.HostNetwork {
-		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "HostNetworkUnsupported", "hostNetwork Pods are unsupported", "", nil)
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "HostNetworkUnsupported", errHostNetworkPod.Error(), "", stopped)
 	}
 	if !hasRunningContainer(pod) {
-		if err := r.setSessionStatus(ctx, key, phasePending, "NoRunningContainer", "Waiting for a Running target container", "", nil); err != nil {
+		if err := r.setSessionStatus(ctx, key, phasePending, "NoRunningContainer", "Waiting for a Running target container", "", stopped); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	if _, err := r.selectReadyAgent(ctx, session.Spec.NodeName); err != nil {
-		if err := r.setSessionStatus(ctx, key, phasePending, "AgentUnavailable", err.Error(), "", nil); err != nil {
+		if err := r.setSessionStatus(ctx, key, phasePending, "AgentUnavailable", err.Error(), "", stopped); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
-	if err := r.prepareSessionGeneration(ctx, session, hash, false); err != nil {
+	if err := r.prepareSessionGeneration(ctx, session, hash, session.Status.Generation > 0); err != nil {
 		return ctrl.Result{}, err
 	}
 	if _, err := ToCaptureRequest(policy, session, pod); err != nil {
-		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "InvalidConfiguration", err.Error(), "", nil)
+		if errors.Is(err, errNoRunningContainer) {
+			_ = r.setSessionStatus(ctx, key, phasePending, "NoRunningContainer", "Waiting for a Running target container", "", stopped)
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "InvalidConfiguration", err.Error(), "", stopped)
 	}
-	if err := r.setSessionStatus(ctx, key, phasePending, "CaptureStarting", "Connecting to a same-node Ready Agent", "", nil); err != nil {
+	if err := r.setSessionStatus(ctx, key, phasePending, "CaptureStarting", "Connecting to a same-node Ready Agent", "", stopped); err != nil {
 		return ctrl.Result{}, err
 	}
 
+	r.mu.Lock()
 	root := r.Context
+	r.mu.Unlock()
 	if root == nil {
 		root = context.Background()
 	}
 	runContext, cancel := context.WithCancel(root)
-	run := &captureRun{key: key, ctx: runContext, cancel: cancel, done: make(chan struct{}), configHash: hash}
+	run := &captureRun{key: key, ctx: runContext, cancel: cancel, done: make(chan struct{}), configHash: hash, totals: inherited}
 	r.mu.Lock()
 	if r.runs == nil {
 		r.runs = map[types.NamespacedName]*captureRun{}
@@ -169,17 +210,7 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 }
 
 func (r *SessionReconciler) prepareSessionGeneration(ctx context.Context, session *kubecapv1.CaptureSession, hash string, reconnect bool) error {
-	changed := false
-	if reconnect {
-		session.Status.Generation++
-		if session.Annotations == nil {
-			session.Annotations = map[string]string{}
-		}
-		session.Annotations[configHashAnnotation] = hash
-		changed = true
-	} else {
-		changed = advanceGeneration(session, hash)
-	}
+	changed := planGeneration(session, hash, reconnect)
 	if session.Status.SessionID == "" {
 		session.Status.SessionID = uuid.NewString()
 		changed = true
@@ -219,11 +250,33 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 			if run.ctx.Err() != nil {
 				return
 			}
-			if apierrors.IsNotFound(err) {
-				_ = r.setSessionStatus(context.Background(), run.key, phaseCompleted, "TargetDeleted", err.Error(), "", nil)
+			switch {
+			case errors.Is(err, errCaptureSessionNotFound):
+				return
+			case errors.Is(err, errTargetPodNotFound):
+				_ = r.setSessionStatus(context.Background(), run.key, phaseCompleted, "TargetDeleted", err.Error(), "", run)
+				return
+			case errors.Is(err, errCapturePolicyNotFound):
+				_ = r.setSessionStatus(context.Background(), run.key, phasePending, "PolicyDeleted", "Waiting for a replacement CapturePolicy", "", run)
+			default:
+				_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "KubernetesReadFailed", err.Error(), "", run)
+			}
+			if !r.sleepReconnect(ctx, attempt) {
 				return
 			}
-			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "KubernetesReadFailed", err.Error(), "", run)
+			attempt++
+			continue
+		}
+		if pod.Spec.HostNetwork {
+			_ = r.setSessionStatus(context.Background(), run.key, phaseFailed, "HostNetworkUnsupported", errHostNetworkPod.Error(), "", run)
+			return
+		}
+		if !hasRunningContainer(pod) {
+			phase := phasePending
+			if reconnect {
+				phase = phaseDegraded
+			}
+			_ = r.setSessionStatus(context.Background(), run.key, phase, "NoRunningContainer", "Waiting for a Running target container", "", run)
 			if !r.sleepReconnect(ctx, attempt) {
 				return
 			}
@@ -259,6 +312,15 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 		reconnect = true
 		request, err := ToCaptureRequest(policy, session, pod)
 		if err != nil {
+			if errors.Is(err, errNoRunningContainer) {
+				reconnect = false
+				_ = r.setSessionStatus(context.Background(), run.key, phasePending, "NoRunningContainer", "Waiting for a Running target container", agent.Name, run)
+				if !r.sleepReconnect(ctx, attempt) {
+					return
+				}
+				attempt++
+				continue
+			}
 			_ = r.setSessionStatus(context.Background(), run.key, phaseFailed, "InvalidConfiguration", err.Error(), agent.Name, run)
 			return
 		}
@@ -282,14 +344,18 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 			WorkloadKind: policy.Spec.WorkloadRef.Kind, WorkloadName: policy.Spec.WorkloadRef.Name,
 			PodName: session.Spec.PodName, PodUID: session.Spec.PodUID, NodeName: session.Spec.NodeName,
 		}
-		ingestErr, streamErr := r.consumeGeneration(generationContext, cancelGeneration, run, metadata, stream, generationStats)
+		ingestErr, streamErr := r.consumeGeneration(generationContext, cancelGeneration, run, metadata, stream, generationStats, *defaultedPolicySpec(policy.Spec).StoreRaw)
 		run.finishGeneration()
 		if run.ctx.Err() != nil {
 			return
 		}
 		if ingestErr != nil && !errors.Is(ingestErr, context.Canceled) && !errors.Is(ingestErr, context.DeadlineExceeded) {
-			_ = r.setSessionStatus(context.Background(), run.key, phaseFailed, "IngestionFailed", ingestErr.Error(), agent.Name, run, stream.Info)
-			return
+			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "IngestionFailed", ingestErr.Error(), agent.Name, run, stream.Info)
+			if !r.sleepReconnect(ctx, attempt) {
+				return
+			}
+			attempt++
+			continue
 		}
 		if streamErr == nil {
 			streamErr = errors.New("Agent stream ended; reconnecting without backfill")
@@ -304,12 +370,12 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 
 func (r *SessionReconciler) consumeGeneration(
 	ctx context.Context, cancel context.CancelFunc, run *captureRun, metadata traffic.SessionMetadata,
-	stream AgentStream, stats *ingest.SessionStatsHandle,
+	stream AgentStream, stats *ingest.SessionStatsHandle, storeRaw bool,
 ) (ingestErr, streamErr error) {
 	defer cancel()
 	ingestDone := make(chan error, 1)
 	go func() {
-		ingestDone <- r.Ingester.RunSessionWithStats(ctx, metadata, stream.Packets, stats)
+		ingestDone <- r.Ingester.RunSessionWithOptions(ctx, metadata, stream.Packets, ingest.Options{StoreRaw: storeRaw, Stats: stats})
 	}()
 	statsChannel := stream.Stats
 	errorChannel := stream.Err
@@ -346,14 +412,23 @@ func (r *SessionReconciler) consumeGeneration(
 func (r *SessionReconciler) loadCaptureObjects(ctx context.Context, key types.NamespacedName) (*kubecapv1.CaptureSession, *kubecapv1.CapturePolicy, *corev1.Pod, error) {
 	session := &kubecapv1.CaptureSession{}
 	if err := r.Get(ctx, key, session); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, nil, fmt.Errorf("%w: %s", errCaptureSessionNotFound, key)
+		}
 		return nil, nil, nil, err
 	}
 	policy := &kubecapv1.CapturePolicy{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: session.Spec.PolicyRef}, policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, nil, fmt.Errorf("%w: %s/%s", errCapturePolicyNotFound, key.Namespace, session.Spec.PolicyRef)
+		}
 		return nil, nil, nil, err
 	}
 	pod := &corev1.Pod{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: session.Spec.PodName}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, nil, fmt.Errorf("%w: %s/%s", errTargetPodNotFound, key.Namespace, session.Spec.PodName)
+		}
 		return nil, nil, nil, err
 	}
 	return session, policy, pod, nil
@@ -523,6 +598,15 @@ func (r *SessionReconciler) stopActive(key types.NamespacedName) {
 	}
 	run.cancel()
 	<-run.done
+}
+
+func (r *SessionReconciler) stopAndGetRun(key types.NamespacedName) *captureRun {
+	run := r.activeRun(key)
+	if run != nil {
+		run.cancel()
+		<-run.done
+	}
+	return run
 }
 
 func (r *SessionReconciler) stopAll() {

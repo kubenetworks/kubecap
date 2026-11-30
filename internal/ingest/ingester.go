@@ -29,6 +29,13 @@ type Config struct {
 	BatchInterval        time.Duration
 }
 
+// Options controls one capture incarnation. Stats remains caller-owned; StoreRaw
+// suppresses only raw packet writes, never decoded records or messages.
+type Options struct {
+	StoreRaw bool
+	Stats    *SessionStatsHandle
+}
+
 type Stats struct {
 	Received, Persisted, Published                 uint64
 	QueueDropped, Abandoned, WriteDropped, Dropped uint64
@@ -107,16 +114,22 @@ func (i *Ingester) Stats() Stats {
 }
 
 func (i *Ingester) RunSession(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet) error {
-	return i.runSession(ctx, meta, input, nil)
+	return i.runSession(ctx, meta, input, nil, true)
 }
 
-// RunSessionWithStats attributes every counter to the caller-owned capture
-// incarnation while retaining the Ingester's aggregate counters.
+// RunSessionWithStats retains raw storage for compatibility while attributing
+// counters to the caller-owned capture incarnation.
 func (i *Ingester) RunSessionWithStats(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
-	return i.runSession(ctx, meta, input, stats)
+	return i.runSession(ctx, meta, input, stats, true)
 }
 
-func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
+// RunSessionWithOptions applies per-incarnation persistence options. Callers
+// migrating from RunSession must explicitly set StoreRaw to retain raw bytes.
+func (i *Ingester) RunSessionWithOptions(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, options Options) error {
+	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw)
+}
+
+func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	queue := make(chan capture.Packet, i.config.QueueSize)
 	pumpDone := make(chan struct{})
@@ -144,7 +157,7 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 		}
 	}()
 
-	pending, err := i.consumeBatches(ctx, meta, queue, stats)
+	pending, err := i.consumeBatches(ctx, meta, queue, stats, storeRaw)
 	cancelled := parent.Err() != nil
 	cancel()
 	<-pumpDone
@@ -172,7 +185,7 @@ func (i *Ingester) recordQueueDrop(stats *SessionStatsHandle) {
 	}
 }
 
-func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle) (int, error) {
+func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool) (int, error) {
 	processor := sessionProcessor{
 		reassembler: protocol.NewReassembler(protocol.DefaultPerFlowLimit, protocol.DefaultGlobalLimit),
 		connections: newConnectionTracker(),
@@ -232,9 +245,11 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 			applicationMessages := processor.parse(record)
 			record.ApplicationPayload = nil
 			packets = append(packets, record)
-			raw = append(raw, traffic.RawPacket{
-				Key: record.Key, Timestamp: record.Timestamp, LinkType: record.LinkType, Data: packet.Data,
-			})
+			if storeRaw {
+				raw = append(raw, traffic.RawPacket{
+					Key: record.Key, Timestamp: record.Timestamp, LinkType: record.LinkType, Data: packet.Data,
+				})
+			}
 			for _, message := range applicationMessages {
 				messages = append(messages, makeProtocolMessage(record, message))
 			}

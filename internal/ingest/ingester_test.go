@@ -101,6 +101,24 @@ func TestPublishAfterWrite(t *testing.T) {
 	}
 }
 
+func TestRunSessionWithOptionsCanOmitRawPackets(t *testing.T) {
+	w := &recordingWriter{}
+	i := NewIngester(w, nil, Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	input := make(chan capture.Packet, 1)
+	input <- udpDNSCapturePacket(t, 1)
+	close(input)
+	if err := i.RunSessionWithOptions(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input, Options{StoreRaw: false}); err != nil {
+		t.Fatal(err)
+	}
+	batches := w.snapshot()
+	if len(batches) != 1 || len(batches[0].packets) != 1 || len(batches[0].messages) != 1 {
+		t.Fatalf("decoded records/messages were not retained: %#v", batches)
+	}
+	if len(batches[0].raw) != 0 {
+		t.Fatalf("storeRaw=false wrote %d raw packets", len(batches[0].raw))
+	}
+}
+
 func TestCallerOwnedSessionStatsAreAttributedByGeneration(t *testing.T) {
 	w := &recordingWriter{}
 	i := NewIngester(w, NewHub(2), Config{QueueSize: 2, BatchSize: 1, BatchInterval: time.Hour})
