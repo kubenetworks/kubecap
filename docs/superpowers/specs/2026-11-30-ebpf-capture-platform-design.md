@@ -75,18 +75,23 @@
 两者支持标准 kubeconfig/context 参数及以下命令：
 
 ```shell
-kubecap install --set clickhouse.dsn=<dsn>
+# 使用外部 ClickHouse
+kubecap install --set clickhouse.dsn=tcp://clickhouse.database.svc:9000
+
+# 或使用仅用于体验的单副本 ClickHouse + PVC
+kubecap install --set clickhouse.embedded.enabled=true
+
 kubecap status
 kubecap web
-kubecap policy list --namespace <namespace>
-kubecap policy apply -f <file>
-kubecap policy delete <name> --namespace <namespace>
+kubecap policy list --namespace shop
+kubecap policy apply -f policy.yaml
+kubecap policy delete payments --namespace shop
 kubecap uninstall --yes
 ```
 
-`install`、`status` 和 `uninstall` 使用内嵌的 Helm Chart，避免 CLI 与 Helm 各自维护一套清单。Chart 同时可独立用于 `helm install/upgrade/uninstall`。默认 release 和 namespace 分别为 `kubecap`、`kubecap-system`。
+`install`、`status` 和 `uninstall` 使用内嵌的 Helm Chart，避免 CLI 与 Helm 各自维护一套清单。Chart 同时可独立用于 `helm install/upgrade/uninstall`。默认 release 和 namespace 分别为 `kubecap`、`kubecap-system`。内嵌 ClickHouse 只用于快速体验，不作为生产高可用方案；生产部署使用外部 ClickHouse，连接凭据引用 Kubernetes Secret，且不得写入日志。
 
-`policy` 命令通过 Server API 操作，使用 `--token` 或 `KUBECAP_TOKEN` 认证，不绕过网页使用的授权检查。`web` 建立到 Web Service 的 localhost port-forward 并打开浏览器；Kubernetes Token 在网页登录。
+`policy` 命令通过 Server API 操作，使用 `--token-file` 或 `KUBECAP_TOKEN` 认证，避免把 Token 直接暴露在进程参数中。`--server` 指定已可访问的 Server URL；未指定时命令自动建立临时 localhost port-forward，并在完成后关闭。策略命令不绕过网页使用的授权检查。`web` 建立到 Web Service 的 localhost port-forward 并打开浏览器；Kubernetes Token 在网页登录。
 
 `uninstall` 只删除 KubeCAP 拥有的 Helm 资源和 CRD。ClickHouse 及其数据默认保留，由 TTL 或管理员单独清理。
 
@@ -168,7 +173,7 @@ Server 同时托管 React 静态资源、HTTP API 和 WebSocket。Agent 不连�
 | `interface` | 默认 `any`；eBPF 仅支持默认宿主 veth 语义 |
 | `filter` | 结构化协议、CIDR 和端口过滤 |
 | `bpfFilter` | 仅 libpcap 执行的 tcpdump 过滤表达式 |
-| `snapLen` | 默认 2048；eBPF 范围为 64–2048 |
+| `snapLen` | 默认 2048；eBPF 范围为 64–2048；`0` 表示完整包并强制 libpcap，大于 2048 时也只能使用 libpcap |
 | `storeRaw` | 默认 `true`，控制原始字节保存及 PCAP 导出 |
 | `maxPacketsPerSecond` | 默认 1000，必须大于 0 |
 | `maxBytesPerSecond` | 默认 1048576，必须大于 0 |
@@ -180,7 +185,7 @@ Server 同时托管 React 静态资源、HTTP API 和 WebSocket。Agent 不连�
 - 源和目的端口或闭区间列表
 - 每类列表最多 16 项；语义为列表内 OR、不同字段之间 AND
 
-同时使用结构化过滤器和 `bpfFilter` 时，为保持 tcpdump 语义，强制使用 libpcap。eBPF 不假装兼容任意 cBPF 语法。
+任意非空 `bpfFilter` 在 `auto` 模式下选择 libpcap；`captureMode=ebpf` 与 `bpfFilter` 同时出现时直接校验失败。结构化过滤器可以单独用于两种模式。eBPF 不假装兼容任意 cBPF 语法。同理，`ebpf` 模式遇到完整包、超过 2048 的 `snapLen` 或非默认接口时直接报错，只有 `auto` 才回退。包速率和字节速率限制同时生效，任一 token bucket 耗尽即丢弃该包并分别计数。
 
 同一工作负载存在多个策略时，创建时间最早的策略持有抓包；较新的策略报告 `Conflict`，避免重复采集。删除持有策略后，次早策略可被 reconcile。
 
@@ -196,7 +201,7 @@ Server 同时托管 React 静态资源、HTTP API 和 WebSocket。Agent 不连�
 - `fallbackReason`、可读错误和 Kubernetes conditions
 - 收包、写库、内核/队列丢弃计数及最后统计时间
 
-Pod 删除时 Session 变为 `Completed`。工作负载滚动更新产生新 Pod 时创建新 Session。网络断连恢复时复用 Session、递增 `generation` 并生成新的包序号序列；断连窗口明确标记为缺口，不补抓历史。
+Pod 删除时 Session 变为 `Completed`。工作负载滚动更新产生新 Pod 时创建新 Session。网络断连恢复或 CapturePolicy 采集配置变化时，复用 Session、递增 `generation` 并生成新的包序号序列；旧配置完全停止后才启动新代次，断连窗口明确标记为缺口，不补抓历史。
 
 CRD 写权限只授予 Server ServiceAccount 和集群管理员。普通网页用户通过 Server API 间接操作，Server 在操作前执行授权检查。
 
@@ -232,7 +237,7 @@ CRD 写权限只授予 Server ServiceAccount 和集群管理员。普通网页�
 
 Agent 每批最多 256 包或等待 10ms，Stats 每 5 秒发送一次。gRPC/HTTP2 提供流控；Agent 内部仍使用有界缓冲，不能因 Server 变慢无限积压。
 
-取消 RPC 必须停止该流的 eBPF attach 或 tcpdump 子进程。Agent 关闭时取消全部流，并在 10 秒上限内完成清理。
+取消 RPC 必须停止该流的 eBPF attach 或 tcpdump 子进程。同一 Session 的新 generation 到达时，Agent 先停止并回收旧 generation，再启用新采集，避免重连期间双份写入。Agent 关闭时取消全部流，并在 10 秒上限内完成清理。
 
 ## 9. eBPF 采集实现
 
@@ -332,7 +337,7 @@ IP 使用规范化的字符串列，端口和 TCP flags 使用可空数值列。
 
 ### packet_payloads
 
-包含 `eventTime`、`sessionID`、`generation`、`sequence` 和 `rawPacket`。`storeRaw=false` 时不写入。
+包含 `eventTime`、`sessionID`、`generation`、`sequence`、`linkType` 和 `rawPacket`。`storeRaw=false` 时不写入；`linkType` 按包保留，因为不同 generation 可能使用不同采集模式。
 
 ### protocol_messages
 
@@ -344,18 +349,20 @@ IP 使用规范化的字符串列，端口和 TCP flags 使用可空数值列。
 - DNS query、type、response code、answer 详情和耗时
 - `detailsJSON` 和关联包序号数组
 
+排序键为 `(sessionID, generation, flowID, messageSequence)`；请求/响应关联字段可以跨消息查询，但不参与唯一标识。
+
 ### 一致性与重试
 
 写入重试必须复用相同业务主键，不生成新消息 ID。表采用适合按业务主键去重的 `ReplacingMergeTree`；详情和导出查询使用确定性去重，实时客户端也以 `(sessionID, generation, sequence)` 去重。不能依赖 ClickHouse 多表事务提供跨表原子性。
 
 ### PCAP 导出
 
-- 针对单个 Session 和必填时间范围。
+- 针对单个 Session 和必填时间范围，可选指定 generation。
 - 按 generation、sequence 和原始时间确定性排序，跳过并报告缺失原始字节。
-- 根据 Session 链路类型重新编码 PCAP；不同链路类型不强行合并。
-- `storeRaw=false` 时禁用导出。
+- 根据每个 generation 的链路类型重新编码 PCAP；所选范围存在多种链路类型时返回 `409 Conflict`，调用方必须缩小时间范围或选择单个 generation，不能强行合并。
+- `storeRaw=false` 或所选范围没有任何原始字节时禁用导出；部分缺失时允许导出但必须在响应摘要和 UI 中报告缺口。
 - `snapLen` 截断后的导出仍保留原始包长，并在 UI 明确标记不是完整载荷。
-- 导出采用流式响应，不在 Server 内存中构造完整文件。
+- 导出先执行有界覆盖检查，再在流式响应 header 中返回缺失包数和是否截断；不在 Server 内存中构造完整文件，也不把摘要追加到 PCAP 文件体中。
 
 ## 13. HTTP、WebSocket 与网页
 
@@ -412,6 +419,8 @@ Server ServiceAccount 使用标准 delegated authentication 权限执行 TokenRe
 
 工作负载列表还需要对应的 `get/list` Deployments、StatefulSets 权限。所有查询、WebSocket 和导出都在服务端强制加入已授权 namespace；授权缓存最多 30 秒，失败默认拒绝。
 
+`viewtraffic` 返回的协议详情默认脱敏：隐藏 HTTP query string、Authorization、Cookie 和其他标记为敏感的 header 值。完整 header、HTTP target 和原始字节需要 `viewpayload`；数据库可以保存完整值，但 API 必须在序列化响应前按权限过滤。通用 `summary` 永远不包含这些敏感值，避免通过列表或摘要搜索绕过脱敏。
+
 后续 TLS 子项目必须新增独立 `viewplaintext` 权限，默认关闭明文采集；该能力不在子项目 A 实现。
 
 ## 15. Agent 权限和部署安全
@@ -425,9 +434,9 @@ Server ServiceAccount 使用标准 delegated authentication 权限执行 TokenRe
 
 不挂载宿主机根文件系统。对 AppArmor、SELinux 或锁定内核导致的能力不足，提供显式 `agent.privileged=true` 兼容选项；安装输出必须显示权限警告。`auto` 模式可在 eBPF 权限不足时回退 libpcap，但 libpcap 自身权限不足仍报错。
 
-Server–Agent 使用 Helm 管理的 CA、服务端和客户端证书，私钥存于 Kubernetes Secret。Chart 默认复用已有 CA Secret，避免每次 upgrade 无意轮换；显式轮换时滚动重启 Server 和 Agent。NetworkPolicy 默认只允许 Server 访问 Agent gRPC 端口，Web 服务不直接暴露 Agent。
+Server–Agent 使用 Helm 管理的 CA、服务端和客户端证书，私钥存于 Kubernetes Secret。证书使用固定 URI SAN 标识组件身份，而不是把动态 Agent Pod IP 写入证书：Server 验证 Agent URI，Agent 验证 Server URI，并分别验证 CA 链。Chart 默认复用已有 CA Secret，避免每次 upgrade 无意轮换；证书续期保留同一 CA 并滚动重启，CA 轮换先下发包含新旧 CA 的信任包，再切换证书和滚动重启。NetworkPolicy 默认只允许 Server 访问 Agent gRPC 端口，Web 服务不直接暴露 Agent。
 
-只允许加载仓库构建并签名校验的 BPF 对象，用户不能提交任意 BPF 字节码。原始 HTTP 流量可能包含凭据，因此原始字节使用独立权限和 24 小时默认 TTL。
+只允许加载嵌入 Agent 二进制的仓库构建 BPF 对象，用户不能提交任意 BPF 字节码；镜像签名和供应链校验属于发布流程，不在运行时动态下载 BPF 对象。原始 HTTP 流量可能包含凭据，因此原始字节使用独立权限和 24 小时默认 TTL。
 
 ## 16. 错误处理和可观测性
 
