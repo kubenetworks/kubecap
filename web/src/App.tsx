@@ -137,6 +137,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const initialGap = initialEvents?.find((event) => event.type === 'gap');
 
   const [auth, setAuth] = useState<AuthSession | null>(preview ? previewSession : null);
+  const authGeneration = useRef(0);
   const [loginPending, setLoginPending] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [namespace, setNamespace] = useState(initialNamespace);
@@ -153,6 +154,9 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   filtersRef.current = appliedFilters;
   const [queryPending, setQueryPending] = useState(false);
   const [queryError, setQueryError] = useState('');
+  const snapshotRequest = useRef(0);
+  const snapshotPending = useRef(0);
+  const snapshotPackets = useRef<Packet[]>([]);
   const [selected, setSelected] = useState<Packet | null>(null);
   const detailRequest = useRef(0);
   const [detailPending, setDetailPending] = useState(false);
@@ -161,6 +165,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
   const pausedPackets = useRef<Packet[]>([]);
+  const [pausedCount, setPausedCount] = useState(0);
   const recovering = useRef(false);
   const queuedGap = useRef<Extract<LiveEvent, { type: 'gap' }> | null>(null);
   const recoveryPackets = useRef<Packet[]>([]);
@@ -181,8 +186,10 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   }, []);
 
   const addPackets = useCallback((incoming: Packet[]) => {
+    if (incoming.length === 0) return;
     if (pausedRef.current) {
       pausedPackets.current = mergePackets(pausedPackets.current, incoming);
+      setPausedCount(pausedPackets.current.length);
       return;
     }
     const merged = mergePackets(packetsRef.current, incoming);
@@ -190,40 +197,93 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     setPackets(merged);
   }, []);
 
+  const querySnapshot = useCallback(async (filter: PacketFilter) => {
+    const generation = authGeneration.current;
+    const request = ++snapshotRequest.current;
+    snapshotPending.current += 1;
+    setQueryPending(true);
+    try {
+      const page = await client.listPackets(filter);
+      if (generation !== authGeneration.current || request !== snapshotRequest.current) return;
+      const buffered = snapshotPackets.current;
+      snapshotPackets.current = [];
+      replacePackets([...page.packets, ...buffered]);
+      setQueryError('');
+    } catch (cause) {
+      if (generation === authGeneration.current && request === snapshotRequest.current) setQueryError(errorText(cause));
+    } finally {
+      if (generation === authGeneration.current) {
+        snapshotPending.current = Math.max(0, snapshotPending.current - 1);
+        if (request === snapshotRequest.current) setQueryPending(false);
+        if (snapshotPending.current === 0 && snapshotPackets.current.length > 0) {
+          const buffered = snapshotPackets.current;
+          snapshotPackets.current = [];
+          addPackets(buffered);
+        }
+      }
+    }
+  }, [addPackets, client, replacePackets]);
+
   const recoverGap = useCallback(async (gap: Extract<LiveEvent, { type: 'gap' }>) => {
     if (recovering.current) {
       queuedGap.current = gap;
       return;
     }
+    const generation = authGeneration.current;
     recovering.current = true;
     setLastGap(gap);
     setGapMessage(`Live data gap after sequence ${gap.lastSequence}; recovering over HTTP…`);
+    let completed = false;
     try {
-      const page = await client.listPackets({
-        ...filtersRef.current,
-        namespace: activeNamespace,
-        session: gap.sessionID,
-        from: '1970-01-01T00:00:00.000Z',
-        to: new Date().toISOString(),
-        cursor: undefined,
-        limit: 1000,
-      });
-      const recovered = page.packets.filter((packet) => packet.sessionID === gap.sessionID && packet.sequence > gap.lastSequence && liveMatches(packet, filtersRef.current));
-      const known = new Set([...packetsRef.current, ...pausedPackets.current].map((packet) => packet.id));
-      const added = recovered.filter((packet) => !known.has(packet.id));
+      const from = '1970-01-01T00:00:00.000Z';
+      const to = new Date().toISOString();
+      const collected: Packet[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await client.listPackets({
+          ...filtersRef.current,
+          namespace: activeNamespace,
+          session: gap.sessionID,
+          from,
+          to,
+          cursor,
+          limit: 1000,
+        });
+        if (generation !== authGeneration.current) return;
+        for (const candidate of page.packets) {
+          // Hub gaps name the undelivered boundary packet, so it is included and
+          // canonical packet identity removes duplicates with live delivery.
+          if (candidate.sessionID === gap.sessionID && candidate.sequence >= gap.lastSequence && liveMatches(candidate, filtersRef.current)) {
+            collected.push(candidate);
+          }
+        }
+        if (page.nextCursor && page.nextCursor === cursor) throw new Error('recovery cursor did not advance');
+        cursor = page.nextCursor || undefined;
+      } while (cursor);
+
+      const recovered = mergePackets([], collected);
+      const known = new Set([...packetsRef.current, ...pausedPackets.current, ...recoveryPackets.current].map((packet) => packet.id));
+      const added = recovered.filter((candidate) => !known.has(candidate.id));
       addPackets(recovered);
       setGapMessage(`Recovered live data gap after sequence ${gap.lastSequence}: ${added.length} packet${added.length === 1 ? '' : 's'} loaded over HTTP.`);
       setLastGap(null);
+      completed = true;
     } catch (cause) {
-      setGapMessage(`Live data gap after sequence ${gap.lastSequence}; HTTP recovery failed: ${errorText(cause)}`);
+      if (generation === authGeneration.current) {
+        setGapMessage(`Live data gap after sequence ${gap.lastSequence}; HTTP recovery failed: ${errorText(cause)}`);
+      }
     } finally {
-      recovering.current = false;
-      const buffered = recoveryPackets.current;
-      recoveryPackets.current = [];
-      addPackets(buffered);
-      const nextGap = queuedGap.current;
-      queuedGap.current = null;
-      if (nextGap) queueMicrotask(() => { void recoverGap(nextGap); });
+      if (generation === authGeneration.current) {
+        recovering.current = false;
+        if (completed) {
+          const buffered = recoveryPackets.current;
+          recoveryPackets.current = [];
+          addPackets(buffered);
+        }
+        const nextGap = queuedGap.current;
+        queuedGap.current = null;
+        if (nextGap) queueMicrotask(() => { void recoverGap(nextGap); });
+      }
     }
   }, [activeNamespace, addPackets, client]);
 
@@ -239,15 +299,19 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       setLiveStatus('idle');
       return;
     }
-    return client.connectLive(activeNamespace, session, (event) => {
+    let active = true;
+    const close = client.connectLive(activeNamespace, session, (event) => {
+      if (!active) return;
       if (event.type === 'gap') {
         void recoverGap(event);
         return;
       }
       if (event.packet.sessionID !== session || !liveMatches(event.packet, filtersRef.current)) return;
       if (recovering.current) recoveryPackets.current.push(event.packet);
+      else if (snapshotPending.current > 0 && !pausedRef.current) snapshotPackets.current.push(event.packet);
       else addPackets([event.packet]);
-    }, setLiveStatus);
+    }, (status) => { if (active) setLiveStatus(status); });
+    return () => { active = false; close(); };
   }, [activeNamespace, addPackets, auth, client, injectedClient, preview, recoverGap, session]);
 
   useEffect(() => {
@@ -267,20 +331,43 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
 
   useEffect(() => {
     if (!auth || preview) return;
-    let current = true;
-    setQueryPending(true);
-    client.listPackets({ ...appliedFilters, namespace: activeNamespace, session: session || undefined, limit: 200 })
-      .then((page) => { if (current) { replacePackets(page.packets); setQueryError(''); } })
-      .catch((cause) => { if (current) setQueryError(errorText(cause)); })
-      .finally(() => { if (current) setQueryPending(false); });
-    return () => { current = false; };
-  }, [activeNamespace, appliedFilters, auth, client, replacePackets, session]);
+    void querySnapshot({ ...appliedFilters, namespace: activeNamespace, session: session || undefined, limit: 200 });
+  }, [activeNamespace, appliedFilters, auth, preview, querySnapshot, session]);
+
+  function invalidateAuthorizedState() {
+    authGeneration.current += 1;
+    detailRequest.current += 1;
+    snapshotRequest.current += 1;
+    recovering.current = false;
+    queuedGap.current = null;
+    recoveryPackets.current = [];
+    snapshotPending.current = 0;
+    snapshotPackets.current = [];
+    pausedRef.current = false;
+    pausedPackets.current = [];
+    packetsRef.current = [];
+    setPackets([]);
+    setPaused(false);
+    setPausedCount(0);
+    setSelected(null);
+    setDetailPending(false);
+    setDetailError('');
+    setSelectedField(undefined);
+    setGapMessage('');
+    setLastGap(null);
+    setQueryPending(false);
+    setQueryError('');
+    setExportMessage('');
+  }
 
   async function handleLogin(token: string) {
     setLoginPending(true);
     setLoginError('');
     try {
-      setAuth(await client.login(token));
+      const nextAuth = await client.login(token);
+      invalidateAuthorizedState();
+      setSession('');
+      setAuth(nextAuth);
     } catch (cause) {
       setLoginError(errorText(cause));
     } finally {
@@ -290,15 +377,16 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
 
   async function handleLogout() {
     if (!auth) return;
+    invalidateAuthorizedState();
+    setAuth(null);
+    setSession('');
+    setSessions([]);
+    setWorkloads([]);
+    setPolicies([]);
     try {
       await client.logout(auth.csrfToken);
-      setAuth(null);
-      setPackets([]);
-      packetsRef.current = [];
-      setSelected(null);
-      setSession('');
     } catch (cause) {
-      setQueryError(errorText(cause));
+      setLoginError(`Sign-out request failed: ${errorText(cause)}`);
     }
   }
 
@@ -308,35 +396,35 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     if (nextNamespace !== activeNamespace) setSession('');
     setActiveNamespace(nextNamespace);
     setAppliedFilters(draftFilter(draft));
+    detailRequest.current += 1;
     setSelected(null);
+    setDetailPending(false);
+    setDetailError('');
     setSelectedField(undefined);
     if (preview) {
       const nextFilters = draftFilter(draft);
-      setQueryPending(true);
-      void client.listPackets({ ...nextFilters, namespace: nextNamespace, session: session || undefined, limit: 200 })
-        .then((page) => { replacePackets(page.packets); setQueryError(''); })
-        .catch((cause) => setQueryError(errorText(cause)))
-        .finally(() => setQueryPending(false));
+      void querySnapshot({ ...nextFilters, namespace: nextNamespace, session: nextNamespace === activeNamespace ? session || undefined : undefined, limit: 200 });
     }
   }
 
   async function selectPacket(packet: Packet) {
     const request = ++detailRequest.current;
+    const generation = authGeneration.current;
     setSelected(packet);
     setDetailPending(true);
     setDetailError('');
     setSelectedField(undefined);
     try {
       const detail = await client.getPacket(packet.namespace || activeNamespace, packet.id);
-      if (request === detailRequest.current) setSelected(detail);
+      if (generation === authGeneration.current && request === detailRequest.current) setSelected(detail);
     } catch (cause) {
-      if (request === detailRequest.current) {
+      if (generation === authGeneration.current && request === detailRequest.current) {
         setDetailError(cause instanceof ApiError && cause.status === 403
           ? 'Raw payload requires viewpayload permission.'
           : `Packet detail unavailable: ${errorText(cause)}`);
       }
     } finally {
-      if (request === detailRequest.current) setDetailPending(false);
+      if (generation === authGeneration.current && request === detailRequest.current) setDetailPending(false);
     }
   }
 
@@ -352,6 +440,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       setPaused(false);
       const buffered = pausedPackets.current;
       pausedPackets.current = [];
+      setPausedCount(0);
       addPackets(buffered);
     } else {
       pausedRef.current = true;
@@ -456,7 +545,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
 
         {gapMessage && <div className="gap-banner" role="alert"><span>{gapMessage}</span>{lastGap && <button type="button" className="secondary" onClick={() => void recoverGap(lastGap)}>Retry recovery</button>}</div>}
         {queryError && <p className="error" role="alert">{queryError}</p>}
-        <div className="packet-heading"><h2>Packets</h2><span>{queryPending ? 'Loading…' : `${packets.length} shown${pausedPackets.current.length ? ` · ${pausedPackets.current.length} buffered` : ''}`}</span></div>
+        <div className="packet-heading"><h2>Packets</h2><span>{queryPending ? 'Loading…' : `${packets.length} shown${pausedCount ? ` · ${pausedCount} buffered` : ''}`}</span></div>
         <PacketTable packets={packets} selectedID={selected?.id ?? ''} onSelect={(packet) => void selectPacket(packet)} follow={!paused} />
 
         <section className="detail-panel">
