@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -30,14 +31,16 @@ type policyOptions struct {
 }
 
 type policyClient struct {
-	base   *url.URL
-	client *http.Client
-	csrf   string
+	base                  *url.URL
+	client                *http.Client
+	csrf                  string
+	secureLoopbackCookies []*http.Cookie
 }
 
 type policyResponse struct {
-	status int
-	body   []byte
+	status  int
+	body    []byte
+	cookies []*http.Cookie
 }
 
 func readToken(path, environment string) (string, error) {
@@ -235,6 +238,13 @@ func (c *policyClient) login(ctx context.Context, token string) error {
 		return fmt.Errorf("Server login response did not contain a CSRF token")
 	}
 	c.csrf = result.CSRF
+	if c.base.Scheme == "http" && isNumericLoopback(c.base.Hostname()) {
+		for _, cookie := range response.cookies {
+			if cookie.Secure && (cookie.Name == "kubecap_session" || cookie.Name == "kubecap_csrf") {
+				c.secureLoopbackCookies = append(c.secureLoopbackCookies, cookie)
+			}
+		}
+	}
 	return nil
 }
 
@@ -256,6 +266,19 @@ func (c *policyClient) request(ctx context.Context, method, path, namespace stri
 		request.Header.Set("Origin", c.base.Scheme+"://"+c.base.Host)
 		request.Header.Set("X-CSRF-Token", c.csrf)
 	}
+	if len(c.secureLoopbackCookies) != 0 {
+		jarCookies := map[string]bool{}
+		if c.client.Jar != nil {
+			for _, cookie := range c.client.Jar.Cookies(endpoint) {
+				jarCookies[cookie.Name] = true
+			}
+		}
+		for _, cookie := range c.secureLoopbackCookies {
+			if !jarCookies[cookie.Name] {
+				request.AddCookie(cookie)
+			}
+		}
+	}
 	response, err := c.client.Do(request)
 	if err != nil {
 		return policyResponse{}, fmt.Errorf("Server request failed: %w", err)
@@ -268,7 +291,12 @@ func (c *policyClient) request(ctx context.Context, method, path, namespace stri
 	if len(data) > maxPolicyResponse {
 		return policyResponse{}, fmt.Errorf("Server response exceeds 2MiB")
 	}
-	return policyResponse{status: response.StatusCode, body: data}, nil
+	return policyResponse{status: response.StatusCode, body: data, cookies: response.Cookies()}, nil
+}
+
+func isNumericLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func policyStatusError(response policyResponse) error {
