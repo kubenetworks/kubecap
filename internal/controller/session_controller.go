@@ -1,0 +1,659 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	"github.com/kubenetworks/kubecap/internal/capture"
+	"github.com/kubenetworks/kubecap/internal/ingest"
+	"github.com/kubenetworks/kubecap/internal/traffic"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+)
+
+const (
+	PhasePending   = phasePending
+	PhaseRunning   = "Running"
+	PhaseDegraded  = "Degraded"
+	PhaseCompleted = "Completed"
+	PhaseFailed    = "Failed"
+
+	phaseRunning   = PhaseRunning
+	phaseDegraded  = PhaseDegraded
+	phaseCompleted = PhaseCompleted
+	phaseFailed    = PhaseFailed
+	conditionReady = "Ready"
+
+	defaultReconnectMin = 250 * time.Millisecond
+	defaultReconnectMax = 5 * time.Second
+)
+
+type SessionIngester interface {
+	RunSessionWithStats(context.Context, traffic.SessionMetadata, <-chan capture.Packet, *ingest.SessionStatsHandle) error
+}
+
+type SessionReconciler struct {
+	client.Client
+	Agent    AgentClient
+	Ingester SessionIngester
+
+	AgentNamespace             string
+	ReconnectMin, ReconnectMax time.Duration
+	Context                    context.Context
+
+	reconcileMu sync.Mutex
+	mu          sync.Mutex
+	runs        map[types.NamespacedName]*captureRun
+}
+
+type captureRun struct {
+	key    types.NamespacedName
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu            sync.Mutex
+	configHash    string
+	totals        sessionCounters
+	current       *ingest.SessionStatsHandle
+	agentStats    capture.Stats
+	hasAgentStats bool
+}
+
+type sessionCounters struct {
+	received, written, dropped uint64
+}
+
+func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+	if r.Agent == nil || r.Ingester == nil {
+		return ctrl.Result{}, fmt.Errorf("Session reconciler requires Agent and Ingester")
+	}
+	key := request.NamespacedName
+	session := &kubecapv1.CaptureSession{}
+	if err := r.Get(ctx, key, session); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.stopActive(key)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.PodName}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.stopActive(key)
+			return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodDeleted", "Target Pod was deleted", "", nil)
+		}
+		return ctrl.Result{}, err
+	}
+	policy := &kubecapv1.CapturePolicy{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.PolicyRef}, policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.stopActive(key)
+			return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "PolicyDeleted", "Referenced CapturePolicy no longer exists", "", nil)
+		}
+		return ctrl.Result{}, err
+	}
+	if pod.UID != "" && session.Spec.PodUID != string(pod.UID) {
+		r.stopActive(key)
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodReplaced", "Target Pod was replaced by a new UID", "", nil)
+	}
+	if pod.UID == "" || session.Spec.NodeName != pod.Spec.NodeName {
+		r.stopActive(key)
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "PodIdentityChanged", "Session Pod UID and node are immutable", "", nil)
+	}
+	hash := ConfigurationHash(policy.Spec)
+	if active := r.activeRun(key); active != nil && active.hash() == hash {
+		return ctrl.Result{}, r.updateActiveStatus(ctx, active)
+	}
+	r.stopActive(key)
+	if session.Status.Phase == phaseCompleted || session.Status.Phase == phaseFailed && session.Annotations[configHashAnnotation] == hash {
+		return ctrl.Result{}, nil
+	}
+	if pod.Spec.HostNetwork {
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "HostNetworkUnsupported", "hostNetwork Pods are unsupported", "", nil)
+	}
+	if !hasRunningContainer(pod) {
+		if err := r.setSessionStatus(ctx, key, phasePending, "NoRunningContainer", "Waiting for a Running target container", "", nil); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+	if _, err := r.selectReadyAgent(ctx, session.Spec.NodeName); err != nil {
+		if err := r.setSessionStatus(ctx, key, phasePending, "AgentUnavailable", err.Error(), "", nil); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+	if err := r.prepareSessionGeneration(ctx, session, hash, false); err != nil {
+		return ctrl.Result{}, err
+	}
+	if _, err := ToCaptureRequest(policy, session, pod); err != nil {
+		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "InvalidConfiguration", err.Error(), "", nil)
+	}
+	if err := r.setSessionStatus(ctx, key, phasePending, "CaptureStarting", "Connecting to a same-node Ready Agent", "", nil); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	root := r.Context
+	if root == nil {
+		root = context.Background()
+	}
+	runContext, cancel := context.WithCancel(root)
+	run := &captureRun{key: key, ctx: runContext, cancel: cancel, done: make(chan struct{}), configHash: hash}
+	r.mu.Lock()
+	if r.runs == nil {
+		r.runs = map[types.NamespacedName]*captureRun{}
+	}
+	r.runs[key] = run
+	r.mu.Unlock()
+	go r.runCapture(run)
+	return ctrl.Result{}, nil
+}
+
+func (r *SessionReconciler) prepareSessionGeneration(ctx context.Context, session *kubecapv1.CaptureSession, hash string, reconnect bool) error {
+	changed := false
+	if reconnect {
+		session.Status.Generation++
+		if session.Annotations == nil {
+			session.Annotations = map[string]string{}
+		}
+		session.Annotations[configHashAnnotation] = hash
+		changed = true
+	} else {
+		changed = advanceGeneration(session, hash)
+	}
+	if session.Status.SessionID == "" {
+		session.Status.SessionID = uuid.NewString()
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	desiredStatus := session.Status
+	if err := r.Update(ctx, session); err != nil {
+		return fmt.Errorf("update Session generation metadata: %w", err)
+	}
+	// The metadata update response carries the previously persisted status when
+	// the status subresource is enabled; write the intended new generation.
+	session.Status = desiredStatus
+	if err := r.Status().Update(ctx, session); err != nil {
+		return fmt.Errorf("update Session generation status: %w", err)
+	}
+	return nil
+}
+
+func (r *SessionReconciler) runCapture(run *captureRun) {
+	defer func() {
+		r.mu.Lock()
+		if r.runs[run.key] == run {
+			delete(r.runs, run.key)
+		}
+		r.mu.Unlock()
+		close(run.done)
+	}()
+
+	attempt := 0
+	reconnect := false
+	for run.ctx.Err() == nil {
+		ctx := run.ctx
+		session, policy, pod, err := r.loadCaptureObjects(ctx, run.key)
+		if err != nil {
+			if run.ctx.Err() != nil {
+				return
+			}
+			if apierrors.IsNotFound(err) {
+				_ = r.setSessionStatus(context.Background(), run.key, phaseCompleted, "TargetDeleted", err.Error(), "", nil)
+				return
+			}
+			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "KubernetesReadFailed", err.Error(), "", run)
+			if !r.sleepReconnect(ctx, attempt) {
+				return
+			}
+			attempt++
+			continue
+		}
+		hash := ConfigurationHash(policy.Spec)
+		run.setHash(hash)
+		agent, err := r.selectReadyAgent(ctx, session.Spec.NodeName)
+		if err != nil {
+			phase, reason := phasePending, "AgentUnavailable"
+			if reconnect {
+				phase = phaseDegraded
+			}
+			_ = r.setSessionStatus(context.Background(), run.key, phase, reason, err.Error(), "", run)
+			if !r.sleepReconnect(ctx, attempt) {
+				return
+			}
+			attempt++
+			continue
+		}
+		if err := r.prepareSessionGeneration(ctx, session, hash, reconnect); err != nil {
+			if run.ctx.Err() != nil {
+				return
+			}
+			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "GenerationUpdateFailed", err.Error(), agent.Name, run)
+			attempt++
+			if !r.sleepReconnect(ctx, attempt) {
+				return
+			}
+			continue
+		}
+		reconnect = true
+		request, err := ToCaptureRequest(policy, session, pod)
+		if err != nil {
+			_ = r.setSessionStatus(context.Background(), run.key, phaseFailed, "InvalidConfiguration", err.Error(), agent.Name, run)
+			return
+		}
+
+		generationContext, cancelGeneration := context.WithCancel(ctx)
+		stream, captureErr := r.Agent.Capture(generationContext, agent.Status.PodIP, request)
+		if captureErr != nil {
+			cancelGeneration()
+			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "AgentStreamFailed", captureErr.Error(), agent.Name, run)
+			if !r.sleepReconnect(ctx, attempt) {
+				return
+			}
+			attempt++
+			continue
+		}
+		_ = r.setSessionStatus(context.Background(), run.key, phaseRunning, "CaptureRunning", "Agent capture is active", agent.Name, run, stream.Info)
+		generationStats := ingest.NewSessionStats(request.SessionID, request.Generation)
+		run.startGeneration(generationStats)
+		metadata := traffic.SessionMetadata{
+			SessionID: request.SessionID, Namespace: session.Namespace,
+			WorkloadKind: policy.Spec.WorkloadRef.Kind, WorkloadName: policy.Spec.WorkloadRef.Name,
+			PodName: session.Spec.PodName, PodUID: session.Spec.PodUID, NodeName: session.Spec.NodeName,
+		}
+		ingestErr, streamErr := r.consumeGeneration(generationContext, cancelGeneration, run, metadata, stream, generationStats)
+		run.finishGeneration()
+		if run.ctx.Err() != nil {
+			return
+		}
+		if ingestErr != nil && !errors.Is(ingestErr, context.Canceled) && !errors.Is(ingestErr, context.DeadlineExceeded) {
+			_ = r.setSessionStatus(context.Background(), run.key, phaseFailed, "IngestionFailed", ingestErr.Error(), agent.Name, run, stream.Info)
+			return
+		}
+		if streamErr == nil {
+			streamErr = errors.New("Agent stream ended; reconnecting without backfill")
+		}
+		_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "AgentStreamEnded", streamErr.Error(), agent.Name, run, stream.Info)
+		if !r.sleepReconnect(ctx, attempt) {
+			return
+		}
+		attempt++
+	}
+}
+
+func (r *SessionReconciler) consumeGeneration(
+	ctx context.Context, cancel context.CancelFunc, run *captureRun, metadata traffic.SessionMetadata,
+	stream AgentStream, stats *ingest.SessionStatsHandle,
+) (ingestErr, streamErr error) {
+	defer cancel()
+	ingestDone := make(chan error, 1)
+	go func() {
+		ingestDone <- r.Ingester.RunSessionWithStats(ctx, metadata, stream.Packets, stats)
+	}()
+	statsChannel := stream.Stats
+	errorChannel := stream.Err
+	for ingestDone != nil || statsChannel != nil || errorChannel != nil {
+		select {
+		case <-run.ctx.Done():
+			cancel()
+		case value, ok := <-statsChannel:
+			if !ok {
+				statsChannel = nil
+				continue
+			}
+			run.setAgentStats(value)
+			_ = r.updateActiveStatus(context.Background(), run)
+		case err, ok := <-errorChannel:
+			if !ok {
+				errorChannel = nil
+				continue
+			}
+			if err != nil {
+				streamErr = err
+			}
+		case err := <-ingestDone:
+			ingestErr = err
+			ingestDone = nil
+			if err != nil {
+				cancel()
+			}
+		}
+	}
+	return ingestErr, streamErr
+}
+
+func (r *SessionReconciler) loadCaptureObjects(ctx context.Context, key types.NamespacedName) (*kubecapv1.CaptureSession, *kubecapv1.CapturePolicy, *corev1.Pod, error) {
+	session := &kubecapv1.CaptureSession{}
+	if err := r.Get(ctx, key, session); err != nil {
+		return nil, nil, nil, err
+	}
+	policy := &kubecapv1.CapturePolicy{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: session.Spec.PolicyRef}, policy); err != nil {
+		return nil, nil, nil, err
+	}
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: session.Spec.PodName}, pod); err != nil {
+		return nil, nil, nil, err
+	}
+	return session, policy, pod, nil
+}
+
+func (r *SessionReconciler) selectReadyAgent(ctx context.Context, nodeName string) (*corev1.Pod, error) {
+	pods := &corev1.PodList{}
+	var options []client.ListOption
+	if r.AgentNamespace != "" {
+		options = append(options, client.InNamespace(r.AgentNamespace))
+	}
+	if err := r.List(ctx, pods, options...); err != nil {
+		return nil, fmt.Errorf("list Agent Pods: %w", err)
+	}
+	matches := make([]*corev1.Pod, 0)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName != nodeName || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || pod.DeletionTimestamp != nil || !isAgentPod(pod) {
+			continue
+		}
+		ready := false
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if ready {
+			matches = append(matches, pod)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no Ready Agent is available on node %q", nodeName)
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Namespace != matches[j].Namespace {
+			return matches[i].Namespace < matches[j].Namespace
+		}
+		return matches[i].Name < matches[j].Name
+	})
+	return matches[0], nil
+}
+
+func isAgentPod(pod *corev1.Pod) bool {
+	labels := pod.Labels
+	return labels["app.kubernetes.io/name"] == "kubecap-agent" ||
+		labels["app.kubernetes.io/component"] == "agent" && labels["app.kubernetes.io/part-of"] == "kubecap" ||
+		labels["app"] == "kubecap-agent"
+}
+
+func hasRunningContainer(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.State.Running != nil && status.ContainerID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *SessionReconciler) reconnectDurations() (time.Duration, time.Duration) {
+	minimum, maximum := r.ReconnectMin, r.ReconnectMax
+	if minimum <= 0 {
+		minimum = defaultReconnectMin
+	}
+	if maximum < minimum {
+		maximum = defaultReconnectMax
+		if maximum < minimum {
+			maximum = minimum
+		}
+	}
+	return minimum, maximum
+}
+
+func (r *SessionReconciler) sleepReconnect(ctx context.Context, attempt int) bool {
+	minimum, maximum := r.reconnectDurations()
+	return sleepReconnect(ctx, attempt, minimum, maximum)
+}
+
+func sleepReconnect(ctx context.Context, attempt int, minimum, maximum time.Duration) bool {
+	base := minimum
+	for i := 0; i < attempt && base < maximum; i++ {
+		if base > maximum/2 {
+			base = maximum
+			break
+		}
+		base *= 2
+	}
+	if base > maximum {
+		base = maximum
+	}
+	jitterRange := base / 2
+	delay := base - jitterRange
+	if jitterRange > 0 {
+		delay += time.Duration(rand.Int63n(int64(jitterRange) + 1))
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (r *SessionReconciler) setSessionStatus(ctx context.Context, key types.NamespacedName, phase, reason, message, agentName string, run *captureRun, info ...capture.Info) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session := &kubecapv1.CaptureSession{}
+		if err := r.Get(ctx, key, session); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		session.Status.Phase = phase
+		if agentName != "" {
+			session.Status.AgentName = agentName
+		}
+		if len(info) > 0 {
+			session.Status.CaptureMode = string(info[0].Mode)
+			session.Status.FallbackReason = info[0].FallbackReason
+		}
+		if run != nil {
+			counters := run.snapshot()
+			session.Status.Received = counters.received
+			session.Status.Written = counters.written
+			session.Status.Dropped = counters.dropped
+		}
+		ready := metav1.ConditionFalse
+		if phase == phaseRunning {
+			ready = metav1.ConditionTrue
+		}
+		setCondition(&session.Status.Conditions, metav1.Condition{
+			Type: conditionReady, Status: ready, Reason: reason, Message: message, ObservedGeneration: session.Generation,
+		})
+		return r.Status().Update(ctx, session)
+	})
+}
+
+func (r *SessionReconciler) updateActiveStatus(ctx context.Context, run *captureRun) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session := &kubecapv1.CaptureSession{}
+		if err := r.Get(ctx, run.key, session); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		counters := run.snapshot()
+		session.Status.Received = counters.received
+		session.Status.Written = counters.written
+		session.Status.Dropped = counters.dropped
+		return r.Status().Update(ctx, session)
+	})
+}
+
+func (r *SessionReconciler) activeRun(key types.NamespacedName) *captureRun {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.runs[key]
+}
+
+func (r *SessionReconciler) stopActive(key types.NamespacedName) {
+	run := r.activeRun(key)
+	if run == nil {
+		return
+	}
+	run.cancel()
+	<-run.done
+}
+
+func (r *SessionReconciler) stopAll() {
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+	r.mu.Lock()
+	runs := make([]*captureRun, 0, len(r.runs))
+	for _, run := range r.runs {
+		runs = append(runs, run)
+	}
+	r.mu.Unlock()
+	for _, run := range runs {
+		run.cancel()
+	}
+	for _, run := range runs {
+		<-run.done
+	}
+}
+
+func (r *captureRun) hash() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.configHash
+}
+
+func (r *captureRun) setHash(hash string) {
+	r.mu.Lock()
+	r.configHash = hash
+	r.mu.Unlock()
+}
+
+func (r *captureRun) startGeneration(stats *ingest.SessionStatsHandle) {
+	r.mu.Lock()
+	r.current = stats
+	r.agentStats = capture.Stats{}
+	r.hasAgentStats = false
+	r.mu.Unlock()
+}
+
+func (r *captureRun) setAgentStats(stats capture.Stats) {
+	r.mu.Lock()
+	r.agentStats = stats
+	r.hasAgentStats = true
+	r.mu.Unlock()
+}
+
+func (r *captureRun) finishGeneration() {
+	r.mu.Lock()
+	r.totals = r.countersLocked()
+	r.current = nil
+	r.agentStats = capture.Stats{}
+	r.hasAgentStats = false
+	r.mu.Unlock()
+}
+
+func (r *captureRun) snapshot() sessionCounters {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.countersLocked()
+}
+
+func (r *captureRun) countersLocked() sessionCounters {
+	counters := r.totals
+	if r.current == nil {
+		return counters
+	}
+	current := r.current.Snapshot()
+	agentDropped := uint64(0)
+	if r.hasAgentStats {
+		agentDropped = r.agentStats.RateDropped + r.agentStats.RingBufferDropped + r.agentStats.QueueDropped
+	}
+	received := current.Received + agentDropped
+	if r.hasAgentStats && r.agentStats.Received > received {
+		received = r.agentStats.Received
+	}
+	counters.received += received
+	counters.written += current.Persisted
+	counters.dropped += current.Dropped + agentDropped
+	return counters
+}
+
+func (r *SessionReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		r.mu.Lock()
+		if r.Context == nil {
+			r.Context = ctx
+		}
+		r.mu.Unlock()
+		<-ctx.Done()
+		r.stopAll()
+		return nil
+	})); err != nil {
+		return err
+	}
+	return builder.ControllerManagedBy(mgr).
+		For(&kubecapv1.CaptureSession{}).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.sessionRequestsForPod)).
+		Watches(&kubecapv1.CapturePolicy{}, handler.EnqueueRequestsFromMapFunc(r.sessionRequestsForPolicy)).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 1}).
+		Complete(r)
+}
+
+func (r *SessionReconciler) sessionRequestsForPolicy(ctx context.Context, object client.Object) []ctrl.Request {
+	sessions := &kubecapv1.CaptureSessionList{}
+	if err := r.List(ctx, sessions, client.InNamespace(object.GetNamespace())); err != nil {
+		return nil
+	}
+	var requests []ctrl.Request
+	for _, session := range sessions.Items {
+		if session.Spec.PolicyRef == object.GetName() {
+			requests = append(requests, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: session.Namespace, Name: session.Name}})
+		}
+	}
+	return requests
+}
+
+func (r *SessionReconciler) sessionRequestsForPod(ctx context.Context, object client.Object) []ctrl.Request {
+	pod, ok := object.(*corev1.Pod)
+	if !ok {
+		return nil
+	}
+	sessions := &kubecapv1.CaptureSessionList{}
+	if err := r.List(ctx, sessions); err != nil {
+		return nil
+	}
+	var requests []ctrl.Request
+	agentPod := isAgentPod(pod)
+	for _, session := range sessions.Items {
+		if agentPod && session.Spec.NodeName == pod.Spec.NodeName || !agentPod && session.Namespace == pod.Namespace && session.Spec.PodName == pod.Name {
+			requests = append(requests, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: session.Namespace, Name: session.Name}})
+		}
+	}
+	return requests
+}
