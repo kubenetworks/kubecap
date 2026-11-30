@@ -76,12 +76,18 @@ func DecodePacket(p capture.Packet, metadata traffic.SessionMetadata) traffic.Pa
 			record.DstPort = uint16Pointer(uint16(transport.DstPort))
 			flags := normalizeTCPFlags(transport)
 			record.TCPFlags = &flags
+			record.TCPSequence = transport.Seq
+			record.SYN = transport.SYN
+			record.FIN = transport.FIN
+			record.RST = transport.RST
+			record.ApplicationPayload = transport.Payload
 		}
 	case *layers.UDP:
 		record.TransportProtocol = "UDP"
 		if len(transport.Contents) >= 8 {
 			record.SrcPort = uint16Pointer(uint16(transport.SrcPort))
 			record.DstPort = uint16Pointer(uint16(transport.DstPort))
+			record.ApplicationPayload = transport.Payload
 		}
 	}
 	if _, ok := decoded.Layer(layers.LayerTypeICMPv4).(*layers.ICMPv4); ok {

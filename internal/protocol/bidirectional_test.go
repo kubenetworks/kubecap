@@ -39,6 +39,26 @@ func TestAcceptSegmentSYNAndBidirectionalCorrelation(t *testing.T) {
 	}
 }
 
+func TestAcceptSegmentDetectsHTTPRequestInEitherDirection(t *testing.T) {
+	for _, requestDirection := range []Direction{DirectionClientToServer, DirectionServerToClient} {
+		r := NewReassembler(4096, 4096)
+		request := []byte("GET /canonical HTTP/1.1\r\nHost: example\r\n\r\n")
+		messages := r.AcceptSegment(Segment{ConnectionID: 99, Direction: requestDirection, TCPSequence: 100, PacketSequence: 1, Data: request})
+		if len(messages) != 1 || messages[0].Summary != "GET /canonical" {
+			t.Fatalf("request direction %d messages = %#v", requestDirection, messages)
+		}
+		responseDirection := Direction(1 - requestDirection)
+		response := []byte("HTTP/1.1 204 No Content\r\n\r\n")
+		messages = r.AcceptSegment(Segment{ConnectionID: 99, Direction: responseDirection, TCPSequence: 900, PacketSequence: 2, Data: response})
+		if len(messages) != 1 {
+			t.Fatalf("response direction %d messages = %#v", responseDirection, messages)
+		}
+		if got := messageDetails(t, messages[0].RedactedDetailsJSON)["request_message_id"]; got != float64(1) {
+			t.Fatalf("response direction %d correlation = %#v, want 1", responseDirection, got)
+		}
+	}
+}
+
 func TestAcceptSegmentMidstreamAndCustomHTTPTokenMethod(t *testing.T) {
 	r := NewReassembler(4096, 4096)
 	request := []byte("PROPFIND /midstream HTTP/1.1\r\nHost: example\r\nContent-Length: 3\r\n\r\nabc")

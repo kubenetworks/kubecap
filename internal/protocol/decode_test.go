@@ -63,6 +63,24 @@ func TestDecodePacket(t *testing.T) {
 	}
 }
 
+func TestDecodePacketRetainsTransientTransportFields(t *testing.T) {
+	eth := layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
+	ip := layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}}
+	tcp := layers.TCP{SrcPort: 12345, DstPort: 80, Seq: 0xf1234567, SYN: true, FIN: true, RST: true, Window: 65535}
+	if err := tcp.SetNetworkLayerForChecksum(&ip); err != nil {
+		t.Fatal(err)
+	}
+	payload := gopacket.Payload("GET /private?token=secret HTTP/1.1\r\n\r\n")
+	got := DecodePacket(testPacket(serializeLayers(t, &eth, &ip, &tcp, payload), 1), traffic.SessionMetadata{})
+
+	if got.TCPSequence != 0xf1234567 || !got.SYN || !got.FIN || !got.RST {
+		t.Fatalf("TCP stream fields were not retained: %#v", got)
+	}
+	if !reflect.DeepEqual(got.ApplicationPayload, []byte(payload)) {
+		t.Fatalf("ApplicationPayload = %q, want %q", got.ApplicationPayload, payload)
+	}
+}
+
 func TestDecodePacketIPv6TCPAndAllFlags(t *testing.T) {
 	eth := layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv6}
 	ip := layers.IPv6{

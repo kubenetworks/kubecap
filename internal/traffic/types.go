@@ -29,6 +29,12 @@ type PacketRecord struct {
 	Layers               []string
 	Summary, DetailsJSON string
 	ParseError           string
+
+	// Transient stream fields feed application parsing. ApplicationPayload is
+	// deliberately not a storage column; RawPacket.Data remains authoritative.
+	TCPSequence        uint32
+	SYN, FIN, RST      bool
+	ApplicationPayload []byte
 }
 
 type RawPacket struct {
