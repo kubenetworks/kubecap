@@ -32,6 +32,14 @@ func TestExplicitEBPFRejectsLibpcapOnlyOptions(t *testing.T) {
 	}
 }
 
+func TestSelectModeRejectsInvalidModeWithLibpcapOnlyOptions(t *testing.T) {
+	req := withBPF(validRequest())
+	req.Mode = Mode("invalid")
+	if _, err := SelectMode(req, Capabilities{EBPF: true, Libpcap: true}); err == nil {
+		t.Fatal("expected invalid capture mode error")
+	}
+}
+
 func TestHostNetworkIsUnsupported(t *testing.T) {
 	req := validRequest()
 	if _, err := SelectMode(req, Capabilities{EBPF: true, Libpcap: true, HostNetwork: true}); err == nil {
