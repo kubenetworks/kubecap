@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package kubecap.agent.v1;
+
+option go_package = "github.com/kubenetworks/kubecap/api/agent/v1;agentv1";
+
+service Agent {
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  rpc Capture(CaptureRequest) returns (stream CaptureEvent);
+}
+
+message GetInfoRequest {}
+
+message GetInfoResponse {
+  string version = 1;
+  string node = 2;
+  string kernel = 3;
+  string architecture = 4;
+  bool btf = 5;
+  bool ebpf = 6;
+  bool libpcap = 7;
+}
+
+message PortRange {
+  uint32 first = 1;
+  uint32 last = 2;
+}
+
+message Filter {
+  repeated string protocols = 1;
+  repeated string source_cidrs = 2;
+  repeated string destination_cidrs = 3;
+  repeated PortRange source_ports = 4;
+  repeated PortRange destination_ports = 5;
+}
+
+message CaptureRequest {
+  string session_id = 1;
+  uint64 generation = 2;
+  string pod_uid = 3;
+  string container_id = 4;
+  string mode = 5;
+  string interface = 6;
+  Filter filter = 7;
+  string bpf_filter = 8;
+  uint32 snap_len = 9;
+  uint64 max_packets_per_second = 10;
+  uint64 max_bytes_per_second = 11;
+  bool host_network = 12;
+  string configuration_version = 13;
+}
+
+message PacketEvent {
+  string session_id = 1;
+  uint64 generation = 2;
+  uint64 sequence = 3;
+  int64 timestamp_ns = 4;
+  uint32 link_type = 5;
+  string direction = 6;
+  uint32 original_length = 7;
+  bytes captured_bytes = 8;
+}
+
+message Info {
+  string mode = 1;
+  uint32 link_type = 2;
+  string host_interface = 3;
+  string fallback_reason = 4;
+}
+
+message Stats {
+  uint64 received = 1;
+  uint64 sent = 2;
+  uint64 rate_dropped = 3;
+  uint64 ring_buffer_dropped = 4;
+  uint64 queue_dropped = 5;
+}
+
+message PacketBatch {
+  repeated PacketEvent packets = 1;
+}
+
+message CaptureEvent {
+  oneof payload {
+    Info info = 1;
+    PacketBatch batch = 2;
+    Stats stats = 3;
+  }
+}
