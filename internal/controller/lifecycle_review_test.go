@@ -14,6 +14,7 @@ import (
 	"github.com/kubenetworks/kubecap/internal/traffic"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
@@ -268,6 +269,80 @@ func TestGenerationPersistenceRetriesWithoutAgentOrExtraIncrement(t *testing.T) 
 			}
 			if got := readSession(t, c, session); got.Status.Generation != 1 || agent.requestCount() != 1 {
 				t.Fatalf("stable reconciliation changed generation/calls: %d/%d", got.Status.Generation, agent.requestCount())
+			}
+		})
+	}
+}
+
+func TestRolloverCountersSurviveGenerationAndStartingStatusFailures(t *testing.T) {
+	for _, failurePoint := range []string{"generation status", "CaptureStarting"} {
+		t.Run(failurePoint, func(t *testing.T) {
+			policy, pod, session := testSessionResources()
+			agentPod := testAgentPod("agent-a", "node-a", true)
+			writer := &lifecycleWriter{written: make(chan struct{}, 1)}
+			var armed, failed atomic.Bool
+			injected := errors.New("injected rollover status failure")
+			funcs := interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				session := obj.(*kubecapv1.CaptureSession)
+				atFailurePoint := name == "status"
+				if failurePoint == "CaptureStarting" {
+					condition := meta.FindStatusCondition(session.Status.Conditions, conditionReady)
+					atFailurePoint = atFailurePoint && condition != nil && condition.Reason == "CaptureStarting"
+				}
+				if atFailurePoint && armed.Load() && failed.CompareAndSwap(false, true) {
+					return injected
+				}
+				return c.Status().Update(ctx, obj, opts...)
+			}}
+			c := newLifecycleControllerClient(t, funcs, policy, pod, session, agentPod)
+			agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, request capture.Request, call int) (AgentStream, error) {
+				switch call {
+				case 1:
+					return lifecycleStreamWithPacket(ctx, request.Generation), nil
+				case 2:
+					return blockingAgentStream(ctx, capture.Info{Mode: capture.ModeEBPF}), nil
+				default:
+					return AgentStream{}, errors.New("unexpected extra Agent call")
+				}
+			}}
+			reconciler := newLifecycleSessionReconciler(t, c, agent, writer)
+			if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+				t.Fatal(err)
+			}
+			waitWriter(t, writer)
+			updated := &kubecapv1.CapturePolicy{}
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: policy.Name}, updated); err != nil {
+				t.Fatal(err)
+			}
+			updated.Spec.BPFFilter = "tcp"
+			if err := c.Update(context.Background(), updated); err != nil {
+				t.Fatal(err)
+			}
+			armed.Store(true)
+			if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); !errors.Is(err, injected) {
+				t.Fatalf("rollover error=%v, want injected %s failure", err, failurePoint)
+			}
+			if calls := agent.requestCount(); calls != 1 {
+				t.Fatalf("Agent calls after failed rollover=%d", calls)
+			}
+			persisted := readSession(t, c, session)
+			wantGeneration := uint64(2)
+			if failurePoint == "generation status" {
+				wantGeneration = 1
+			}
+			if persisted.Status.Generation != wantGeneration {
+				t.Fatalf("persisted generation after %s failure=%d, want %d", failurePoint, persisted.Status.Generation, wantGeneration)
+			}
+			if failurePoint == "CaptureStarting" && (persisted.Status.Received != 1 || persisted.Status.Written != 1) {
+				t.Fatalf("successful generation write omitted inherited counters: %#v", persisted.Status)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return agent.requestCount() == 2 })
+			got := readSession(t, c, session)
+			if got.Status.Generation != 2 || got.Status.Received != 1 || got.Status.Written != 1 || got.Status.Dropped != 0 {
+				t.Fatalf("recovered rollover status=%#v, want generation 2 counters 1/1/0", got.Status)
 			}
 		})
 	}

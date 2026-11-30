@@ -66,6 +66,12 @@ type SessionReconciler struct {
 	reconcileMu sync.Mutex
 	mu          sync.Mutex
 	runs        map[types.NamespacedName]*captureRun
+	pending     map[types.NamespacedName]*pendingCapture
+}
+
+type pendingCapture struct {
+	counters            sessionCounters
+	generationPersisted bool
 }
 
 type captureRun struct {
@@ -88,6 +94,52 @@ type sessionCounters struct {
 
 func countersFromStatus(status kubecapv1.CaptureSessionStatus) sessionCounters {
 	return sessionCounters{received: status.Received, written: status.Written, dropped: status.Dropped}
+}
+
+func (r *SessionReconciler) retainPendingCounters(key types.NamespacedName, counters sessionCounters) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending == nil {
+		r.pending = map[types.NamespacedName]*pendingCapture{}
+	}
+	r.pending[key] = &pendingCapture{counters: counters}
+}
+
+func (r *SessionReconciler) pendingCounters(key types.NamespacedName) (sessionCounters, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := r.pending[key]
+	if pending == nil {
+		return sessionCounters{}, false
+	}
+	return pending.counters, true
+}
+
+func (r *SessionReconciler) countersForRestart(key types.NamespacedName, status kubecapv1.CaptureSessionStatus) sessionCounters {
+	if counters, ok := r.pendingCounters(key); ok {
+		return counters
+	}
+	return countersFromStatus(status)
+}
+
+func (r *SessionReconciler) pendingGenerationPersisted(key types.NamespacedName) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pending[key] != nil && r.pending[key].generationPersisted
+}
+
+func (r *SessionReconciler) markPendingGenerationPersisted(key types.NamespacedName) {
+	r.mu.Lock()
+	if pending := r.pending[key]; pending != nil {
+		pending.generationPersisted = true
+	}
+	r.mu.Unlock()
+}
+
+func (r *SessionReconciler) clearPending(key types.NamespacedName) {
+	r.mu.Lock()
+	delete(r.pending, key)
+	r.mu.Unlock()
 }
 
 func terminalFailedConfiguration(session *kubecapv1.CaptureSession, hash string) bool {
@@ -117,6 +169,7 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if err := r.Get(ctx, key, session); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.stopActive(key)
+			r.clearPending(key)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -125,6 +178,9 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if err := r.Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.PodName}, pod); err != nil {
 		if apierrors.IsNotFound(err) {
 			stopped := r.stopAndGetRun(key)
+			if stopped != nil {
+				r.retainPendingCounters(key, stopped.snapshot())
+			}
 			return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodDeleted", "Target Pod was deleted", "", stopped)
 		}
 		return ctrl.Result{}, err
@@ -133,6 +189,9 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if err := r.Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.PolicyRef}, policy); err != nil {
 		if apierrors.IsNotFound(err) {
 			stopped := r.stopAndGetRun(key)
+			if stopped != nil {
+				r.retainPendingCounters(key, stopped.snapshot())
+			}
 			if err := r.setSessionStatus(ctx, key, phasePending, "PolicyDeleted", "Waiting for a replacement CapturePolicy", "", stopped); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -142,10 +201,16 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	}
 	if pod.UID != "" && session.Spec.PodUID != string(pod.UID) {
 		stopped := r.stopAndGetRun(key)
+		if stopped != nil {
+			r.retainPendingCounters(key, stopped.snapshot())
+		}
 		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseCompleted, "PodReplaced", "Target Pod was replaced by a new UID", "", stopped)
 	}
 	if pod.UID == "" || session.Spec.NodeName != pod.Spec.NodeName {
 		stopped := r.stopAndGetRun(key)
+		if stopped != nil {
+			r.retainPendingCounters(key, stopped.snapshot())
+		}
 		return ctrl.Result{}, r.setSessionStatus(ctx, key, phaseFailed, "PodIdentityChanged", "Session Pod UID and node are immutable", "", stopped)
 	}
 	hash := ConfigurationHash(policy.Spec)
@@ -153,11 +218,12 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if active != nil && active.hash() == hash {
 		return ctrl.Result{}, r.updateActiveStatus(ctx, active)
 	}
-	inherited := countersFromStatus(session.Status)
+	inherited := r.countersForRestart(key, session.Status)
 	var stopped *captureRun
 	if active != nil {
 		stopped = r.stopAndGetRun(key)
 		inherited = stopped.snapshot()
+		r.retainPendingCounters(key, inherited)
 	}
 	if session.Status.Phase == phaseCompleted || terminalFailedConfiguration(session, hash) {
 		return ctrl.Result{}, nil
@@ -177,7 +243,8 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		}
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
-	if err := r.prepareSessionGeneration(ctx, session, hash, session.Status.Generation > 0); err != nil {
+	reconnect := session.Status.Generation > 0 && !r.pendingGenerationPersisted(key)
+	if err := r.prepareSessionGeneration(ctx, session, hash, reconnect); err != nil {
 		return ctrl.Result{}, err
 	}
 	if _, err := ToCaptureRequest(policy, session, pod); err != nil {
@@ -204,6 +271,7 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		r.runs = map[types.NamespacedName]*captureRun{}
 	}
 	r.runs[key] = run
+	delete(r.pending, key) // replacement now owns the finalized totals
 	r.mu.Unlock()
 	go r.runCapture(run)
 	return ctrl.Result{}, nil
@@ -219,6 +287,11 @@ func (r *SessionReconciler) prepareSessionGeneration(ctx context.Context, sessio
 		return nil
 	}
 	desiredStatus := session.Status
+	if counters, ok := r.pendingCounters(types.NamespacedName{Namespace: session.Namespace, Name: session.Name}); ok {
+		desiredStatus.Received = counters.received
+		desiredStatus.Written = counters.written
+		desiredStatus.Dropped = counters.dropped
+	}
 	if err := r.Update(ctx, session); err != nil {
 		return fmt.Errorf("update Session generation metadata: %w", err)
 	}
@@ -228,6 +301,7 @@ func (r *SessionReconciler) prepareSessionGeneration(ctx context.Context, sessio
 	if err := r.Status().Update(ctx, session); err != nil {
 		return fmt.Errorf("update Session generation status: %w", err)
 	}
+	r.markPendingGenerationPersisted(types.NamespacedName{Namespace: session.Namespace, Name: session.Name})
 	return nil
 }
 
@@ -556,6 +630,10 @@ func (r *SessionReconciler) setSessionStatus(ctx context.Context, key types.Name
 			session.Status.Received = counters.received
 			session.Status.Written = counters.written
 			session.Status.Dropped = counters.dropped
+		} else if counters, ok := r.pendingCounters(key); ok {
+			session.Status.Received = counters.received
+			session.Status.Written = counters.written
+			session.Status.Dropped = counters.dropped
 		}
 		ready := metav1.ConditionFalse
 		if phase == phaseRunning {
@@ -564,7 +642,13 @@ func (r *SessionReconciler) setSessionStatus(ctx context.Context, key types.Name
 		setCondition(&session.Status.Conditions, metav1.Condition{
 			Type: conditionReady, Status: ready, Reason: reason, Message: message, ObservedGeneration: session.Generation,
 		})
-		return r.Status().Update(ctx, session)
+		if err := r.Status().Update(ctx, session); err != nil {
+			return err
+		}
+		if phase == phaseCompleted || phase == phaseFailed {
+			r.clearPending(key)
+		}
+		return nil
 	})
 }
 
