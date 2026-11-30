@@ -51,26 +51,38 @@ func DecodePacket(p capture.Packet, metadata traffic.SessionMetadata) traffic.Pa
 
 	if ip, ok := decoded.Layer(layers.LayerTypeIPv4).(*layers.IPv4); ok {
 		record.IPVersion = 4
-		record.SrcIP = ip.SrcIP.String()
-		record.DstIP = ip.DstIP.String()
+		if len(ip.SrcIP) > 0 {
+			record.SrcIP = ip.SrcIP.String()
+		}
+		if len(ip.DstIP) > 0 {
+			record.DstIP = ip.DstIP.String()
+		}
 	}
 	if ip, ok := decoded.Layer(layers.LayerTypeIPv6).(*layers.IPv6); ok {
 		record.IPVersion = 6
-		record.SrcIP = ip.SrcIP.String()
-		record.DstIP = ip.DstIP.String()
+		if len(ip.SrcIP) > 0 {
+			record.SrcIP = ip.SrcIP.String()
+		}
+		if len(ip.DstIP) > 0 {
+			record.DstIP = ip.DstIP.String()
+		}
 	}
 
 	switch transport := decoded.TransportLayer().(type) {
 	case *layers.TCP:
 		record.TransportProtocol = "TCP"
-		record.SrcPort = uint16Pointer(uint16(transport.SrcPort))
-		record.DstPort = uint16Pointer(uint16(transport.DstPort))
-		flags := normalizeTCPFlags(transport)
-		record.TCPFlags = &flags
+		if len(transport.Contents) >= 20 {
+			record.SrcPort = uint16Pointer(uint16(transport.SrcPort))
+			record.DstPort = uint16Pointer(uint16(transport.DstPort))
+			flags := normalizeTCPFlags(transport)
+			record.TCPFlags = &flags
+		}
 	case *layers.UDP:
 		record.TransportProtocol = "UDP"
-		record.SrcPort = uint16Pointer(uint16(transport.SrcPort))
-		record.DstPort = uint16Pointer(uint16(transport.DstPort))
+		if len(transport.Contents) >= 8 {
+			record.SrcPort = uint16Pointer(uint16(transport.SrcPort))
+			record.DstPort = uint16Pointer(uint16(transport.DstPort))
+		}
 	}
 	if _, ok := decoded.Layer(layers.LayerTypeICMPv4).(*layers.ICMPv4); ok {
 		record.TransportProtocol = "ICMP"
