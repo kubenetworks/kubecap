@@ -1,9 +1,11 @@
 package libpcap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"reflect"
@@ -41,8 +43,8 @@ func TestEngineRun(t *testing.T) {
 			DestinationPorts: []capture.PortRange{{First: 80, Last: 80}},
 		},
 	}
-	if err := engine.Run(context.Background(), req, out); err != nil {
-		t.Fatalf("Run() error = %v", err)
+	if err := engine.Run(context.Background(), req, out); err == nil || err.Error() != "unexpected tcpdump exit" {
+		t.Fatalf("Run() error = %v; want unexpected tcpdump exit", err)
 	}
 	if locator.gotContainerID != req.ContainerID || locator.gotNamespacePID != 42 {
 		t.Fatalf("locator calls = container %q, PID %d; want %q, 42", locator.gotContainerID, locator.gotNamespacePID, req.ContainerID)
@@ -94,14 +96,43 @@ func TestEngineUsesOriginalBPFFilter(t *testing.T) {
 		BPFFilter:   "tcp dst port 443 and (host 192.0.2.1 or host 192.0.2.2)",
 		Filter:      capture.Filter{Protocols: []string{"udp"}},
 	}
-	if err := engine.Run(context.Background(), req, out); err != nil {
-		t.Fatalf("Run() error = %v", err)
+	if err := engine.Run(context.Background(), req, out); err == nil || err.Error() != "unexpected tcpdump exit" {
+		t.Fatalf("Run() error = %v; want unexpected tcpdump exit", err)
 	}
 	if got := helper.args[len(helper.args)-1]; got != req.BPFFilter {
 		t.Fatalf("BPF argument = %q; want original %q", got, req.BPFFilter)
 	}
 	if got := helper.args[len(helper.args)-2]; got != "--" {
 		t.Fatalf("argument before BPF = %q; want --", got)
+	}
+}
+
+func TestEngineCleanExitIsUnexpected(t *testing.T) {
+	locator := &fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}
+	engine := New(locator).(*Engine)
+	helper := &helperCommand{}
+	engine.commandContext = helper.commandContext("pcap", "")
+	err := engine.Run(context.Background(), capture.Request{
+		SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
+	}, make(chan capture.Event, 2))
+	if err == nil || err.Error() != "unexpected tcpdump exit" {
+		t.Fatalf("Run() error = %v; want unexpected tcpdump exit", err)
+	}
+}
+
+func TestEnginePreservesReadFailureAfterCleanup(t *testing.T) {
+	locator := &fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}
+	engine := New(locator).(*Engine)
+	helper := &helperCommand{}
+	engine.commandContext = helper.commandContext("truncated", "")
+	err := engine.Run(context.Background(), capture.Request{
+		SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
+	}, make(chan capture.Event, 1))
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Run() error = %v; want wrapped io.ErrUnexpectedEOF after cleanup kill", err)
+	}
+	if helper.cmd == nil || helper.cmd.ProcessState == nil {
+		t.Fatal("Run() returned without waiting for cleanup kill")
 	}
 }
 
@@ -196,6 +227,24 @@ func TestLibpcapEngineHelperProcess(t *testing.T) {
 			os.Exit(2)
 		}
 		os.Exit(0)
+	case "truncated":
+		var data bytes.Buffer
+		writer := pcapgo.NewWriterNanos(&data)
+		if err := writer.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
+			os.Exit(2)
+		}
+		payload := []byte{0, 1, 2, 3}
+		if err := writer.WritePacket(gopacketCaptureInfo(time.Unix(12, 34), len(payload)), payload); err != nil {
+			os.Exit(2)
+		}
+		truncated := data.Bytes()[:data.Len()-2]
+		if _, err := os.Stdout.Write(truncated); err != nil {
+			os.Exit(2)
+		}
+		_ = os.Stdout.Close()
+		for {
+			time.Sleep(time.Hour)
+		}
 	case "block":
 		if err := os.WriteFile(os.Getenv("LIBPCAP_ENGINE_HELPER_STARTED"), []byte(fmt.Sprint(os.Getpid())), 0o600); err != nil {
 			os.Exit(2)

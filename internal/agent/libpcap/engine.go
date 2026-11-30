@@ -3,11 +3,13 @@ package libpcap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/kubenetworks/kubecap/internal/agent/target"
 	"github.com/kubenetworks/kubecap/internal/capture"
@@ -83,13 +85,17 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 	})
 	close(readerDone)
 	_ = stdout.Close()
+	cleanupKill := false
 	if readErr != nil && ctx.Err() == nil {
-		_ = cmd.Process.Kill()
+		cleanupKill = cmd.Process.Kill() == nil
 	}
 	waitErr := cmd.Wait()
 
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if cleanupKill && processWasKilled(waitErr) {
+		return fmt.Errorf("read tcpdump PCAP: %w", readErr)
 	}
 	if waitErr != nil {
 		if diagnostic := strings.TrimSpace(stderr.String()); diagnostic != "" {
@@ -97,10 +103,19 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		}
 		return fmt.Errorf("tcpdump: %w", waitErr)
 	}
-	if readErr != nil {
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return fmt.Errorf("read tcpdump PCAP: %w", readErr)
 	}
-	return nil
+	return errors.New("unexpected tcpdump exit")
+}
+
+func processWasKilled(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == syscall.SIGKILL
 }
 
 func emitEvent(ctx context.Context, out chan<- capture.Event, event capture.Event) error {
