@@ -68,25 +68,39 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 		}
 		return captureTerminalError(stream.Context(), sendErr, <-done)
 	}
+	seenInfo := false
 	for {
 		select {
 		case <-stream.Context().Done():
 			return finish(nil)
 		case event, ok := <-events:
 			if !ok {
+				if !seenInfo {
+					engineErr := <-done
+					if engineErr == nil && stream.Context().Err() == nil {
+						return status.Error(codes.Internal, "capture engine completed without initial Info")
+					}
+					return captureTerminalError(stream.Context(), nil, engineErr)
+				}
 				if err := flush(); err != nil {
 					return finish(err)
 				}
 				return captureTerminalError(stream.Context(), nil, <-done)
 			}
-			switch {
-			case event.Info != nil:
-				if err := flush(); err != nil {
-					return finish(err)
+			if !seenInfo {
+				if event.Info == nil || event.Packet != nil || event.Stats != nil {
+					return finish(status.Error(codes.Internal, "first capture event must be exactly one Info"))
 				}
+				seenInfo = true
 				if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Info{Info: InfoToProto(*event.Info)}}); err != nil {
 					return finish(err)
 				}
+				continue
+			}
+			if event.Info != nil {
+				return finish(status.Error(codes.Internal, "capture engine emitted duplicate Info"))
+			}
+			switch {
 			case event.Packet != nil:
 				batch = append(batch, PacketToProto(*event.Packet))
 				if len(batch) == 256 {
