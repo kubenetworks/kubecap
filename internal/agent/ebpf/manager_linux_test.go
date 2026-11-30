@@ -10,6 +10,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,10 +58,11 @@ func (r *fakeRingReader) Close() error {
 }
 
 type fakeSessionMap struct {
-	mu      sync.Mutex
-	values  map[uint32]bpfSessionConfig
-	deletes []uint32
-	updates int
+	mu         sync.Mutex
+	values     map[uint32]bpfSessionConfig
+	deletes    []uint32
+	updates    int
+	deleteHook func(interface{}) error
 }
 
 func newFakeSessionMap() *fakeSessionMap {
@@ -77,11 +79,25 @@ func (m *fakeSessionMap) Update(key, value interface{}, _ ciliumbpf.MapUpdateFla
 
 func (m *fakeSessionMap) Delete(key interface{}) error {
 	m.mu.Lock()
+	hook := m.deleteHook
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(key); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	index := key.(uint32)
 	delete(m.values, index)
 	m.deletes = append(m.deletes, index)
 	return nil
+}
+
+func (m *fakeSessionMap) setDeleteHook(hook func(interface{}) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleteHook = hook
 }
 
 func (m *fakeSessionMap) Lookup(key, value interface{}) error {
@@ -108,6 +124,7 @@ type fakeTC struct {
 	qdiscs         map[int]bool
 	addErr         error
 	addCalls       int
+	addHook        func(netlink.Filter) error
 	delHook        func(netlink.Filter) error
 	maxKubeFilters int
 }
@@ -142,6 +159,11 @@ func (f *fakeTC) FilterAdd(filter netlink.Filter) error {
 	f.addCalls++
 	if f.addErr != nil {
 		return f.addErr
+	}
+	if f.addHook != nil {
+		if err := f.addHook(filter); err != nil {
+			return err
+		}
 	}
 	key := fakeFilterKeyOf(filter)
 	if _, exists := f.filters[key]; exists {
@@ -179,6 +201,12 @@ func (f *fakeTC) FilterDel(filter netlink.Filter) error {
 	defer f.mu.Unlock()
 	delete(f.filters, key)
 	return nil
+}
+
+func (f *fakeTC) setAddHook(hook func(netlink.Filter) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addHook = hook
 }
 
 func (f *fakeTC) setDeleteHook(hook func(netlink.Filter) error) {
@@ -496,6 +524,214 @@ func TestReplacementAbortsWhenPredecessorDetachFails(t *testing.T) {
 	}
 }
 
+func TestDetachFailureTerminatesManagerForRetriesAndOtherSessions(t *testing.T) {
+	tests := []struct {
+		name     string
+		retryReq capture.Request
+	}{
+		{name: "same session retry", retryReq: managerRequest(managerSessionA, 2)},
+		{name: "different session on same interface", retryReq: managerRequest(managerSessionB, 1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, _, sessions, tc := newFakeManager(t)
+			cancelFirst, _, firstDone := startFakeCapture(t, manager, managerRequest(managerSessionA, 1), 11)
+			detachErr := errors.New("owned filter detach failed")
+			tc.setDeleteHook(func(filter netlink.Filter) error {
+				if filter.Attrs().Parent == netlink.HANDLE_MIN_INGRESS {
+					return detachErr
+				}
+				return nil
+			})
+			cancelFirst()
+			if err := waitCaptureError(t, firstDone); !errors.Is(err, detachErr) {
+				t.Fatalf("first capture error = %v; want detach failure", err)
+			}
+			tc.setDeleteHook(nil)
+			assertTerminalFailureRejectsCaptureOn(t, manager, sessions, tc, tt.retryReq, 11, detachErr)
+		})
+	}
+}
+
+func TestDetachFailureRejectsCaptureBeforeRemainingCleanupCompletes(t *testing.T) {
+	manager, _, sessions, tc := newFakeManager(t)
+	cancelFirst, _, firstDone := startFakeCapture(t, manager, managerRequest(managerSessionA, 1), 11)
+	detachErr := errors.New("owned filter detach failed")
+	tc.setDeleteHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent == netlink.HANDLE_MIN_INGRESS {
+			return detachErr
+		}
+		return nil
+	})
+
+	mapDeleteStarted := make(chan struct{})
+	releaseMapDelete := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMapDelete) }) }
+	defer release()
+	sessions.setDeleteHook(func(interface{}) error {
+		select {
+		case <-mapDeleteStarted:
+		default:
+			close(mapDeleteStarted)
+		}
+		<-releaseMapDelete
+		return nil
+	})
+	cancelFirst()
+	select {
+	case <-mapDeleteStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("capture did not reach blocked map cleanup")
+	}
+
+	cancelSecond, secondOut, secondDone := beginFakeCapture(manager, managerRequest(managerSessionB, 1), 11)
+	defer cancelSecond()
+	select {
+	case err := <-secondDone:
+		var capability *capture.CapabilityError
+		if !errors.Is(err, detachErr) || errors.As(err, &capability) {
+			t.Fatalf("capture during remaining cleanup = %v; want plain terminal detach error", err)
+		}
+	case event := <-secondOut:
+		t.Fatalf("different session attached during remaining cleanup: %#v", event)
+	case <-time.After(3 * time.Second):
+		t.Fatal("capture during remaining cleanup did not reject terminal detach failure")
+	}
+	if updates, adds := fakeCounts(sessions, tc); updates != 1 || adds != 2 {
+		t.Fatalf("capture during remaining cleanup performed setup: updates=%d adds=%d", updates, adds)
+	}
+	release()
+	if err := waitCaptureError(t, firstDone); !errors.Is(err, detachErr) {
+		t.Fatalf("first capture error = %v; want detach failure", err)
+	}
+}
+
+func TestPartialAttachRollbackFailureRejectsQueuedSuccessor(t *testing.T) {
+	manager, _, sessions, tc := newFakeManager(t)
+	attachErr := errors.New("egress add failed")
+	rollbackErr := errors.New("ingress rollback failed")
+	var failEgress atomic.Bool
+	tc.setAddHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent == netlink.HANDLE_MIN_EGRESS && failEgress.CompareAndSwap(false, true) {
+			return attachErr
+		}
+		return nil
+	})
+
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRollback) }) }
+	defer release()
+	tc.setDeleteHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent != netlink.HANDLE_MIN_INGRESS {
+			return nil
+		}
+		select {
+		case <-rollbackStarted:
+		default:
+			close(rollbackStarted)
+		}
+		<-releaseRollback
+		return rollbackErr
+	})
+
+	_, firstOut, firstDone := beginFakeCapture(manager, managerRequest(managerSessionA, 1), 11)
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("partial attach did not begin ingress rollback")
+	}
+	cancelSecond, secondOut, secondDone := beginFakeCapture(manager, managerRequest(managerSessionA, 2), 11)
+	defer cancelSecond()
+	if len(firstOut) != 0 || len(secondOut) != 0 {
+		t.Fatal("partial attach or queued successor emitted Info before cleanup")
+	}
+	if updates, adds := fakeCounts(sessions, tc); updates != 1 || adds != 2 {
+		t.Fatalf("queued successor setup during blocked rollback: updates=%d adds=%d", updates, adds)
+	}
+
+	release()
+	if err := waitCaptureError(t, firstDone); !errors.Is(err, rollbackErr) {
+		t.Fatalf("partial attach error = %v; want rollback failure", err)
+	}
+	select {
+	case err := <-secondDone:
+		var capability *capture.CapabilityError
+		if !errors.Is(err, rollbackErr) || errors.As(err, &capability) {
+			t.Fatalf("queued successor error = %v; want plain inherited rollback failure", err)
+		}
+	case event := <-secondOut:
+		t.Fatalf("queued successor emitted event after rollback failure: %#v", event)
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued successor did not reject inherited rollback failure")
+	}
+	if len(secondOut) != 0 {
+		t.Fatalf("queued successor emitted %d events", len(secondOut))
+	}
+	if updates, adds := fakeCounts(sessions, tc); updates != 1 || adds != 2 {
+		t.Fatalf("queued successor performed setup after rollback failure: updates=%d adds=%d", updates, adds)
+	}
+}
+
+func TestPartialAttachRollbackFailureReachesConcurrentClose(t *testing.T) {
+	manager, _, _, tc := newFakeManager(t)
+	attachErr := errors.New("egress add failed")
+	rollbackErr := errors.New("ingress rollback failed")
+	tc.setAddHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent == netlink.HANDLE_MIN_EGRESS {
+			return attachErr
+		}
+		return nil
+	})
+
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRollback) }) }
+	defer release()
+	tc.setDeleteHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent != netlink.HANDLE_MIN_INGRESS {
+			return nil
+		}
+		select {
+		case <-rollbackStarted:
+		default:
+			close(rollbackStarted)
+		}
+		<-releaseRollback
+		return rollbackErr
+	})
+
+	_, out, done := beginFakeCapture(manager, managerRequest(managerSessionA, 1), 11)
+	select {
+	case <-rollbackStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("partial attach did not begin ingress rollback")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- manager.Close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned during blocked partial-attach rollback: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	release()
+	if err := <-closeDone; !errors.Is(err, rollbackErr) {
+		t.Fatalf("Close error = %v; want rollback failure", err)
+	}
+	if err := waitCaptureError(t, done); !errors.Is(err, rollbackErr) {
+		t.Fatalf("RunCapture error = %v; want rollback failure", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("partial attach emitted %d events", len(out))
+	}
+	if err := manager.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("second Close error = %v; want retained rollback failure", err)
+	}
+}
+
 func TestGenerationMovingHostInterfaceCleansOldOwnershipAndMap(t *testing.T) {
 	manager, _, sessions, tc := newFakeManager(t)
 	_, _, firstDone := startFakeCapture(t, manager, managerRequest(managerSessionA, 1), 11)
@@ -583,12 +819,17 @@ func TestCaptureSetupFailureIsCapabilityErrorWithoutEvents(t *testing.T) {
 
 func assertTerminalFailureRejectsCapture(t *testing.T, manager *Manager, sessions *fakeSessionMap, tc *fakeTC, wantErr error) {
 	t.Helper()
+	assertTerminalFailureRejectsCaptureOn(t, manager, sessions, tc, managerRequest(managerSessionA, 99), 12, wantErr)
+}
+
+func assertTerminalFailureRejectsCaptureOn(t *testing.T, manager *Manager, sessions *fakeSessionMap, tc *fakeTC, req capture.Request, hostIfIndex int, wantErr error) {
+	t.Helper()
 	updatesBefore, addsBefore := fakeCounts(sessions, tc)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	out := make(chan capture.Event, 1)
 	done := make(chan error, 1)
-	go func() { done <- manager.RunCapture(ctx, managerRequest(managerSessionA, 99), 12, out) }()
+	go func() { done <- manager.RunCapture(ctx, req, hostIfIndex, out) }()
 	select {
 	case err := <-done:
 		var capability *capture.CapabilityError
