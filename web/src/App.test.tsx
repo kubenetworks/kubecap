@@ -218,7 +218,11 @@ it('merges live packets that arrive while a snapshot query is pending', async ()
   await waitFor(() => expect(receive).toBeDefined());
   await user.click(screen.getByRole('button', { name: /apply filters/i }));
   await waitFor(() => expect(client.listPackets).toHaveBeenCalled());
+  await user.click(screen.getByRole('button', { name: /pause live/i }));
+  expect(receive).toBeDefined();
   act(() => receive?.({ type: 'packet', packet }));
+  await user.click(screen.getByRole('button', { name: /resume live/i }));
+  expect(screen.getByRole('row', { name: /GET \/live/ })).toBeInTheDocument();
   await act(async () => { resolveSnapshot({ packets: [] }); });
   expect(screen.getByRole('row', { name: /GET \/live/ })).toBeInTheDocument();
 });
@@ -277,6 +281,61 @@ it('invalidates pending recovery on logout and identity change', async () => {
   await act(async () => { resolveRecovery({ packets: [packet] }); });
   expect(screen.queryByRole('row', { name: /GET \/live/ })).not.toBeInTheDocument();
   expect(screen.queryByText(/live data gap/i)).not.toBeInTheDocument();
+});
+
+it('retries the earliest failed recovery before advancing to a queued newer gap', async () => {
+  const user = userEvent.setup();
+  let receive: ((event: LiveEvent) => void) | undefined;
+  let rejectFirst!: (cause: Error) => void;
+  const firstBoundary = { ...packet, id: 'boundary-8', sequence: 8, summary: 'first boundary' };
+  const newerBoundary = { ...packet, id: 'boundary-9', sequence: 9, summary: 'newer boundary' };
+  const client = makeClient({
+    listPackets: vi.fn()
+      .mockImplementationOnce(() => new Promise<Page>((_resolve, reject) => { rejectFirst = reject; }))
+      .mockResolvedValueOnce({ packets: [firstBoundary] })
+      .mockResolvedValueOnce({ packets: [newerBoundary] }),
+    connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 8 }]} />);
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(1));
+  act(() => receive?.({ type: 'gap', sessionID: 's', lastSequence: 9 }));
+  await act(async () => { rejectFirst(new Error('first recovery failed')); });
+  expect(await screen.findByText(/HTTP recovery failed: first recovery failed/i)).toBeInTheDocument();
+  expect(client.listPackets).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: /retry recovery/i })).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: /retry recovery/i }));
+  expect(await screen.findByRole('row', { name: /first boundary/ })).toBeInTheDocument();
+  expect(await screen.findByRole('row', { name: /newer boundary/ })).toBeInTheDocument();
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(3));
+});
+
+it('invalidates a deferred old-identity export across logout and login', async () => {
+  const user = userEvent.setup();
+  let resolveExport!: (blob: Blob) => void;
+  const client = makeClient({
+    login: vi.fn().mockResolvedValue({ identity: 'bob', groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: 'new-csrf' }),
+    exportPCAP: vi.fn(() => new Promise<Blob>((resolve) => { resolveExport = resolve; })),
+  });
+  const createObjectURL = vi.fn(() => 'blob:old-identity');
+  const originalDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+  const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  try {
+    render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+    await user.click(screen.getByRole('button', { name: /export pcap/i }));
+    await waitFor(() => expect(client.exportPCAP).toHaveBeenCalled());
+    await user.click(screen.getByRole('button', { name: /sign out/i }));
+    await user.type(screen.getByLabelText(/kubernetes token/i), 'bob-token');
+    await user.click(screen.getByRole('button', { name: /sign in/i }));
+    expect(await screen.findByText(/signed in as bob/i)).toBeInTheDocument();
+    await act(async () => { resolveExport(new Blob(['old packet bytes'])); });
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(anchorClick).not.toHaveBeenCalled();
+    expect(screen.queryByText(/PCAP export ready|PCAP export failed/i)).not.toBeInTheDocument();
+  } finally {
+    if (originalDescriptor) Object.defineProperty(URL, 'createObjectURL', originalDescriptor);
+    else Reflect.deleteProperty(URL, 'createObjectURL');
+  }
 });
 
 it('submits structured packet filters instead of one opaque query', async () => {

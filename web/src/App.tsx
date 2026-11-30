@@ -207,7 +207,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       if (generation !== authGeneration.current || request !== snapshotRequest.current) return;
       const buffered = snapshotPackets.current;
       snapshotPackets.current = [];
-      replacePackets([...page.packets, ...buffered]);
+      replacePackets(pausedRef.current ? page.packets : [...page.packets, ...buffered]);
       setQueryError('');
     } catch (cause) {
       if (generation === authGeneration.current && request === snapshotRequest.current) setQueryError(errorText(cause));
@@ -280,8 +280,8 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
           recoveryPackets.current = [];
           addPackets(buffered);
         }
-        const nextGap = queuedGap.current;
-        queuedGap.current = null;
+        const nextGap = completed ? queuedGap.current : null;
+        if (completed) queuedGap.current = null;
         if (nextGap) queueMicrotask(() => { void recoverGap(nextGap); });
       }
     }
@@ -307,9 +307,14 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         return;
       }
       if (event.packet.sessionID !== session || !liveMatches(event.packet, filtersRef.current)) return;
-      if (recovering.current) recoveryPackets.current.push(event.packet);
-      else if (snapshotPending.current > 0 && !pausedRef.current) snapshotPackets.current.push(event.packet);
-      else addPackets([event.packet]);
+      if (recovering.current) {
+        recoveryPackets.current.push(event.packet);
+      } else {
+        // Track every arrival for the oldest outstanding snapshot even when the
+        // visible path is paused; resume may replay it before the query resolves.
+        if (snapshotPending.current > 0) snapshotPackets.current.push(event.packet);
+        addPackets([event.packet]);
+      }
     }, (status) => { if (active) setLiveStatus(status); });
     return () => { active = false; close(); };
   }, [activeNamespace, addPackets, auth, client, injectedClient, preview, recoverGap, session]);
@@ -357,6 +362,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     setLastGap(null);
     setQueryPending(false);
     setQueryError('');
+    setExportPending(false);
     setExportMessage('');
   }
 
@@ -451,6 +457,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   async function downloadPCAP(event: FormEvent) {
     event.preventDefault();
     if (!auth || !session) return;
+    const generation = authGeneration.current;
     setExportPending(true);
     setExportMessage('');
     try {
@@ -461,6 +468,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         namespace: activeNamespace, session, generation: appliedFilters.generation,
         from: from.toISOString(), to: to.toISOString(),
       }, auth.csrfToken);
+      if (generation !== authGeneration.current) return;
       const href = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = href;
@@ -471,11 +479,13 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       window.setTimeout(() => URL.revokeObjectURL(href), 0);
       setExportMessage('PCAP export ready. The download includes only authorized raw packets.');
     } catch (cause) {
-      setExportMessage(cause instanceof ApiError && cause.status === 403
-        ? 'PCAP export requires viewpayload permission.'
-        : `PCAP export failed: ${errorText(cause)}`);
+      if (generation === authGeneration.current) {
+        setExportMessage(cause instanceof ApiError && cause.status === 403
+          ? 'PCAP export requires viewpayload permission.'
+          : `PCAP export failed: ${errorText(cause)}`);
+      }
     } finally {
-      setExportPending(false);
+      if (generation === authGeneration.current) setExportPending(false);
     }
   }
 
