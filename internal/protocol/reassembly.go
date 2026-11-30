@@ -209,6 +209,17 @@ func (r *Reassembler) AcceptSegment(segment Segment) []ApplicationMessage {
 	return r.acceptSegmentLocked(segment, now)
 }
 
+// HasConnection reports whether an unexpired reassembly incarnation exists.
+// Ingestion uses this to prevent a late SYN from reversing an established
+// canonical direction; an expired flow no longer constrains a new handshake.
+func (r *Reassembler) HasConnection(connectionID uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.expireIdle(r.now())
+	_, exists := r.flows[connectionID]
+	return exists
+}
+
 func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []ApplicationMessage {
 	if segment.Direction > DirectionServerToClient {
 		return nil

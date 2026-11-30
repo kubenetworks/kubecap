@@ -101,6 +101,38 @@ func TestPublishAfterWrite(t *testing.T) {
 	}
 }
 
+func TestCallerOwnedSessionStatsAreAttributedByGeneration(t *testing.T) {
+	w := &recordingWriter{}
+	i := NewIngester(w, NewHub(2), Config{QueueSize: 2, BatchSize: 1, BatchInterval: time.Hour})
+	first := NewSessionStats("s", 1)
+	second := NewSessionStats("s", 2)
+
+	firstInput := make(chan capture.Packet, 1)
+	firstInput <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	close(firstInput)
+	if err := i.RunSessionWithStats(context.Background(), traffic.SessionMetadata{SessionID: "s"}, firstInput, first); err != nil {
+		t.Fatal(err)
+	}
+	secondInput := make(chan capture.Packet, 1)
+	secondInput <- capture.Packet{SessionID: "s", Generation: 2, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	close(secondInput)
+	if err := i.RunSessionWithStats(context.Background(), traffic.SessionMetadata{SessionID: "s"}, secondInput, second); err != nil {
+		t.Fatal(err)
+	}
+
+	wantFirst := SessionStats{SessionID: "s", Generation: 1, Received: 1, Persisted: 1, Published: 1}
+	if got := first.Snapshot(); !reflect.DeepEqual(got, wantFirst) {
+		t.Fatalf("first generation stats = %#v, want %#v", got, wantFirst)
+	}
+	wantSecond := SessionStats{SessionID: "s", Generation: 2, Received: 1, Persisted: 1, Published: 1}
+	if got := second.Snapshot(); !reflect.DeepEqual(got, wantSecond) {
+		t.Fatalf("second generation stats = %#v, want %#v", got, wantSecond)
+	}
+	if got := i.Stats(); got.Received != 2 || got.Persisted != 2 || got.Dropped != 0 {
+		t.Fatalf("aggregate stats = %#v", got)
+	}
+}
+
 func TestPersistenceFailureDoesNotPublish(t *testing.T) {
 	writeError := errors.New("storage unavailable")
 	w := &recordingWriter{err: writeError}
@@ -237,6 +269,91 @@ func TestContextCancellationReturnsWithOpenInput(t *testing.T) {
 	}
 }
 
+type contextBlockingWriter struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (w *contextBlockingWriter) WriteBatch(ctx context.Context, _ []traffic.PacketRecord, _ []traffic.RawPacket, _ []traffic.ProtocolMessage) error {
+	w.once.Do(func() { close(w.started) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestCancellationAccountsCurrentBatchAndAcceptedQueue(t *testing.T) {
+	w := &contextBlockingWriter{started: make(chan struct{})}
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 5, BatchSize: 2, BatchInterval: time.Hour})
+	sessionStats := NewSessionStats("s", 7)
+	ctx, cancel := context.WithCancel(context.Background())
+	input := make(chan capture.Packet, 6)
+	for sequence := uint64(1); sequence <= 6; sequence++ {
+		input <- capture.Packet{SessionID: "s", Generation: 7, Sequence: sequence, LinkType: 1, Data: minimalEthernetFrame()}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- i.RunSessionWithStats(ctx, traffic.SessionMetadata{SessionID: "s"}, input, sessionStats)
+	}()
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("current batch did not reach writer")
+	}
+	waitForStats(t, i, Stats{Received: 6})
+	cancel()
+
+	if err := waitRunSession(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSession error = %v, want cancellation", err)
+	}
+	want := SessionStats{SessionID: "s", Generation: 7, Received: 6, Abandoned: 6, Dropped: 6}
+	if got := sessionStats.Snapshot(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("session stats = %#v, want %#v", got, want)
+	}
+	aggregate := i.Stats()
+	if aggregate.Received != 6 || aggregate.Abandoned != 6 || aggregate.WriteDropped != 0 || aggregate.QueueDropped != 0 || aggregate.Dropped != 6 || aggregate.Persisted != 0 {
+		t.Fatalf("aggregate cancellation stats = %#v", aggregate)
+	}
+	if aggregate.Received != aggregate.Persisted+aggregate.Dropped {
+		t.Fatalf("received does not reconcile with persisted+loss: %#v", aggregate)
+	}
+}
+
+func TestWriterErrorAccountsCurrentBatchAndAcceptedQueue(t *testing.T) {
+	writeError := errors.New("write failed")
+	w := &recordingWriter{err: writeError, started: make(chan struct{}), release: make(chan struct{})}
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 5, BatchSize: 2, BatchInterval: time.Hour})
+	sessionStats := NewSessionStats("s", 8)
+	input := make(chan capture.Packet, 6)
+	for sequence := uint64(1); sequence <= 6; sequence++ {
+		input <- capture.Packet{SessionID: "s", Generation: 8, Sequence: sequence, LinkType: 1, Data: minimalEthernetFrame()}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- i.RunSessionWithStats(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input, sessionStats)
+	}()
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("current batch did not reach writer")
+	}
+	waitForStats(t, i, Stats{Received: 6})
+	close(w.release)
+
+	if err := waitRunSession(t, done); !errors.Is(err, writeError) {
+		t.Fatalf("RunSession error = %v, want write failure", err)
+	}
+	want := SessionStats{SessionID: "s", Generation: 8, Received: 6, WriteDropped: 6, Dropped: 6}
+	if got := sessionStats.Snapshot(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("session stats = %#v, want %#v", got, want)
+	}
+	aggregate := i.Stats()
+	if aggregate.Received != 6 || aggregate.WriteDropped != 6 || aggregate.Abandoned != 0 || aggregate.QueueDropped != 0 || aggregate.Dropped != 6 || aggregate.Persisted != 0 {
+		t.Fatalf("aggregate write-error stats = %#v", aggregate)
+	}
+	if aggregate.Received != aggregate.Persisted+aggregate.Dropped {
+		t.Fatalf("received does not reconcile with persisted+loss: %#v", aggregate)
+	}
+}
+
 func TestWriterErrorStopsPumpWithOpenInput(t *testing.T) {
 	writeError := errors.New("write failed")
 	i := NewIngester(&recordingWriter{err: writeError}, NewHub(1), Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
@@ -367,6 +484,40 @@ func TestRunSessionParsesBidirectionalHTTPWithoutSYN(t *testing.T) {
 	}
 	if !reflect.DeepEqual(messages[0].PacketSequences, []uint64{10}) || !reflect.DeepEqual(messages[1].PacketSequences, []uint64{11}) {
 		t.Fatalf("packet associations = %v and %v", messages[0].PacketSequences, messages[1].PacketSequences)
+	}
+}
+
+func TestRunSessionLateSYNDoesNotReverseMidstreamDirection(t *testing.T) {
+	w := &recordingWriter{}
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 4, BatchSize: 1, BatchInterval: time.Hour})
+	firstRequest := []byte("GET /before-syn HTTP/1.1\r\nHost: shop.example\r\n\r\n")
+	secondRequest := []byte("GET /after-syn HTTP/1.1\r\nHost: shop.example\r\n\r\n")
+	input := make(chan capture.Packet, 3)
+	// The high canonical endpoint speaks first, so its stable direction is
+	// server-to-client. A late SYN must not move this existing reassembly flow.
+	input <- tcpCapturePacket(t, "s", 30, "10.0.0.2", "10.0.0.1", 50000, 80, 1000, false, false, false, firstRequest, capture.DirectionEgress)
+	input <- tcpCapturePacket(t, "s", 31, "10.0.0.2", "10.0.0.1", 50000, 80, 500, true, false, false, nil, capture.DirectionEgress)
+	input <- tcpCapturePacket(t, "s", 32, "10.0.0.2", "10.0.0.1", 50000, 80, 1000+uint32(len(firstRequest)), false, false, false, secondRequest, capture.DirectionEgress)
+	close(input)
+
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
+		t.Fatal(err)
+	}
+	var messages []traffic.ProtocolMessage
+	for _, batch := range w.snapshot() {
+		messages = append(messages, batch.messages...)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages after late SYN = %#v, want requests before and after SYN", messages)
+	}
+	if messages[0].Target != "/before-syn" || messages[1].Target != "/after-syn" {
+		t.Fatalf("late SYN changed stream direction or sequence space: %#v", messages)
+	}
+	if messages[0].FlowID != messages[1].FlowID || messages[0].MessageSequence != 1 || messages[1].MessageSequence != 2 {
+		t.Fatalf("late SYN split or rekeyed the flow: %#v", messages)
+	}
+	if !reflect.DeepEqual(messages[0].PacketSequences, []uint64{30}) || !reflect.DeepEqual(messages[1].PacketSequences, []uint64{32}) {
+		t.Fatalf("late-SYN packet associations = %v and %v", messages[0].PacketSequences, messages[1].PacketSequences)
 	}
 }
 
