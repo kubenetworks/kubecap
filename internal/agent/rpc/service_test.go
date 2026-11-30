@@ -394,7 +394,7 @@ func TestCaptureCancellationPreservesEngineFailure(t *testing.T) {
 	service := Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
 		close(started)
 		<-ctx.Done()
-		return cleanupErr
+		return fmt.Errorf("capture stopped: %w", errors.Join(ctx.Err(), cleanupErr))
 	})}
 	ctx, cancel := context.WithCancel(context.Background())
 	stream := &directCaptureStream{ctx: ctx, send: func(*agentv1.CaptureEvent) error { return nil }}
@@ -441,7 +441,7 @@ func TestCaptureSendFailuresWaitForAndReportCleanup(t *testing.T) {
 				<-ctx.Done()
 				close(cleanupStarted)
 				<-releaseCleanup
-				return errors.Join(ctx.Err(), cleanupErr)
+				return fmt.Errorf("capture stopped: %w", errors.Join(ctx.Err(), cleanupErr))
 			})}
 			sendErr := status.Error(codes.Unavailable, "send failed")
 			stream := &directCaptureStream{ctx: context.Background(), send: func(event *agentv1.CaptureEvent) error {
