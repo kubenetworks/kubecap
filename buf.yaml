@@ -1,0 +1,4 @@
+version: v2
+modules:
+  - path: api/agent/v1
+deps: []
