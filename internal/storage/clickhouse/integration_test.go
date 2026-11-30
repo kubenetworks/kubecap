@@ -36,6 +36,10 @@ func TestBatchRoundTripAndCoverage(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("got %d, %v", len(got), err)
 	}
+	exact, err := store.QueryPackets(ctx, PacketFilter{Namespace: "shop", SessionID: key.SessionID, Generation: &key.Generation, Sequence: &key.Sequence, Limit: 1})
+	if err != nil || len(exact) != 1 || exact[0].Key != key {
+		t.Fatalf("exact packet query = %#v, %v", exact, err)
+	}
 	raw, err := store.ReadRawPacket(ctx, key)
 	if err != nil || len(raw.Data) != 2 {
 		t.Fatalf("raw=%v err=%v", raw, err)
@@ -72,8 +76,9 @@ func TestProtocolMessageBatch(t *testing.T) {
 			PacketSequences: []uint64{10},
 		},
 	}
+	packet := traffic.PacketRecord{Key: key, Metadata: traffic.SessionMetadata{SessionID: key.SessionID, Namespace: "shop"}, Timestamp: at}
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := store.WriteBatch(ctx, nil, nil, messages); err != nil {
+		if err := store.WriteBatch(ctx, []traffic.PacketRecord{packet}, nil, messages); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -106,6 +111,14 @@ func TestProtocolMessageBatch(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, messages) {
 		t.Fatalf("messages mismatch:\n got: %#v\nwant: %#v", got, messages)
+	}
+	queried, err := store.QueryMessages(ctx, MessageFilter{Namespace: "shop", SessionID: key.SessionID, FlowID: &messages[0].FlowID})
+	if err != nil || !reflect.DeepEqual(queried, messages) {
+		t.Fatalf("QueryMessages = %#v, %v; want %#v", queried, err, messages)
+	}
+	wrongNamespace, err := store.QueryMessages(ctx, MessageFilter{Namespace: "other", SessionID: key.SessionID})
+	if err != nil || len(wrongNamespace) != 0 {
+		t.Fatalf("wrong-namespace messages = %#v, %v", wrongNamespace, err)
 	}
 }
 
@@ -390,6 +403,7 @@ func TestExportCoverageAndRawStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(streamed) != 2 || streamed[0].Key.Sequence != 1 || streamed[1].Key.Sequence != 3 ||
+		streamed[0].OriginalLength != 2 || streamed[1].OriginalLength != 100 ||
 		!reflect.DeepEqual(streamed[0].Data, []byte{0, 1, 0xff}) || streamed[0].Timestamp.Location() != time.UTC {
 		t.Fatalf("raw stream = %#v", streamed)
 	}

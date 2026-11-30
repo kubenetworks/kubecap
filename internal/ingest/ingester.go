@@ -247,7 +247,8 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 			packets = append(packets, record)
 			if storeRaw {
 				raw = append(raw, traffic.RawPacket{
-					Key: record.Key, Timestamp: record.Timestamp, LinkType: record.LinkType, Data: packet.Data,
+					Key: record.Key, Timestamp: record.Timestamp, LinkType: record.LinkType,
+					OriginalLength: record.OriginalLength, Data: packet.Data,
 				})
 			}
 			for _, message := range applicationMessages {

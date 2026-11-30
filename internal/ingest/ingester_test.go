@@ -79,7 +79,7 @@ func TestPublishAfterWrite(t *testing.T) {
 	}}
 	i := NewIngester(w, h, Config{QueueSize: 1, BatchSize: 1, BatchInterval: timeMillisecond})
 	input := make(chan capture.Packet, 1)
-	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, OriginalLength: 150, Data: minimalEthernetFrame()}
 	close(input)
 
 	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
@@ -88,6 +88,9 @@ func TestPublishAfterWrite(t *testing.T) {
 	batches := w.snapshot()
 	if len(batches) != 1 || len(batches[0].packets) != 1 || len(batches[0].raw) != 1 {
 		t.Fatalf("written batches = %#v", batches)
+	}
+	if batches[0].raw[0].OriginalLength != 150 {
+		t.Fatalf("raw packet original length=%d, want 150", batches[0].raw[0].OriginalLength)
 	}
 	if len(batches[0].packets[0].ApplicationPayload) != 0 {
 		t.Fatal("transient application payload was retained for persistence")

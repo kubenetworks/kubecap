@@ -1,0 +1,281 @@
+package serverapi
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	"github.com/kubenetworks/kubecap/internal/observability"
+	"github.com/kubenetworks/kubecap/internal/traffic"
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func TestPacketsRejectUnauthorizedNamespace(t *testing.T) {
+	at := newAPITest(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets?namespace=other", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if at.store.packetFilter.Namespace != "" {
+		t.Fatal("unauthorized request reached the store")
+	}
+}
+
+func TestPacketQueriesApplyAuthorizedNamespaceFiltersAndDefaults(t *testing.T) {
+	at := newAPITest(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets?namespace=shop&session=s&generation=7&workloadKind=Deployment&workloadName=web&pod=web-0&protocol=TCP&srcIP=10.0.0.1&dstPort=443&limit=5000&from=100&to=200", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	if rr := at.serve(req); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	filter := at.store.packetFilter
+	if filter.Namespace != "shop" || filter.SessionID != "s" || filter.Generation == nil || *filter.Generation != 7 || filter.WorkloadName != "web" || filter.PodName != "web-0" || filter.Protocol != "TCP" || filter.SrcIP != "10.0.0.1" || filter.DstPort == nil || *filter.DstPort != 443 {
+		t.Fatalf("filter not propagated: %#v", filter)
+	}
+	if filter.Limit != 1000 || !filter.From.Equal(time.Unix(100, 0)) || !filter.To.Equal(time.Unix(200, 0)) {
+		t.Fatalf("time/limit normalization incorrect: %#v", filter)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/packets?namespace=shop", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	if rr := at.serve(req); rr.Code != http.StatusOK {
+		t.Fatalf("default query status=%d", rr.Code)
+	}
+	filter = at.store.packetFilter
+	if filter.Limit != 200 || filter.From.IsZero() || filter.To.IsZero() || filter.To.Sub(filter.From) != 15*time.Minute {
+		t.Fatalf("default query window/limit incorrect: %#v", filter)
+	}
+}
+
+func TestPacketCursorRoundTripsThroughAuthorizedStoreFilter(t *testing.T) {
+	at := newAPITest(t)
+	at.store.packets = []traffic.PacketRecord{
+		{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 1}, Timestamp: time.Unix(10, 0)},
+		{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 2}, Timestamp: time.Unix(11, 0)},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets?namespace=shop&limit=2", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	var page struct {
+		NextCursor string `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil || page.NextCursor == "" {
+		t.Fatalf("missing next cursor: %s err=%v", rr.Body.String(), err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/packets?namespace=shop&limit=2&cursor="+url.QueryEscape(page.NextCursor), nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	if rr := at.serve(req); rr.Code != http.StatusOK {
+		t.Fatalf("cursor query status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	cursor := at.store.packetFilter.Cursor
+	if cursor == nil || cursor.SessionID != "s" || cursor.Generation != 1 || cursor.Sequence != 2 || !cursor.EventTime.Equal(time.Unix(11, 0)) {
+		t.Fatalf("cursor filter=%#v", cursor)
+	}
+}
+
+func TestPacketAndMessageDetailsAreRedactedWithoutViewPayload(t *testing.T) {
+	at := newAPITest(t)
+	delete(at.allowed, "shop/viewpayload")
+	details := `{"target":"/login?token=query-secret","headers":{"Authorization":"Bearer header-secret","X-Safe":"visible"},"body":"body-secret","nested":{"payload":"nested-secret"}}`
+	at.store.packets = []traffic.PacketRecord{{
+		Key: traffic.PacketKey{SessionID: "s", Generation: 7, Sequence: 9}, Summary: "TCP 10.0.0.1 -> 10.0.0.2", DetailsJSON: details,
+	}}
+	at.store.messages = []traffic.ProtocolMessage{{
+		Key: traffic.PacketKey{SessionID: "s", Generation: 7, Sequence: 9}, Method: "GET", Target: "/login?token=query-secret", DetailsJSON: details,
+	}}
+	for _, path := range []string{"/api/v1/packets?namespace=shop", "/api/v1/protocol-messages?namespace=shop"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(at.cookie(t, "alice"))
+		rr := at.serve(req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, rr.Code, rr.Body.String())
+		}
+		body := rr.Body.String()
+		for _, secret := range []string{"query-secret", "header-secret", "body-secret", "nested-secret", "Authorization"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("%s leaked %q: %s", path, secret, body)
+			}
+		}
+		if !strings.Contains(body, "visible") || !strings.Contains(body, "/login") {
+			t.Fatalf("%s removed safe metadata: %s", path, body)
+		}
+	}
+	if at.store.messageFilter.Namespace != "shop" {
+		t.Fatalf("message namespace was not authorized: %#v", at.store.messageFilter)
+	}
+	metrics := httptest.NewRecorder()
+	observability.NewAdminHandler(at.metrics).ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metrics.Body.String(), "kubecap_sar_denials_total 2") {
+		t.Fatalf("viewpayload SAR denials were not counted: %s", metrics.Body.String())
+	}
+}
+
+func TestPacketDetailSeparatesViewTrafficAndViewPayload(t *testing.T) {
+	at := newAPITest(t)
+	at.store.packets = []traffic.PacketRecord{{
+		Key: traffic.PacketKey{SessionID: "s", Generation: 7, Sequence: 9}, Metadata: traffic.SessionMetadata{Namespace: "shop", SessionID: "s"},
+		DetailsJSON: `{"headers":{"Authorization":"Bearer header-secret"},"target":"/private?token=query-secret"}`,
+	}}
+	at.store.raw = []traffic.RawPacket{{Key: traffic.PacketKey{SessionID: "s", Generation: 7, Sequence: 9}, Data: []byte{0, 1, 2, 255}}}
+	id := base64.RawURLEncoding.EncodeToString([]byte("s:7:9"))
+
+	delete(at.allowed, "shop/viewpayload")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packets/"+id+"?namespace=shop", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "rawBase64") || strings.Contains(rr.Body.String(), "header-secret") || strings.Contains(rr.Body.String(), "query-secret") {
+		t.Fatalf("viewtraffic detail leaked payload: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if at.store.packetFilter.Sequence == nil || *at.store.packetFilter.Sequence != 9 || at.store.packetFilter.Limit != 1 {
+		t.Fatalf("detail did not query exact packet key: %#v", at.store.packetFilter)
+	}
+
+	full := newAPITest(t)
+	full.store.packets = at.store.packets
+	full.store.raw = at.store.raw
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/packets/"+id+"?namespace=shop", nil)
+	req.AddCookie(full.cookie(t, "alice"))
+	rr = full.serve(req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "rawBase64") || !strings.Contains(rr.Body.String(), "AAEC/w==") || !strings.Contains(rr.Body.String(), "header-secret") || !strings.Contains(rr.Body.String(), "query-secret") {
+		t.Fatalf("viewpayload detail incomplete: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestWorkloadsAndSessionsRequireNamespaceAuthorization(t *testing.T) {
+	at := newAPITest(t)
+	for _, path := range []string{"/api/v1/workloads?namespace=shop", "/api/v1/sessions?namespace=shop", "/api/v1/policies?namespace=shop"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(at.cookie(t, "alice"))
+		rr := at.serve(req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, rr.Code, rr.Body.String())
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions?namespace=other", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	if rr := at.serve(req); rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-namespace sessions status=%d", rr.Code)
+	}
+
+	var sessions struct {
+		Sessions []kubecapv1.CaptureSession `json:"sessions"`
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/sessions?namespace=shop", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if err := json.Unmarshal(rr.Body.Bytes(), &sessions); err != nil || len(sessions.Sessions) != 1 || sessions.Sessions[0].Status.SessionID != "s" {
+		t.Fatalf("unexpected sessions: %s err=%v", rr.Body.String(), err)
+	}
+
+	if err := at.kube.Create(t.Context(), &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "shop"}}); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/workloads?namespace=shop", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr = at.serve(req)
+	if !strings.Contains(rr.Body.String(), `"name":"web"`) || !strings.Contains(rr.Body.String(), `"name":"db"`) {
+		t.Fatalf("workloads missing Deployment/StatefulSet: %s", rr.Body.String())
+	}
+}
+
+func TestWebSocketRequiresOriginNamespaceAndSessionMembership(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		target     string
+		origin     string
+		cookie     bool
+		wantStatus int
+	}{
+		{name: "no cookie", target: "/api/v1/live?namespace=shop&session=s", origin: testOrigin, wantStatus: http.StatusUnauthorized},
+		{name: "cross namespace", target: "/api/v1/live?namespace=other&session=s", origin: testOrigin, cookie: true, wantStatus: http.StatusForbidden},
+		{name: "wrong origin", target: "/api/v1/live?namespace=shop&session=s", origin: "https://attacker.test", cookie: true, wantStatus: http.StatusForbidden},
+		{name: "missing session membership", target: "/api/v1/live?namespace=shop&session=missing", origin: testOrigin, cookie: true, wantStatus: http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			at := newAPITest(t)
+			server := httptest.NewServer(at.handler)
+			defer server.Close()
+			target := "ws" + strings.TrimPrefix(server.URL, "http") + test.target
+			header := http.Header{"Origin": []string{test.origin}}
+			if test.cookie {
+				header.Set("Cookie", at.cookie(t, "alice").String())
+			}
+			conn, response, err := websocket.DefaultDialer.Dial(target, header)
+			if conn != nil {
+				conn.Close()
+			}
+			if err == nil || response == nil || response.StatusCode != test.wantStatus {
+				status := 0
+				if response != nil {
+					status = response.StatusCode
+				}
+				t.Fatalf("WebSocket err=%v status=%d, want %d", err, status, test.wantStatus)
+			}
+		})
+	}
+}
+
+func TestWebSocketSendsRedactedPacketsAndJSONGaps(t *testing.T) {
+	at := newAPITest(t)
+	at.hub.events <- traffic.LiveEvent{Packet: &traffic.PacketRecord{
+		Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 2}, SrcIP: "10.0.0.1", DstIP: "10.0.0.2",
+		DetailsJSON: `{"body":"websocket-body-secret","headers":{"Authorization":"Bearer websocket-header-secret"}}`,
+	}}
+	at.hub.events <- traffic.LiveEvent{Gap: &traffic.Gap{SessionID: "s", LastSequence: 8}}
+	server := httptest.NewServer(at.handler)
+	defer server.Close()
+	target := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/live?namespace=shop&session=s"
+	header := http.Header{"Origin": []string{testOrigin}, "Cookie": []string{at.cookie(t, "alice").String()}}
+	conn, _, err := websocket.DefaultDialer.Dial(target, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	_, packetJSON, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(packetJSON), `"type":"packet"`) || strings.Contains(string(packetJSON), "websocket-body-secret") || strings.Contains(string(packetJSON), "websocket-header-secret") {
+		t.Fatalf("unsafe packet event: %s", packetJSON)
+	}
+	_, gapJSON, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gap struct {
+		Type         string `json:"type"`
+		SessionID    string `json:"sessionID"`
+		LastSequence uint64 `json:"lastSequence"`
+	}
+	if err := json.Unmarshal(gapJSON, &gap); err != nil || gap.Type != "gap" || gap.SessionID != "s" || gap.LastSequence != 8 {
+		t.Fatalf("gap event=%s err=%v", gapJSON, err)
+	}
+}
+
+func TestQueryParametersRejectMalformedValues(t *testing.T) {
+	at := newAPITest(t)
+	for _, target := range []string{
+		"/api/v1/packets",
+		"/api/v1/packets?namespace=shop&from=not-a-time",
+		"/api/v1/packets?namespace=shop&generation=-1",
+		"/api/v1/packets?namespace=shop&srcPort=70000",
+		"/api/v1/protocol-messages?namespace=shop&limit=nope",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.AddCookie(at.cookie(t, "alice"))
+		if rr := at.serve(req); rr.Code != http.StatusBadRequest {
+			t.Errorf("%s status=%d body=%s", target, rr.Code, rr.Body.String())
+		}
+	}
+}

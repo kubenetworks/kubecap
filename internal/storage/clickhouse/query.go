@@ -21,6 +21,7 @@ type PacketFilter struct {
 	Namespace                  string
 	SessionID                  string
 	Generation                 *uint64
+	Sequence                   *uint64
 	WorkloadKind, WorkloadName string
 	PodName                    string
 	Protocol                   string
@@ -133,6 +134,10 @@ func packetConditions(filter PacketFilter) ([]string, []any) {
 	if filter.Generation != nil {
 		conditions = append(conditions, "generation = {generation:UInt64}")
 		args = append(args, ch.Named("generation", strconv.FormatUint(*filter.Generation, 10)))
+	}
+	if filter.Sequence != nil {
+		conditions = append(conditions, "sequence = {sequence:UInt64}")
+		args = append(args, ch.Named("sequence", strconv.FormatUint(*filter.Sequence, 10)))
 	}
 	addString("workloadKind", "workloadKind", filter.WorkloadKind)
 	addString("workloadName", "workloadName", filter.WorkloadName)
@@ -257,9 +262,10 @@ func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(tr
 	payloads, payloadArgs := canonicalPayloadRows(filter)
 	args = append(args, payloadArgs...)
 	query := `WITH selected_packets AS (` + selected + `), canonical_payloads AS (` + payloads + `)
-		SELECT raw.eventTime, raw.sessionID, raw.generation, raw.sequence, raw.linkType, raw.rawPacket
-		FROM canonical_payloads AS raw WHERE (raw.sessionID, raw.generation, raw.sequence) IN
-		(SELECT sessionID, generation, sequence FROM selected_packets)
+		SELECT raw.eventTime, raw.sessionID, raw.generation, raw.sequence, raw.linkType, raw.rawPacket,
+		packet.originalLength
+		FROM canonical_payloads AS raw INNER JOIN selected_packets AS packet ON
+		(raw.sessionID, raw.generation, raw.sequence) = (packet.sessionID, packet.generation, packet.sequence)
 		ORDER BY raw.generation, raw.sequence, raw.eventTime, raw.sessionID`
 	rows, err := s.conn.Query(ctx, query, args...)
 	if err != nil {
@@ -270,7 +276,7 @@ func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(tr
 		var raw traffic.RawPacket
 		var payload string
 		if err := rows.Scan(&raw.Timestamp, &raw.Key.SessionID, &raw.Key.Generation,
-			&raw.Key.Sequence, &raw.LinkType, &payload); err != nil {
+			&raw.Key.Sequence, &raw.LinkType, &payload, &raw.OriginalLength); err != nil {
 			return fmt.Errorf("scan raw packet: %w", err)
 		}
 		raw.Timestamp = raw.Timestamp.UTC()
@@ -285,15 +291,97 @@ func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(tr
 	return nil
 }
 
+type MessageFilter struct {
+	Namespace  string
+	SessionID  string
+	Generation *uint64
+	FlowID     *uint64
+	Protocol   string
+	From, To   time.Time
+	Limit      int
+}
+
+const messageColumns = `messageTimestamp, sessionID, generation, sequence, flowID,
+	messageSequence, protocol, direction, requestMessageSequence, method, target,
+	httpStatus, dnsQuery, dnsType, dnsResponseCode, latencyNs, detailsJSON, packetSequences`
+
+// QueryMessages selects canonical message versions only when their packet keys
+// belong to the authorized namespace. All values remain native parameters.
+func (s *Store) QueryMessages(ctx context.Context, filter MessageFilter) ([]traffic.ProtocolMessage, error) {
+	if filter.Namespace == "" {
+		return nil, fmt.Errorf("namespace is required")
+	}
+	selected, args := canonicalPacketRows(PacketFilter{
+		Namespace: filter.Namespace, SessionID: filter.SessionID,
+		Generation: filter.Generation, From: filter.From, To: filter.To,
+	})
+	query := `WITH selected_packets AS (` + selected + `) SELECT ` + messageColumns + ` FROM (
+		SELECT ` + messageColumns + `, row_number() OVER (
+			PARTITION BY sessionID, generation, flowID, messageSequence
+			ORDER BY messageTimestamp DESC, sequence DESC, direction DESC, method DESC,
+			target DESC, latencyNs DESC, detailsJSON DESC
+		) AS canonicalRank FROM protocol_messages
+	) WHERE canonicalRank = 1 AND (sessionID, generation, sequence) IN
+		(SELECT sessionID, generation, sequence FROM selected_packets)`
+	if filter.FlowID != nil {
+		query += ` AND flowID = {messageFlowID:UInt64}`
+		args = append(args, ch.Named("messageFlowID", strconv.FormatUint(*filter.FlowID, 10)))
+	}
+	if filter.Protocol != "" {
+		query += ` AND protocol = {messageProtocol:String}`
+		args = append(args, ch.Named("messageProtocol", filter.Protocol))
+	}
+	if !filter.From.IsZero() {
+		query += ` AND messageTimestamp >= {messageFrom:DateTime64(9, 'UTC')}`
+		args = append(args, ch.DateNamed("messageFrom", filter.From.UTC(), ch.NanoSeconds))
+	}
+	if !filter.To.IsZero() {
+		query += ` AND messageTimestamp < {messageTo:DateTime64(9, 'UTC')}`
+		args = append(args, ch.DateNamed("messageTo", filter.To.UTC(), ch.NanoSeconds))
+	}
+	query += ` ORDER BY messageTimestamp, sessionID, generation, flowID, messageSequence LIMIT ` + strconv.Itoa(normalizeLimit(filter.Limit))
+	rows, err := s.conn.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query protocol messages: %w", err)
+	}
+	defer rows.Close()
+	messages := make([]traffic.ProtocolMessage, 0, normalizeLimit(filter.Limit))
+	for rows.Next() {
+		var message traffic.ProtocolMessage
+		var latencyNs uint64
+		if err := rows.Scan(&message.Timestamp, &message.Key.SessionID, &message.Key.Generation,
+			&message.Key.Sequence, &message.FlowID, &message.MessageSequence, &message.Protocol,
+			&message.Direction, &message.RequestMessageSequence, &message.Method, &message.Target,
+			&message.HTTPStatus, &message.DNSQuery, &message.DNSType, &message.DNSResponseCode,
+			&latencyNs, &message.DetailsJSON, &message.PacketSequences); err != nil {
+			return nil, fmt.Errorf("scan protocol message: %w", err)
+		}
+		message.Timestamp = message.Timestamp.UTC()
+		message.Latency = time.Duration(latencyNs)
+		messages = append(messages, message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate protocol messages: %w", err)
+	}
+	return messages, nil
+}
+
 func (s *Store) ReadRawPacket(ctx context.Context, key traffic.PacketKey) (traffic.RawPacket, error) {
-	payloads, args := canonicalPayloadRows(PacketFilter{SessionID: key.SessionID, Generation: &key.Generation})
-	query := `SELECT eventTime, sessionID, generation, sequence, linkType, rawPacket FROM (` + payloads + `)
-		WHERE sessionID = {sessionID:UUID} AND generation = {generation:UInt64} AND sequence = {sequence:UInt64}`
+	filter := PacketFilter{SessionID: key.SessionID, Generation: &key.Generation}
+	payloads, args := canonicalPayloadRows(filter)
+	selected, packetArgs := canonicalPacketRows(filter)
+	args = append(args, packetArgs...)
+	query := `WITH canonical_payloads AS (` + payloads + `), selected_packets AS (` + selected + `)
+		SELECT raw.eventTime, raw.sessionID, raw.generation, raw.sequence, raw.linkType, raw.rawPacket,
+		packet.originalLength FROM canonical_payloads AS raw INNER JOIN selected_packets AS packet ON
+		(raw.sessionID, raw.generation, raw.sequence) = (packet.sessionID, packet.generation, packet.sequence)
+		WHERE raw.sessionID = {sessionID:UUID} AND raw.generation = {generation:UInt64}
+		AND raw.sequence = {sequence:UInt64}`
 	args = append(args, ch.Named("sequence", strconv.FormatUint(key.Sequence, 10)))
 	var raw traffic.RawPacket
 	var payload string
 	err := s.conn.QueryRow(ctx, query, args...).Scan(&raw.Timestamp, &raw.Key.SessionID,
-		&raw.Key.Generation, &raw.Key.Sequence, &raw.LinkType, &payload)
+		&raw.Key.Generation, &raw.Key.Sequence, &raw.LinkType, &payload, &raw.OriginalLength)
 	if err != nil {
 		return traffic.RawPacket{}, fmt.Errorf("read raw packet: %w", err)
 	}

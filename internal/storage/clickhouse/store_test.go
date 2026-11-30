@@ -120,11 +120,22 @@ func TestMigrateCreatesConfiguredTTLBeforeAlter(t *testing.T) {
 type recordingConn struct {
 	driver.Conn
 	statements []string
+	pingErr    error
 }
 
 func (c *recordingConn) Exec(_ context.Context, query string, _ ...any) error {
 	c.statements = append(c.statements, query)
 	return nil
+}
+
+func (c *recordingConn) Ping(context.Context) error { return c.pingErr }
+
+func TestStorePingPropagatesReadinessFailure(t *testing.T) {
+	failure := errors.New("ClickHouse unavailable")
+	store := &Store{conn: &recordingConn{pingErr: failure}}
+	if err := store.Ping(context.Background()); !errors.Is(err, failure) {
+		t.Fatalf("Ping error=%v, want %v", err, failure)
+	}
 }
 
 func TestRawExportRequiresNamespaceSessionAndOrderedRange(t *testing.T) {
