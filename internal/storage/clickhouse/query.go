@@ -36,6 +36,12 @@ const packetColumns = `eventTime, sessionID, generation, sequence, namespace,
 	originalLength, capturedLength, ipVersion, srcIP, dstIP, srcPort, dstPort,
 	transportProtocol, tcpFlags, layers, summary, detailsJSON, parseError`
 
+const packetCanonicalOrder = `eventTime DESC, namespace DESC, workloadKind DESC,
+	workloadName DESC, podName DESC, podUID DESC, nodeName DESC, linkType DESC,
+	direction DESC, originalLength DESC, capturedLength DESC, ipVersion DESC,
+	srcIP DESC, dstIP DESC, srcPort DESC, dstPort DESC, transportProtocol DESC,
+	tcpFlags DESC, layers DESC, summary DESC, detailsJSON DESC, parseError DESC`
+
 func normalizeLimit(limit int) int {
 	if limit == 0 {
 		return 100
@@ -50,12 +56,20 @@ func normalizeLimit(limit int) int {
 }
 
 func (s *Store) QueryPackets(ctx context.Context, filter PacketFilter) ([]traffic.PacketRecord, error) {
-	limit := normalizeLimit(filter.Limit)
-	query := `SELECT ` + packetColumns + ` FROM packets FINAL`
-	conditions, args := packetConditions(filter)
-	if len(conditions) != 0 {
-		query += ` WHERE ` + strings.Join(conditions, ` AND `)
+	canonical, args := canonicalPacketRows(filter)
+	query := `SELECT ` + packetColumns + ` FROM (` + canonical + `)`
+	if filter.Cursor != nil {
+		query += ` WHERE (eventTime, sessionID, generation, sequence) >
+			({cursorTime:DateTime64(9, 'UTC')}, {cursorSessionID:UUID},
+			 {cursorGeneration:UInt64}, {cursorSequence:UInt64})`
+		args = append(args,
+			ch.DateNamed("cursorTime", filter.Cursor.EventTime.UTC(), ch.NanoSeconds),
+			ch.Named("cursorSessionID", filter.Cursor.SessionID),
+			ch.Named("cursorGeneration", strconv.FormatUint(filter.Cursor.Generation, 10)),
+			ch.Named("cursorSequence", strconv.FormatUint(filter.Cursor.Sequence, 10)),
+		)
 	}
+	limit := normalizeLimit(filter.Limit)
 	query += ` ORDER BY eventTime, sessionID, generation, sequence LIMIT ` + strconv.Itoa(limit)
 
 	rows, err := s.conn.Query(ctx, query, args...)
@@ -65,7 +79,6 @@ func (s *Store) QueryPackets(ctx context.Context, filter PacketFilter) ([]traffi
 	defer rows.Close()
 
 	packets := make([]traffic.PacketRecord, 0, limit)
-	seen := make(map[traffic.PacketKey]struct{}, limit)
 	for rows.Next() {
 		var record traffic.PacketRecord
 		if err := rows.Scan(
@@ -81,10 +94,6 @@ func (s *Store) QueryPackets(ctx context.Context, filter PacketFilter) ([]traffi
 		}
 		record.Timestamp = record.Timestamp.UTC()
 		record.Metadata.SessionID = record.Key.SessionID
-		if _, duplicate := seen[record.Key]; duplicate {
-			continue
-		}
-		seen[record.Key] = struct{}{}
 		packets = append(packets, record)
 	}
 	if err := rows.Err(); err != nil {
@@ -93,9 +102,22 @@ func (s *Store) QueryPackets(ctx context.Context, filter PacketFilter) ([]traffi
 	return packets, nil
 }
 
+func canonicalPacketRows(filter PacketFilter) (string, []any) {
+	conditions, args := packetConditions(filter)
+	query := `SELECT ` + packetColumns + ` FROM (
+		SELECT ` + packetColumns + `, row_number() OVER (
+			PARTITION BY sessionID, generation, sequence ORDER BY ` + packetCanonicalOrder + `
+		) AS canonicalRank FROM packets`
+	if len(conditions) != 0 {
+		query += ` WHERE ` + strings.Join(conditions, ` AND `)
+	}
+	query += `) WHERE canonicalRank = 1`
+	return query, args
+}
+
 func packetConditions(filter PacketFilter) ([]string, []any) {
-	conditions := make([]string, 0, 15)
-	args := make([]any, 0, 15)
+	conditions := make([]string, 0, 14)
+	args := make([]any, 0, 14)
 	addString := func(column, parameter, value string) {
 		if value == "" {
 			return
@@ -142,17 +164,6 @@ func packetConditions(filter PacketFilter) ([]string, []any) {
 		conditions = append(conditions, "eventTime < {to:DateTime64(9, 'UTC')}")
 		args = append(args, ch.DateNamed("to", filter.To.UTC(), ch.NanoSeconds))
 	}
-	if filter.Cursor != nil {
-		conditions = append(conditions, `(eventTime, sessionID, generation, sequence) >
-			({cursorTime:DateTime64(9, 'UTC')}, {cursorSessionID:UUID},
-			 {cursorGeneration:UInt64}, {cursorSequence:UInt64})`)
-		args = append(args,
-			ch.DateNamed("cursorTime", filter.Cursor.EventTime.UTC(), ch.NanoSeconds),
-			ch.Named("cursorSessionID", filter.Cursor.SessionID),
-			ch.Named("cursorGeneration", strconv.FormatUint(filter.Cursor.Generation, 10)),
-			ch.Named("cursorSequence", strconv.FormatUint(filter.Cursor.Sequence, 10)),
-		)
-	}
 	return conditions, args
 }
 
@@ -169,34 +180,27 @@ func (s *Store) ExportCoverage(ctx context.Context, filter PacketFilter) (Export
 	if err := validateRawFilter(filter); err != nil {
 		return ExportCoverage{}, err
 	}
+	selected, args := canonicalPacketRows(filter)
+	payloads, payloadArgs := canonicalPayloadRows(filter)
+	args = append(args, payloadArgs...)
+	query := `WITH selected_packets AS (` + selected + `), canonical_payloads AS (` + payloads + `)
+		SELECT count(), countIf(capturedLength < originalLength), min(eventTime), max(eventTime),
+		(SELECT count() FROM selected_packets AS packet WHERE
+			(packet.sessionID, packet.generation, packet.sequence) NOT IN
+			(SELECT sessionID, generation, sequence FROM canonical_payloads)),
+		(SELECT arraySort(groupUniqArray(raw.linkType)) FROM canonical_payloads AS raw WHERE
+			(raw.sessionID, raw.generation, raw.sequence) IN
+			(SELECT sessionID, generation, sequence FROM selected_packets))
+		FROM selected_packets`
 	var coverage ExportCoverage
-	conditions, args := packetConditions(filter)
-	query := `SELECT count(), countIf(capturedLength < originalLength), min(eventTime), max(eventTime)
-		FROM packets FINAL`
-	if len(conditions) != 0 {
-		query += ` WHERE ` + strings.Join(conditions, ` AND `)
-	}
 	var truncated uint64
 	if err := s.conn.QueryRow(ctx, query, args...).Scan(&coverage.Total, &truncated,
-		&coverage.MinTime, &coverage.MaxTime); err != nil {
-		return ExportCoverage{}, fmt.Errorf("export packet coverage: %w", err)
+		&coverage.MinTime, &coverage.MaxTime, &coverage.Missing, &coverage.LinkTypes); err != nil {
+		return ExportCoverage{}, fmt.Errorf("export coverage: %w", err)
 	}
 	coverage.Truncated = truncated != 0
 	coverage.MinTime = coverage.MinTime.UTC()
 	coverage.MaxTime = coverage.MaxTime.UTC()
-
-	conditions, args = rawConditions(filter)
-	query = `SELECT count(), arraySort(groupUniqArray(linkType)) FROM packet_payloads FINAL`
-	if len(conditions) != 0 {
-		query += ` WHERE ` + strings.Join(conditions, ` AND `)
-	}
-	var rawTotal uint64
-	if err := s.conn.QueryRow(ctx, query, args...).Scan(&rawTotal, &coverage.LinkTypes); err != nil {
-		return ExportCoverage{}, fmt.Errorf("export raw coverage: %w", err)
-	}
-	if rawTotal < coverage.Total {
-		coverage.Missing = coverage.Total - rawTotal
-	}
 	return coverage, nil
 }
 
@@ -213,18 +217,18 @@ func validateRawFilter(filter PacketFilter) error {
 	if !filter.From.Before(filter.To) {
 		return fmt.Errorf("from must be before to")
 	}
+	if filter.Cursor != nil {
+		return fmt.Errorf("cursor is not supported for export")
+	}
+	if filter.Limit != 0 {
+		return fmt.Errorf("limit is not supported for export")
+	}
 	return nil
 }
 
-func rawConditions(filter PacketFilter) ([]string, []any) {
-	conditions := make([]string, 0, 5)
-	args := make([]any, 0, 5)
-	if filter.Namespace != "" {
-		conditions = append(conditions, `(sessionID, generation, sequence) IN (
-			SELECT sessionID, generation, sequence FROM packets FINAL WHERE namespace = {namespace:String}
-		)`)
-		args = append(args, ch.Named("namespace", filter.Namespace))
-	}
+func canonicalPayloadRows(filter PacketFilter) (string, []any) {
+	conditions := make([]string, 0, 2)
+	args := make([]any, 0, 2)
 	if filter.SessionID != "" {
 		conditions = append(conditions, "sessionID = {sessionID:UUID}")
 		args = append(args, ch.Named("sessionID", filter.SessionID))
@@ -233,28 +237,30 @@ func rawConditions(filter PacketFilter) ([]string, []any) {
 		conditions = append(conditions, "generation = {generation:UInt64}")
 		args = append(args, ch.Named("generation", strconv.FormatUint(*filter.Generation, 10)))
 	}
-	if !filter.From.IsZero() {
-		conditions = append(conditions, "eventTime >= {from:DateTime64(9, 'UTC')}")
-		args = append(args, ch.DateNamed("from", filter.From.UTC(), ch.NanoSeconds))
+	query := `SELECT eventTime, sessionID, generation, sequence, linkType, rawPacket FROM (
+		SELECT eventTime, sessionID, generation, sequence, linkType, rawPacket, row_number() OVER (
+			PARTITION BY sessionID, generation, sequence
+			ORDER BY eventTime DESC, linkType DESC, rawPacket DESC
+		) AS canonicalRank FROM packet_payloads`
+	if len(conditions) != 0 {
+		query += ` WHERE ` + strings.Join(conditions, ` AND `)
 	}
-	if !filter.To.IsZero() {
-		conditions = append(conditions, "eventTime < {to:DateTime64(9, 'UTC')}")
-		args = append(args, ch.DateNamed("to", filter.To.UTC(), ch.NanoSeconds))
-	}
-	return conditions, args
+	query += `) WHERE canonicalRank = 1`
+	return query, args
 }
 
 func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(traffic.RawPacket) error) error {
 	if err := validateRawFilter(filter); err != nil {
 		return err
 	}
-	conditions, args := rawConditions(filter)
-	query := `SELECT eventTime, sessionID, generation, sequence, linkType, rawPacket
-		FROM packet_payloads FINAL`
-	if len(conditions) != 0 {
-		query += ` WHERE ` + strings.Join(conditions, ` AND `)
-	}
-	query += ` ORDER BY generation, sequence, eventTime, sessionID`
+	selected, args := canonicalPacketRows(filter)
+	payloads, payloadArgs := canonicalPayloadRows(filter)
+	args = append(args, payloadArgs...)
+	query := `WITH selected_packets AS (` + selected + `), canonical_payloads AS (` + payloads + `)
+		SELECT raw.eventTime, raw.sessionID, raw.generation, raw.sequence, raw.linkType, raw.rawPacket
+		FROM canonical_payloads AS raw WHERE (raw.sessionID, raw.generation, raw.sequence) IN
+		(SELECT sessionID, generation, sequence FROM selected_packets)
+		ORDER BY raw.generation, raw.sequence, raw.eventTime, raw.sessionID`
 	rows, err := s.conn.Query(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("stream raw packets: %w", err)
@@ -280,16 +286,14 @@ func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(tr
 }
 
 func (s *Store) ReadRawPacket(ctx context.Context, key traffic.PacketKey) (traffic.RawPacket, error) {
+	payloads, args := canonicalPayloadRows(PacketFilter{SessionID: key.SessionID, Generation: &key.Generation})
+	query := `SELECT eventTime, sessionID, generation, sequence, linkType, rawPacket FROM (` + payloads + `)
+		WHERE sessionID = {sessionID:UUID} AND generation = {generation:UInt64} AND sequence = {sequence:UInt64}`
+	args = append(args, ch.Named("sequence", strconv.FormatUint(key.Sequence, 10)))
 	var raw traffic.RawPacket
 	var payload string
-	err := s.conn.QueryRow(ctx, `SELECT eventTime, sessionID, generation, sequence, linkType, rawPacket
-		FROM packet_payloads FINAL
-		WHERE sessionID = {sessionID:UUID} AND generation = {generation:UInt64} AND sequence = {sequence:UInt64}
-		LIMIT 1`,
-		ch.Named("sessionID", key.SessionID),
-		ch.Named("generation", strconv.FormatUint(key.Generation, 10)),
-		ch.Named("sequence", strconv.FormatUint(key.Sequence, 10)),
-	).Scan(&raw.Timestamp, &raw.Key.SessionID, &raw.Key.Generation, &raw.Key.Sequence, &raw.LinkType, &payload)
+	err := s.conn.QueryRow(ctx, query, args...).Scan(&raw.Timestamp, &raw.Key.SessionID,
+		&raw.Key.Generation, &raw.Key.Sequence, &raw.LinkType, &payload)
 	if err != nil {
 		return traffic.RawPacket{}, fmt.Errorf("read raw packet: %w", err)
 	}

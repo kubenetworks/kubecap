@@ -232,6 +232,91 @@ func TestPacketFiltersAndCursor(t *testing.T) {
 	}
 }
 
+func TestCanonicalDedupAcrossPartitionsAndPages(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	sessionID := "aa54f122-18f3-4e42-b275-e424b181da89"
+	generation := uint64(5)
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	record := func(sequence uint64, at time.Time, summary string) traffic.PacketRecord {
+		return traffic.PacketRecord{
+			Key:       traffic.PacketKey{SessionID: sessionID, Generation: generation, Sequence: sequence},
+			Metadata:  traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop", PodName: "api-0"},
+			Timestamp: at, LinkType: 1, OriginalLength: 10, CapturedLength: 10,
+			TransportProtocol: "TCP", Summary: summary,
+		}
+	}
+	old := record(1, base, "old partition")
+	current := record(1, base.Add(24*time.Hour), "current partition")
+	second := record(2, base.Add(time.Hour), "second")
+	third := record(3, base.Add(25*time.Hour), "third")
+	third.CapturedLength = 5
+	packets := []traffic.PacketRecord{old, second, current, third}
+	raw := []traffic.RawPacket{
+		{Key: old.Key, Timestamp: old.Timestamp, LinkType: 1, Data: []byte{1}},
+		{Key: second.Key, Timestamp: second.Timestamp, LinkType: 1, Data: []byte{2}},
+		{Key: current.Key, Timestamp: current.Timestamp, LinkType: 1, Data: []byte{9}},
+		{Key: third.Key, Timestamp: third.Timestamp, LinkType: 1, Data: []byte{3}},
+	}
+	if err := store.WriteBatch(ctx, packets, raw, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	filter := PacketFilter{Namespace: "shop", SessionID: sessionID, Generation: &generation,
+		From: base.Add(-time.Second), To: base.Add(26 * time.Hour), Limit: 2}
+	first, err := store.QueryPackets(ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 2 || first[0].Key.Sequence != 2 || first[1].Key.Sequence != 1 ||
+		first[1].Summary != "current partition" {
+		t.Fatalf("canonical first page = %#v", first)
+	}
+	filter.Cursor = &PacketCursor{EventTime: first[1].Timestamp, SessionID: first[1].Key.SessionID,
+		Generation: first[1].Key.Generation, Sequence: first[1].Key.Sequence}
+	secondPage, err := store.QueryPackets(ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secondPage) != 1 || secondPage[0].Key.Sequence != 3 {
+		t.Fatalf("canonical second page = %#v", secondPage)
+	}
+
+	coverageFilter := filter
+	coverageFilter.Cursor = nil
+	coverageFilter.Limit = 0
+	coverage, err := store.ExportCoverage(ctx, coverageFilter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.Total != 3 || coverage.Missing != 0 || !coverage.Truncated ||
+		!reflect.DeepEqual(coverage.LinkTypes, []uint16{1}) ||
+		!coverage.MinTime.Equal(second.Timestamp) || !coverage.MaxTime.Equal(third.Timestamp) {
+		t.Fatalf("canonical coverage = %#v", coverage)
+	}
+
+	var streamed []traffic.RawPacket
+	if err := store.StreamRaw(ctx, coverageFilter, func(packet traffic.RawPacket) error {
+		streamed = append(streamed, packet)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(streamed) != 3 || !reflect.DeepEqual(streamed[0].Data, []byte{9}) ||
+		!reflect.DeepEqual(streamed[1].Data, []byte{2}) || !reflect.DeepEqual(streamed[2].Data, []byte{3}) {
+		t.Fatalf("canonical raw stream = %#v", streamed)
+	}
+	one, err := store.ReadRawPacket(ctx, current.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(one.Data, []byte{9}) {
+		t.Fatalf("canonical single raw packet = %#v", one)
+	}
+}
+
 func TestExportCoverageAndRawStream(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
@@ -254,15 +339,19 @@ func TestExportCoverageAndRawStream(t *testing.T) {
 		metadata(8, 1, base.Add(3*time.Second), 4, 4),
 	}
 	raw := []traffic.RawPacket{
-		{Key: packets[2].Key, Timestamp: packets[2].Timestamp, LinkType: 1, Data: []byte{3, 2}},
-		{Key: packets[0].Key, Timestamp: packets[0].Timestamp, LinkType: 1, Data: []byte{0, 1, 0xff}},
+		{Key: packets[2].Key, Timestamp: base.Add(20 * time.Hour), LinkType: 1, Data: []byte{3, 2}},
+		{Key: packets[0].Key, Timestamp: base.Add(10 * time.Hour), LinkType: 1, Data: []byte{0, 1, 0xff}},
 		{Key: packets[3].Key, Timestamp: packets[3].Timestamp, LinkType: 113, Data: []byte{8, 8}},
+	}
+	extraRaw := traffic.RawPacket{
+		Key:       traffic.PacketKey{SessionID: sessionID, Generation: 7, Sequence: 99},
+		Timestamp: base.Add(30 * time.Minute), LinkType: 113, Data: []byte{77},
 	}
 	otherSession := traffic.RawPacket{
 		Key:       traffic.PacketKey{SessionID: "4dc03730-6161-4816-b08a-91f5a3fae62a", Generation: 7, Sequence: 1},
 		Timestamp: base, LinkType: 1, Data: []byte{99},
 	}
-	raw = append(raw, otherSession)
+	raw = append(raw, extraRaw, otherSession)
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := store.WriteBatch(ctx, packets, raw, nil); err != nil {
 			t.Fatal(err)
