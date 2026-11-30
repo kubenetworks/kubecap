@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/google/uuid"
 	"github.com/kubenetworks/kubecap/internal/capture"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -40,8 +40,9 @@ func TestVethCapture(t *testing.T) {
 type vethCapture struct {
 	host, peer *net.Interface
 	objects    bpfObjects
-	ingress    link.Link
-	egress     link.Link
+	qdisc      *netlink.Clsact
+	ingress    *netlink.BpfFilter
+	egress     *netlink.BpfFilter
 	reader     *ringbuf.Reader
 	records    chan ringbuf.Record
 	readErrors chan error
@@ -61,10 +62,19 @@ func newVethCapture(t *testing.T, readEvents bool) *vethCapture {
 			_ = c.reader.Close()
 		}
 		if c.ingress != nil {
-			_ = c.ingress.Close()
+			if err := netlink.FilterDel(c.ingress); err != nil {
+				t.Errorf("detach legacy ingress: %v", err)
+			}
 		}
 		if c.egress != nil {
-			_ = c.egress.Close()
+			if err := netlink.FilterDel(c.egress); err != nil {
+				t.Errorf("detach legacy egress: %v", err)
+			}
+		}
+		if c.qdisc != nil {
+			if err := netlink.QdiscDel(c.qdisc); err != nil {
+				t.Errorf("delete clsact qdisc: %v", err)
+			}
 		}
 		_ = c.objects.Close()
 		if c.hostFD >= 0 {
@@ -97,22 +107,47 @@ func newVethCapture(t *testing.T, readEvents bool) *vethCapture {
 	if err := loadBpfObjects(&c.objects, nil); err != nil {
 		t.Fatalf("load BPF objects: %v", err)
 	}
-	c.ingress, err = link.AttachTCX(link.TCXOptions{
-		Interface: c.host.Index,
-		Program:   c.objects.CaptureIngress,
-		Attach:    ebpf.AttachTCXIngress,
-	})
-	if err != nil {
-		t.Fatalf("attach ingress: %v", err)
+	qdisc := &netlink.Clsact{QdiscAttrs: netlink.QdiscAttrs{
+		LinkIndex: c.host.Index,
+		Handle:    netlink.MakeHandle(0xffff, 0),
+		Parent:    netlink.HANDLE_CLSACT,
+	}}
+	if err := netlink.QdiscAdd(qdisc); err != nil {
+		t.Fatalf("add clsact qdisc: %v", err)
 	}
-	c.egress, err = link.AttachTCX(link.TCXOptions{
-		Interface: c.host.Index,
-		Program:   c.objects.CaptureEgress,
-		Attach:    ebpf.AttachTCXEgress,
-	})
-	if err != nil {
-		t.Fatalf("attach egress: %v", err)
+	c.qdisc = qdisc
+	ingress := &netlink.BpfFilter{
+		FilterAttrs: netlink.FilterAttrs{
+			LinkIndex: c.host.Index,
+			Parent:    netlink.HANDLE_MIN_INGRESS,
+			Handle:    netlink.MakeHandle(0, 1),
+			Protocol:  unix.ETH_P_ALL,
+			Priority:  1,
+		},
+		Fd:           c.objects.CaptureIngress.FD(),
+		Name:         "capture_ingress",
+		DirectAction: true,
 	}
+	if err := netlink.FilterAdd(ingress); err != nil {
+		t.Fatalf("attach legacy ingress: %v", err)
+	}
+	c.ingress = ingress
+	egress := &netlink.BpfFilter{
+		FilterAttrs: netlink.FilterAttrs{
+			LinkIndex: c.host.Index,
+			Parent:    netlink.HANDLE_MIN_EGRESS,
+			Handle:    netlink.MakeHandle(0, 1),
+			Protocol:  unix.ETH_P_ALL,
+			Priority:  1,
+		},
+		Fd:           c.objects.CaptureEgress.FD(),
+		Name:         "capture_egress",
+		DirectAction: true,
+	}
+	if err := netlink.FilterAdd(egress); err != nil {
+		t.Fatalf("attach legacy egress: %v", err)
+	}
+	c.egress = egress
 	c.hostFD = packetSocket(t, c.host.Index)
 	c.peerFD = packetSocket(t, c.peer.Index)
 	if readEvents {
