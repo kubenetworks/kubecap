@@ -156,6 +156,20 @@ func TestRawExportRequiresNamespaceSessionAndOrderedRange(t *testing.T) {
 	}
 }
 
+func TestRawExportRejectsPagination(t *testing.T) {
+	now := time.Now().UTC()
+	filter := PacketFilter{Namespace: "shop", SessionID: "43a73dc0-5e2b-45e6-a81e-e44a70c47404", From: now, To: now.Add(time.Hour)}
+	filter.Cursor = &PacketCursor{EventTime: now, SessionID: filter.SessionID}
+	if err := validateRawFilter(filter); err == nil {
+		t.Fatal("cursor was accepted for export")
+	}
+	filter.Cursor = nil
+	filter.Limit = 1
+	if err := validateRawFilter(filter); err == nil {
+		t.Fatal("limit was accepted for export")
+	}
+}
+
 func TestNormalizeLimit(t *testing.T) {
 	tests := []struct {
 		input, want int
