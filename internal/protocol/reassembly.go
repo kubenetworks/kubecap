@@ -17,6 +17,8 @@ const (
 	DefaultConnectionLimit = 65536
 	reassemblyIdleTime     = 2 * time.Minute
 	correlationEntryBytes  = 256
+	packetProvenanceBytes  = 16
+	detectionRangeBytes    = 24
 	defaultMaxHTTPRequests = 128
 	defaultMaxDNSQueries   = 256
 )
@@ -109,6 +111,7 @@ type flowState struct {
 	directions    [2]*streamState
 	protocol      protocolKind
 	legacy        bool
+	upgraded      bool
 	nextMessageID uint64
 	httpRequests  []*httpRequestContext
 	httpDropped   int
@@ -247,6 +250,16 @@ func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []Appl
 		direction.finSequence = sequence + uint32(len(segment.Data))
 		direction.finPacket = segment.PacketSequence
 	}
+	if flow.upgraded {
+		direction.cursor = sequence + uint32(len(segment.Data))
+		if segment.FIN {
+			direction.closed = true
+		}
+		if direction.closed && flow.directions[1-segment.Direction].closed {
+			r.removeConnectionLocked(segment.ConnectionID)
+		}
+		return nil
+	}
 	if len(segment.Data) > 0 {
 		if !r.insertSegment(flow, direction, sequence, segment.Data, segment.PacketSequence) {
 			r.disableConnection(flow)
@@ -313,6 +326,34 @@ func (r *Reassembler) release(flow *flowState, count int) {
 	r.used -= count
 }
 
+func (r *Reassembler) reserveMetadata(flow *flowState, count int) bool {
+	if flow.legacy {
+		return true
+	}
+	return r.reserve(flow, count)
+}
+
+func (r *Reassembler) releaseMetadata(flow *flowState, count int) {
+	if !flow.legacy {
+		r.release(flow, count)
+	}
+}
+
+func (r *Reassembler) addPacket(flow *flowState, set map[uint64]struct{}, packet uint64) bool {
+	if _, exists := set[packet]; exists {
+		return true
+	}
+	if !r.reserveMetadata(flow, packetProvenanceBytes) {
+		return false
+	}
+	set[packet] = struct{}{}
+	return true
+}
+
+func (r *Reassembler) releasePacketSet(flow *flowState, set map[uint64]struct{}) {
+	r.releaseMetadata(flow, len(set)*packetProvenanceBytes)
+}
+
 func (r *Reassembler) insertSegment(flow *flowState, direction *streamState, sequence uint32, data []byte, packetSequence uint64) bool {
 	relative := int64(int32(sequence - direction.cursor))
 	if relative < 0 {
@@ -324,27 +365,39 @@ func (r *Reassembler) insertSegment(flow *flowState, direction *streamState, seq
 		relative = 0
 	}
 	type interval struct{ start, end int64 }
-	intervals := []interval{{relative, relative + int64(len(data))}}
-	for start, existing := range direction.pending {
-		existingStart := int64(int32(start - direction.cursor))
-		existingEnd := existingStart + int64(len(existing.data))
-		var uncovered []interval
-		for _, part := range intervals {
-			if existingEnd <= part.start || existingStart >= part.end {
-				uncovered = append(uncovered, part)
-				continue
-			}
-			if part.start < existingStart {
-				uncovered = append(uncovered, interval{part.start, existingStart})
-			}
-			if existingEnd < part.end {
-				uncovered = append(uncovered, interval{existingEnd, part.end})
-			}
+	end := relative + int64(len(data))
+	existing := make([]interval, 0, len(direction.pending))
+	for start, part := range direction.pending {
+		startRelative := int64(int32(start - direction.cursor))
+		existing = append(existing, interval{startRelative, startRelative + int64(len(part.data))})
+	}
+	sort.Slice(existing, func(i, j int) bool {
+		if existing[i].start == existing[j].start {
+			return existing[i].end < existing[j].end
 		}
-		intervals = uncovered
-		if len(intervals) == 0 {
+		return existing[i].start < existing[j].start
+	})
+	intervals := make([]interval, 0, len(existing)+1)
+	uncoveredStart := relative
+	for _, covered := range existing {
+		if covered.end <= uncoveredStart {
+			continue
+		}
+		if covered.start >= end {
 			break
 		}
+		if uncoveredStart < covered.start {
+			intervals = append(intervals, interval{uncoveredStart, min(covered.start, end)})
+		}
+		if covered.end > uncoveredStart {
+			uncoveredStart = covered.end
+		}
+		if uncoveredStart >= end {
+			break
+		}
+	}
+	if uncoveredStart < end {
+		intervals = append(intervals, interval{uncoveredStart, end})
 	}
 	for _, part := range intervals {
 		offset := int(part.start - relative)
@@ -387,7 +440,7 @@ func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction
 	finReached := direction.finSet && direction.cursor == direction.finSequence && len(direction.pending) == 0
 	var messages []ApplicationMessage
 	for _, part := range ready {
-		if flow.disabled || direction.closed {
+		if flow.disabled || flow.upgraded || direction.closed {
 			break
 		}
 		if flow.protocol == protocolUnknown {
@@ -415,7 +468,14 @@ func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction
 	if finReached && !direction.closed {
 		incomplete := false
 		if flow.protocol == protocolHTTP1 && direction.http != nil {
+			var incompleteRequest *httpRequestContext
+			if direction.http.current != nil && direction.http.current.request != nil {
+				incompleteRequest = direction.http.current.context
+			}
 			event, hadIncomplete, err := direction.http.finish(r, flow)
+			if hadIncomplete {
+				r.cancelHTTPRequest(flow, incompleteRequest)
+			}
 			if err == nil && event != nil {
 				messages = append(messages, r.completeHTTP(flow, directionIndex, event)...)
 			}
@@ -441,8 +501,15 @@ func (r *Reassembler) feedDetection(flow *flowState, direction *streamState, par
 	}
 	start := len(direction.detection)
 	direction.detection = append(direction.detection, part.data...)
+	if !r.reserveMetadata(flow, detectionRangeBytes) {
+		r.disableConnection(flow)
+		return protocolNoMatch
+	}
 	direction.detectionRanges = append(direction.detectionRanges, packetSpan{start: start, end: len(direction.detection), packetSequences: []uint64{part.packetSequence}})
-	direction.detectionPackets[part.packetSequence] = struct{}{}
+	if !r.addPacket(flow, direction.detectionPackets, part.packetSequence) {
+		r.disableConnection(flow)
+		return protocolNoMatch
+	}
 	for direction.detectScanned < len(direction.detection) {
 		index := direction.detectScanned
 		b := direction.detection[index]
@@ -521,6 +588,8 @@ func (r *Reassembler) activateParser(flow *flowState, directionIndex Direction, 
 	data := direction.detection
 	ranges := direction.detectionRanges
 	r.release(flow, len(data))
+	r.releaseMetadata(flow, len(ranges)*detectionRangeBytes)
+	r.releasePacketSet(flow, direction.detectionPackets)
 	direction.detection = nil
 	direction.detectionRanges = nil
 	direction.detectionPackets = make(map[uint64]struct{})
@@ -535,7 +604,7 @@ func (r *Reassembler) activateParser(flow *flowState, directionIndex Direction, 
 }
 
 func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, direction *streamState, data []byte, packets []uint64) []ApplicationMessage {
-	if len(data) == 0 || flow.disabled {
+	if len(data) == 0 || flow.disabled || flow.upgraded {
 		return nil
 	}
 	switch flow.protocol {
@@ -543,19 +612,30 @@ func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, dire
 		if direction.http == nil {
 			direction.http = newHTTPMessageParser(directionIndex == DirectionServerToClient, flow.legacy)
 		}
-		direction.http.hint = func() *httpRequestContext { return r.httpHint(flow) }
+		parser := direction.http
+		parser.hint = func() *httpRequestContext { return r.httpHint(flow) }
 		messages := []ApplicationMessage{}
-		direction.http.onEvent = func(event *httpEvent) {
+		parser.onRequest = func(context *httpRequestContext) {
+			r.registerHTTPRequest(flow, context)
+			if flow.disabled {
+				parser.stopped = true
+			}
+		}
+		parser.onEvent = func(event *httpEvent) {
 			messages = append(messages, r.completeHTTP(flow, directionIndex, event)...)
+			if flow.disabled || flow.upgraded {
+				parser.stopped = true
+			}
 		}
-		var hint *httpRequestContext
-		if directionIndex == DirectionServerToClient || flow.legacy {
-			hint = r.httpHint(flow)
-		}
-		events, err := direction.http.feed(r, flow, data, packets, hint)
+		defer func() {
+			parser.onEvent = nil
+			parser.onRequest = nil
+			parser.hint = nil
+		}()
+		events, err := parser.feed(r, flow, data, packets, r.httpHint(flow))
 		if err != nil {
 			r.disableConnection(flow)
-			return nil
+			return messages
 		}
 		for _, event := range events {
 			messages = append(messages, r.completeHTTP(flow, directionIndex, event)...)
@@ -563,13 +643,14 @@ func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, dire
 		return messages
 	case protocolDNS:
 		events, err := r.feedDNSStream(flow, direction, data, packets)
-		if err != nil {
-			r.disableConnection(flow)
-			return nil
-		}
 		messages := make([]ApplicationMessage, 0, len(events))
 		for _, event := range events {
-			messages = append(messages, r.completeDNS(flow, directionIndex, event.message, event.id, event.response, event.question, sortedPacketSet(event.packets))...)
+			packets := sortedPacketSet(event.packets)
+			r.releasePacketSet(flow, event.packets)
+			messages = append(messages, r.completeDNS(flow, directionIndex, event.message, event.id, event.response, event.question, packets)...)
+		}
+		if err != nil {
+			r.disableConnection(flow)
 		}
 		return messages
 	}
@@ -616,7 +697,7 @@ func dnsHeaderPlausible(header []byte, payloadLength int) bool {
 	authorities := uint64(binary.BigEndian.Uint16(header[8:10]))
 	additionals := uint64(binary.BigEndian.Uint16(header[10:12]))
 	if questions+answers+authorities+additionals == 0 {
-		return false
+		return header[2]&0x80 != 0
 	}
 	if header[2]&0x80 == 0 && header[3]&0x0f != 0 {
 		return false
@@ -632,6 +713,8 @@ func (r *Reassembler) releaseDirection(flow *flowState, direction *streamState) 
 	}
 	direction.pending = make(map[uint32]pendingSegment)
 	r.release(flow, len(direction.detection))
+	r.releaseMetadata(flow, len(direction.detectionRanges)*detectionRangeBytes)
+	r.releasePacketSet(flow, direction.detectionPackets)
 	direction.detection = nil
 	direction.detectionRanges = nil
 	direction.detectionPackets = make(map[uint64]struct{})
@@ -640,6 +723,7 @@ func (r *Reassembler) releaseDirection(flow *flowState, direction *streamState) 
 		direction.http = nil
 	}
 	r.release(flow, len(direction.dnsPayload))
+	r.releasePacketSet(flow, direction.dnsPackets)
 	direction.dnsPayload = nil
 	direction.dnsPrefixBytes = 0
 	direction.dnsExpected = 0
@@ -655,7 +739,7 @@ func (r *Reassembler) disableConnection(flow *flowState) {
 	}
 	for _, request := range flow.httpRequests {
 		if request.charged {
-			r.release(flow, correlationEntryBytes)
+			r.release(flow, request.chargedBytes)
 		}
 	}
 	flow.httpRequests = nil
@@ -663,13 +747,19 @@ func (r *Reassembler) disableConnection(flow *flowState) {
 	for id, queue := range flow.dnsQueries {
 		for i := range queue {
 			if queue[i].charged {
-				r.release(flow, correlationEntryBytes)
+				r.release(flow, queue[i].chargedBytes)
 			}
 		}
 		delete(flow.dnsQueries, id)
 	}
 	flow.protocol = protocolNoMatch
 	flow.disabled = true
+}
+
+func (r *Reassembler) switchToOpaque(flow *flowState) {
+	r.disableConnection(flow)
+	flow.disabled = false
+	flow.upgraded = true
 }
 
 func (r *Reassembler) removeConnectionLocked(id uint64) {
@@ -685,21 +775,53 @@ func (r *Reassembler) removeConnectionLocked(id uint64) {
 }
 
 func (r *Reassembler) completeHTTP(flow *flowState, direction Direction, event *httpEvent) []ApplicationMessage {
-	flow.nextMessageID++
-	messageID := flow.nextMessageID
 	message, requestContext := event.message()
+	messageID := uint64(0)
+	if event.request != nil {
+		messageID = requestContext.messageID
+		if messageID == 0 {
+			r.registerHTTPRequest(flow, requestContext)
+			messageID = requestContext.messageID
+		}
+	} else {
+		flow.nextMessageID++
+		messageID = flow.nextMessageID
+	}
 	message.PacketSequences = sortedPacketSet(event.packets)
+	r.releasePacketSet(flow, event.packets)
 	previous := event.previous
 	message = annotateMessage(message, flow.expiry.connectionID, messageID, previous, nil)
-	if event.request != nil {
-		requestContext.messageID = messageID
-		r.enqueueHTTP(flow, requestContext)
-	}
 	if event.response != nil && (event.response.StatusCode < 100 || event.response.StatusCode >= 200 || event.response.StatusCode == 101) {
 		r.finishHTTPResponse(flow, previous)
 	}
+	if event.upgraded {
+		r.switchToOpaque(flow)
+	}
 	_ = direction
 	return []ApplicationMessage{message}
+}
+
+func (r *Reassembler) registerHTTPRequest(flow *flowState, request *httpRequestContext) {
+	flow.nextMessageID++
+	request.messageID = flow.nextMessageID
+	r.enqueueHTTP(flow, request)
+}
+
+func (r *Reassembler) cancelHTTPRequest(flow *flowState, request *httpRequestContext) {
+	if request == nil {
+		return
+	}
+	for i, queued := range flow.httpRequests {
+		if queued != request {
+			continue
+		}
+		removed := *queued
+		flow.httpRequests = append(flow.httpRequests[:i], flow.httpRequests[i+1:]...)
+		if removed.charged {
+			r.release(flow, removed.chargedBytes)
+		}
+		return
+	}
 }
 
 func (r *Reassembler) httpHint(flow *flowState) *httpRequestContext {
@@ -710,31 +832,22 @@ func (r *Reassembler) httpHint(flow *flowState) *httpRequestContext {
 }
 
 func (r *Reassembler) enqueueHTTP(flow *flowState, request *httpRequestContext) {
-	if r.maxHTTPRequests <= 0 {
-		flow.httpDropped++
+	cost := correlationEntryBytes + len(request.method) + len(request.target) + len(request.redactedTarget)
+	request.chargedBytes = cost
+	if r.maxHTTPRequests <= 0 || len(flow.httpRequests) >= r.maxHTTPRequests ||
+		(!flow.legacy && !r.canReserveCorrelation(flow, cost)) {
+		r.disableConnection(flow)
 		return
-	}
-	for len(flow.httpRequests) >= r.maxHTTPRequests || (!flow.legacy && !r.canReserveCorrelation(flow)) {
-		if len(flow.httpRequests) == 0 {
-			flow.httpDropped++
-			return
-		}
-		oldest := flow.httpRequests[0]
-		flow.httpRequests = flow.httpRequests[1:]
-		if oldest.charged {
-			r.release(flow, correlationEntryBytes)
-		}
-		flow.httpDropped++
 	}
 	request.charged = !flow.legacy
 	if request.charged {
-		r.reserve(flow, correlationEntryBytes)
+		r.reserve(flow, cost)
 	}
 	flow.httpRequests = append(flow.httpRequests, request)
 }
 
-func (r *Reassembler) canReserveCorrelation(flow *flowState) bool {
-	return correlationEntryBytes <= r.perFlow-flow.buffered && correlationEntryBytes <= r.global-r.used
+func (r *Reassembler) canReserveCorrelation(flow *flowState, cost int) bool {
+	return cost <= r.perFlow-flow.buffered && cost <= r.global-r.used
 }
 
 func (r *Reassembler) finishHTTPResponse(flow *flowState, previous *httpRequestContext) {
@@ -747,7 +860,7 @@ func (r *Reassembler) finishHTTPResponse(flow *flowState, previous *httpRequestC
 	if len(flow.httpRequests) > 0 && flow.httpRequests[0] == previous {
 		flow.httpRequests = flow.httpRequests[1:]
 		if previous.charged {
-			r.release(flow, correlationEntryBytes)
+			r.release(flow, previous.chargedBytes)
 		}
 	}
 }
@@ -790,7 +903,9 @@ func (r *Reassembler) feedDNSStream(flow *flowState, direction *streamState, dat
 	var events []dnsStreamEvent
 	for len(data) > 0 {
 		for _, packet := range packets {
-			direction.dnsPackets[packet] = struct{}{}
+			if !r.addPacket(flow, direction.dnsPackets, packet) {
+				return events, fmt.Errorf("DNS packet provenance budget exceeded")
+			}
 		}
 		if direction.dnsExpected == 0 {
 			need := 2 - direction.dnsPrefixBytes
@@ -840,6 +955,7 @@ func (r *Reassembler) feedDNSStream(flow *flowState, direction *streamState, dat
 func (r *Reassembler) finishDNSStream(flow *flowState, direction *streamState) bool {
 	incomplete := direction.dnsPrefixBytes > 0 || len(direction.dnsPayload) > 0
 	r.release(flow, len(direction.dnsPayload))
+	r.releasePacketSet(flow, direction.dnsPackets)
 	direction.dnsPayload = nil
 	direction.dnsPrefixBytes = 0
 	direction.dnsExpected = 0
@@ -870,7 +986,7 @@ func (r *Reassembler) completeDNS(flow *flowState, direction Direction, message 
 	}
 	message = annotateMessage(message, flow.expiry.connectionID, messageID, nil, request)
 	if request != nil && request.charged {
-		r.release(flow, correlationEntryBytes)
+		r.release(flow, request.chargedBytes)
 	}
 	if !response {
 		r.enqueueDNS(flow, dnsRequestContext{id: id, messageID: messageID, question: question, direction: direction, charged: !flow.legacy})
@@ -879,16 +995,14 @@ func (r *Reassembler) completeDNS(flow *flowState, direction Direction, message 
 }
 
 func (r *Reassembler) enqueueDNS(flow *flowState, request dnsRequestContext) {
-	if r.maxDNSQueries <= 0 {
+	request.chargedBytes = correlationEntryBytes + len(request.question)
+	if r.maxDNSQueries <= 0 || r.dnsQueryCount(flow) >= r.maxDNSQueries ||
+		(request.charged && !r.canReserveCorrelation(flow, request.chargedBytes)) {
+		r.disableConnection(flow)
 		return
 	}
-	for r.dnsQueryCount(flow) >= r.maxDNSQueries || (request.charged && !r.canReserveCorrelation(flow)) {
-		if !r.evictOldestDNS(flow) {
-			return
-		}
-	}
 	if request.charged {
-		r.reserve(flow, correlationEntryBytes)
+		r.reserve(flow, request.chargedBytes)
 	}
 	flow.dnsQueries[request.id] = append(flow.dnsQueries[request.id], request)
 }
@@ -899,33 +1013,6 @@ func (r *Reassembler) dnsQueryCount(flow *flowState) int {
 		count += len(queue)
 	}
 	return count
-}
-
-func (r *Reassembler) evictOldestDNS(flow *flowState) bool {
-	oldestID := uint16(0)
-	oldestIndex := -1
-	oldestMessage := ^uint64(0)
-	for id, queue := range flow.dnsQueries {
-		for i := range queue {
-			if queue[i].messageID < oldestMessage {
-				oldestID, oldestIndex, oldestMessage = id, i, queue[i].messageID
-			}
-		}
-	}
-	if oldestIndex < 0 {
-		return false
-	}
-	queue := flow.dnsQueries[oldestID]
-	if queue[oldestIndex].charged {
-		r.release(flow, correlationEntryBytes)
-	}
-	queue = append(queue[:oldestIndex], queue[oldestIndex+1:]...)
-	if len(queue) == 0 {
-		delete(flow.dnsQueries, oldestID)
-	} else {
-		flow.dnsQueries[oldestID] = queue
-	}
-	return true
 }
 
 func annotateMessage(message ApplicationMessage, flowID, messageID uint64, request *httpRequestContext, dnsRequest *dnsRequestContext) ApplicationMessage {

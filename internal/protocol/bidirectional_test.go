@@ -153,6 +153,13 @@ func TestDNSDuplicateTransactionResponsesCorrelateFIFO(t *testing.T) {
 	if got := messageDetails(t, second[0].FullDetailsJSON)["request_message_id"]; got != float64(2) {
 		t.Fatalf("second duplicate-ID response correlation = %#v, want 2", got)
 	}
+	if r.used != 0 {
+		t.Fatalf("duplicate-ID responses released charges incorrectly: %d", r.used)
+	}
+	r.AcceptSegment(Segment{ConnectionID: 500, RST: true, PacketSequence: 5})
+	if r.used != 0 || r.flows[500] != nil {
+		t.Fatalf("RST after duplicate-ID responses leaked or double-released state: used=%d", r.used)
+	}
 }
 
 func TestCorrelationQueuesAreBoundedAndBudgeted(t *testing.T) {
@@ -162,13 +169,13 @@ func TestCorrelationQueuesAreBoundedAndBudgeted(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		wire := []byte(fmt.Sprintf("GET /%d HTTP/1.1\r\nHost: e\r\n\r\n", i))
 		msgs := r.AcceptSegment(Segment{ConnectionID: 106, Direction: DirectionClientToServer, TCPSequence: sequence, PacketSequence: uint64(i + 1), Data: wire})
-		if len(msgs) != 1 {
+		if i < 2 && len(msgs) != 1 || i == 2 && len(msgs) != 0 {
 			t.Fatalf("request %d messages = %#v", i, msgs)
 		}
 		sequence += uint32(len(wire))
 	}
 	flow := r.flows[106]
-	if flow == nil || len(flow.httpRequests) > 2 || flow.buffered > 2*correlationEntryBytes {
+	if flow == nil || !flow.disabled || len(flow.httpRequests) != 0 || flow.buffered != 0 || r.used != 0 {
 		t.Fatalf("HTTP correlation is unbounded: %#v", flow)
 	}
 
@@ -177,6 +184,9 @@ func TestCorrelationQueuesAreBoundedAndBudgeted(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		query := testDNSPacket(t, false, uint16(i+1))
 		dns.AcceptDNSDatagram(107, DirectionClientToServer, uint64(i+1), query)
+	}
+	if dns.flows[107] == nil || !dns.flows[107].disabled || len(dns.flows[107].dnsQueries) != 0 {
+		t.Fatalf("DNS ambiguity did not disable cleanly: %#v", dns.flows[107])
 	}
 	if got := len(dns.flows[107].dnsQueries); got > 2 {
 		t.Fatalf("DNS transaction buckets = %d", got)
