@@ -26,6 +26,7 @@ type FilterSpec struct {
 	DestinationPorts []PortRange `json:"destinationPorts,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="self.workloadRef == oldSelf.workloadRef",message="workloadRef is immutable"
 type CapturePolicySpec struct {
 	WorkloadRef WorkloadRef `json:"workloadRef"`
 	// +kubebuilder:validation:Enum=auto;ebpf;libpcap

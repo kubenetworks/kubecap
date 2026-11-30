@@ -20,7 +20,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 )
 
@@ -71,7 +70,7 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || pod.UID == "" {
+		if pod.DeletionTimestamp != nil || pod.UID == "" || pod.Spec.NodeName == "" {
 			continue
 		}
 		owner, err := resolveWorkloadOwner(r.Client, pod)
@@ -80,26 +79,24 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		}
 		key := string(pod.UID)
 		if session := existing[key]; session != nil {
+			changed := false
 			if session.Spec.PolicyRef != requested.Name {
 				session.Spec.PolicyRef = requested.Name
 				if session.Labels == nil {
 					session.Labels = map[string]string{}
 				}
 				session.Labels["kubecap.io/policy"] = requested.Name
-				owners := make([]metav1.OwnerReference, 0, len(session.OwnerReferences))
-				for _, owner := range session.OwnerReferences {
-					if owner.Controller == nil || !*owner.Controller {
-						owners = append(owners, owner)
-					}
-				}
-				session.OwnerReferences = owners
-				if r.Scheme != nil {
-					if err := controllerutil.SetControllerReference(requested, session, r.Scheme); err != nil {
-						return ctrl.Result{}, err
-					}
-				}
+				changed = true
+			}
+			if len(session.OwnerReferences) != 0 {
+				// Sessions deliberately have no selected-policy controller owner;
+				// reconciliation manages handoff without garbage-collection races.
+				session.OwnerReferences = nil
+				changed = true
+			}
+			if changed {
 				if err := r.Update(ctx, session); err != nil {
-					return ctrl.Result{}, fmt.Errorf("handoff Session for Pod %s: %w", pod.UID, err)
+					return ctrl.Result{}, fmt.Errorf("update Session policy ownership for Pod %s: %w", pod.UID, err)
 				}
 			}
 			if err := r.initializeSession(ctx, session); err != nil {
@@ -115,11 +112,6 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			Spec: kubecapv1.CaptureSessionSpec{
 				PolicyRef: requested.Name, PodUID: string(pod.UID), PodName: pod.Name, NodeName: pod.Spec.NodeName,
 			},
-		}
-		if r.Scheme != nil {
-			if err := controllerutil.SetControllerReference(requested, session, r.Scheme); err != nil {
-				return ctrl.Result{}, err
-			}
 		}
 		if err := r.Create(ctx, session); err != nil {
 			if !apierrors.IsAlreadyExists(err) {

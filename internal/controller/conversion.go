@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	"github.com/kubenetworks/kubecap/internal/capture"
@@ -16,18 +18,60 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const configHashAnnotation = "kubecap.io/config-hash"
+const (
+	configHashAnnotation       = "kubecap.io/config-hash"
+	configGenerationAnnotation = "kubecap.io/config-generation"
+)
 
+var (
+	errHostNetworkPod     = errors.New("hostNetwork Pods are unsupported")
+	errNoRunningContainer = errors.New("no Running target container")
+)
+
+// advanceGeneration also repairs a metadata-only rollover. The generation
+// annotation records intent; status generation records completed persistence.
 func advanceGeneration(session *kubecapv1.CaptureSession, hash string) bool {
-	if session.Annotations[configHashAnnotation] == hash {
+	return planGeneration(session, hash, false)
+}
+
+func planGeneration(session *kubecapv1.CaptureSession, hash string, reconnect bool) bool {
+	annotations := session.Annotations
+	oldHash := annotations[configHashAnnotation]
+	recordedGeneration, recorded := parseRecordedGeneration(annotations[configGenerationAnnotation])
+	persistedGeneration := session.Status.Generation
+	desiredGeneration := persistedGeneration
+
+	switch {
+	case oldHash != hash:
+		// Reuse an already persisted intent whose status write failed, even if
+		// the configuration changed again before that write could be repaired.
+		if recorded && recordedGeneration > persistedGeneration {
+			desiredGeneration = recordedGeneration
+		} else {
+			desiredGeneration = persistedGeneration + 1
+		}
+	case reconnect && !(recorded && recordedGeneration > persistedGeneration):
+		desiredGeneration = persistedGeneration + 1
+	case recorded && recordedGeneration > persistedGeneration:
+		desiredGeneration = recordedGeneration
+	}
+
+	changed := oldHash != hash || annotations[configGenerationAnnotation] != strconv.FormatUint(desiredGeneration, 10) || persistedGeneration != desiredGeneration
+	if !changed {
 		return false
 	}
 	if session.Annotations == nil {
 		session.Annotations = map[string]string{}
 	}
-	session.Status.Generation++
+	session.Status.Generation = desiredGeneration
 	session.Annotations[configHashAnnotation] = hash
+	session.Annotations[configGenerationAnnotation] = strconv.FormatUint(desiredGeneration, 10)
 	return true
+}
+
+func parseRecordedGeneration(value string) (uint64, bool) {
+	generation, err := strconv.ParseUint(value, 10, 64)
+	return generation, err == nil
 }
 
 // ConfigurationHash covers the complete defaulted policy spec. In particular,
@@ -55,7 +99,7 @@ func ToCaptureRequest(policy *kubecapv1.CapturePolicy, session *kubecapv1.Captur
 		return capture.Request{}, fmt.Errorf("policy, session and Pod are required")
 	}
 	if pod.Spec.HostNetwork {
-		return capture.Request{}, fmt.Errorf("hostNetwork Pods are unsupported")
+		return capture.Request{}, errHostNetworkPod
 	}
 	if session.Spec.PodUID != "" && pod.UID != "" && session.Spec.PodUID != string(pod.UID) {
 		return capture.Request{}, fmt.Errorf("session Pod UID %q does not match Pod UID %q", session.Spec.PodUID, pod.UID)
@@ -68,7 +112,7 @@ func ToCaptureRequest(policy *kubecapv1.CapturePolicy, session *kubecapv1.Captur
 		}
 	}
 	if containerID == "" {
-		return capture.Request{}, fmt.Errorf("Pod %s/%s has no Running container", pod.Namespace, pod.Name)
+		return capture.Request{}, fmt.Errorf("%w in Pod %s/%s", errNoRunningContainer, pod.Namespace, pod.Name)
 	}
 
 	spec := defaultedPolicySpec(policy.Spec)

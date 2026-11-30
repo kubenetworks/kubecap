@@ -130,6 +130,9 @@ spec:
             required:
             - workloadRef
             type: object
+            x-kubernetes-validations:
+            - message: workloadRef is immutable
+              rule: self.workloadRef == oldSelf.workloadRef
           status:
             properties:
               conditions:

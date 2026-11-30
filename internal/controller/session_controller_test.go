@@ -159,6 +159,11 @@ func TestPolicyReconcilerHandsOffWithoutDuplicatingPodSession(t *testing.T) {
 	if got.Name != original.Name || got.Spec.PolicyRef != newer.Name || got.Spec.PodUID != original.Spec.PodUID || got.Status.SessionID != original.Status.SessionID {
 		t.Fatalf("handoff Session=%#v, original=%#v", got, original)
 	}
+	for _, owner := range got.OwnerReferences {
+		if owner.Controller != nil && *owner.Controller {
+			t.Fatalf("Session still depends on selected Policy controller owner: %#v", owner)
+		}
+	}
 }
 
 func TestDeletedPolicyEventEnqueuesNextOldestPolicy(t *testing.T) {
@@ -405,11 +410,18 @@ func TestSessionReconcilerCompletesOldSessionForSameNamePodReplacement(t *testin
 	}
 }
 
-func TestSessionReconcilerMarksIngestionFailure(t *testing.T) {
+func TestSessionReconcilerRetriesIngestionFailure(t *testing.T) {
 	policy, pod, session := testSessionResources()
 	agentPod := testAgentPod("agent-a", "node-a", true)
 	c, _ := newControllerClient(t, policy, pod, session, agentPod)
-	agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, _ capture.Request, _ int) (AgentStream, error) {
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, _ capture.Request, call int) (AgentStream, error) {
+		if call == 2 {
+			close(secondStarted)
+			<-releaseSecond
+			return blockingAgentStream(ctx, capture.Info{Mode: capture.ModeEBPF}), nil
+		}
 		packets := make(chan capture.Packet, 1)
 		stats := make(chan capture.Stats)
 		errs := make(chan error)
@@ -427,10 +439,20 @@ func TestSessionReconcilerMarksIngestionFailure(t *testing.T) {
 	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return readSession(t, c, session).Status.Phase == phaseFailed })
-	if calls := agent.requestCount(); calls != 1 {
-		t.Fatalf("ingestion failure caused %d Agent calls", calls)
+	waitFor(t, func() bool {
+		select {
+		case <-secondStarted:
+			return true
+		default:
+			return false
+		}
+	})
+	got := readSession(t, c, session)
+	condition := meta.FindStatusCondition(got.Status.Conditions, conditionReady)
+	if got.Status.Phase != phaseDegraded || condition == nil || condition.Reason != "IngestionFailed" {
+		t.Fatalf("ingestion retry status=%#v condition=%v", got.Status, condition)
 	}
+	close(releaseSecond)
 }
 
 type fakeAgentClient struct {
