@@ -402,7 +402,7 @@ WebSocket 每个客户端使用有界队列。消费过慢时丢弃实时事件�
 2. Server 调用 Kubernetes `TokenReview`。
 3. 验证成功后生成密码学随机 opaque session ID，原始 Token 不持久化、不写入日志。
 4. Cookie 设置 `HttpOnly`、`SameSite=Strict`；Ingress 必须同时设置 `Secure`。
-5. 会话有效期取 Token 到期时间和 8 小时上限的较小值。
+5. 会话有效期上限为 8 小时。Kubernetes v0.34.1 的 TokenReviewStatus 不提供 Token 到期时间，因此会话无法自动感知更早的 Token 过期或吊销；需要更强约束时必须缩短会话时长或引入额外身份过期来源。
 6. 会话只保存在单副本 Server 内存中，重启后重新登录。
 
 port-forward 仅绑定 localhost，可使用 HTTP。Ingress 必须配置 TLS，且认证接口、变更操作和导出均校验 Origin/CSRF。审计日志记录用户、namespace、策略变更、登录失败和导出，不记录 Token 或载荷。
