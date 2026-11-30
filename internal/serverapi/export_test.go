@@ -165,6 +165,65 @@ func TestExportRequiresOriginAndValidCSRFToken(t *testing.T) {
 	}
 }
 
+func TestExportWithoutOriginRequiresSameOriginFetchMetadataAndCSRF(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		origin    string
+		referer   string
+		fetchSite string
+		token     string
+		want      int
+	}{
+		{name: "valid browser metadata", referer: testOrigin + "/analyzer?session=s", fetchSite: "same-origin", token: "valid", want: http.StatusOK},
+		{name: "missing referer", fetchSite: "same-origin", token: "valid", want: http.StatusForbidden},
+		{name: "missing fetch site", referer: testOrigin + "/analyzer", token: "valid", want: http.StatusForbidden},
+		{name: "cross-site referer", referer: "https://attacker.test/export", fetchSite: "same-origin", token: "valid", want: http.StatusForbidden},
+		{name: "cross-site fetch metadata", referer: testOrigin + "/analyzer", fetchSite: "cross-site", token: "valid", want: http.StatusForbidden},
+		{name: "malformed referer", referer: "://bad", fetchSite: "same-origin", token: "valid", want: http.StatusForbidden},
+		{name: "missing CSRF", referer: testOrigin + "/analyzer", fetchSite: "same-origin", want: http.StatusForbidden},
+		{name: "invalid CSRF", referer: testOrigin + "/analyzer", fetchSite: "same-origin", token: "invalid", want: http.StatusForbidden},
+		{name: "cross-site origin cannot use fallback", origin: "https://attacker.test", referer: testOrigin + "/analyzer", fetchSite: "same-origin", token: "valid", want: http.StatusForbidden},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			at := newAPITest(t)
+			login, rr := at.login(t, "valid-token", false)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("login status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
+			req.AddCookie(login.session)
+			req.AddCookie(login.csrf)
+			if test.origin != "" {
+				req.Header.Set("Origin", test.origin)
+			}
+			if test.referer != "" {
+				req.Header.Set("Referer", test.referer)
+			}
+			if test.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", test.fetchSite)
+			}
+			if test.token != "" {
+				token := test.token
+				if token == "valid" {
+					token = login.csrf.Value
+				}
+				req.Header.Set(csrfHeaderName, token)
+			}
+			rr = at.serve(req)
+			if rr.Code != test.want {
+				t.Fatalf("status=%d body=%s, want %d", rr.Code, rr.Body.String(), test.want)
+			}
+			wantCoverage := 0
+			if test.want == http.StatusOK {
+				wantCoverage = 1
+			}
+			if at.store.coverageCalls != wantCoverage {
+				t.Fatalf("coverage calls=%d, want %d", at.store.coverageCalls, wantCoverage)
+			}
+		})
+	}
+}
+
 func authorizedExportRequest(t *testing.T, at *apiTest, target string) *http.Request {
 	t.Helper()
 	return at.request(t, http.MethodGet, target, nil)

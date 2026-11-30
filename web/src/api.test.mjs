@@ -23,7 +23,12 @@ test('exportPCAP supplies the CSRF token and returns the PCAP blob', async () =>
 
   assert.equal(requestedInit.method, 'GET');
   assert.equal(requestedInit.credentials, 'same-origin');
+  assert.equal(requestedInit.referrerPolicy, 'same-origin');
   assert.equal(requestedInit.headers['X-CSRF-Token'], 'csrf-secret');
+  assert.equal(Object.hasOwn(requestedInit.headers, 'Origin'), false);
+  const browserRequest = new Request(new URL(requestedURL, 'https://kubecap.test'), requestedInit);
+  assert.equal(browserRequest.headers.get('Origin'), null);
+  assert.equal(browserRequest.referrerPolicy, 'same-origin');
   const url = new URL(requestedURL, 'https://kubecap.test');
   assert.equal(url.pathname, '/api/v1/export.pcap');
   assert.equal(url.searchParams.get('namespace'), 'shop');

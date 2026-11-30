@@ -7,9 +7,10 @@ import (
 )
 
 type Hub struct {
-	mu         sync.Mutex
-	maxClients int
-	clients    map[*subscriber]struct{}
+	mu            sync.Mutex
+	maxClients    int
+	clients       map[*subscriber]struct{}
+	depthCallback func(string, int)
 }
 
 type subscriber struct {
@@ -22,6 +23,30 @@ func NewHub(maxClients int) *Hub {
 		maxClients = 0
 	}
 	return &Hub{maxClients: maxClients, clients: make(map[*subscriber]struct{})}
+}
+
+// SetQueueDepthCallback observes the aggregate queued event count for a Session
+// after Hub enqueue, compaction, and unsubscribe transitions.
+func (h *Hub) SetQueueDepthCallback(callback func(string, int)) {
+	h.mu.Lock()
+	h.depthCallback = callback
+	h.mu.Unlock()
+}
+
+func (h *Hub) QueueDepth(sessionID string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.queueDepthLocked(sessionID)
+}
+
+func (h *Hub) queueDepthLocked(sessionID string) int {
+	depth := 0
+	for client := range h.clients {
+		if client.sessionID == sessionID {
+			depth += len(client.events)
+		}
+	}
+	return depth
 }
 
 // Subscribe registers one bounded session stream. If the client limit has been
@@ -49,7 +74,11 @@ func (h *Hub) Subscribe(sessionID string, size int) (<-chan traffic.LiveEvent, f
 				delete(h.clients, client)
 				close(client.events)
 			}
+			callback, depth := h.depthCallback, h.queueDepthLocked(sessionID)
 			h.mu.Unlock()
+			if callback != nil {
+				callback(sessionID, depth)
+			}
 		})
 	}
 }
@@ -58,7 +87,6 @@ func (h *Hub) Subscribe(sessionID string, size int) (<-chan traffic.LiveEvent, f
 // covering every event through the packet that could not be delivered.
 func (h *Hub) Publish(packet traffic.PacketRecord) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 
 	for client := range h.clients {
 		if client.sessionID != packet.Key.SessionID {
@@ -85,5 +113,10 @@ func (h *Hub) Publish(packet traffic.PacketRecord) {
 		case client.events <- gap:
 		default:
 		}
+	}
+	callback, depth := h.depthCallback, h.queueDepthLocked(packet.Key.SessionID)
+	h.mu.Unlock()
+	if callback != nil {
+		callback(packet.Key.SessionID, depth)
 	}
 }

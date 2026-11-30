@@ -90,6 +90,13 @@ func NewRouter(dependencies Dependencies) http.Handler {
 		dependencies.LiveQueueSize = 256
 	}
 	r := &Router{deps: dependencies, mux: http.NewServeMux(), csrf: make(map[string]csrfRecord)}
+	if hub, ok := dependencies.Hub.(interface {
+		SetQueueDepthCallback(func(string, int))
+	}); ok {
+		hub.SetQueueDepthCallback(func(sessionID string, depth int) {
+			r.deps.Metrics.SetWebSocketQueue(sessionID, float64(depth))
+		})
+	}
 	r.routes()
 	return r
 }
@@ -172,6 +179,28 @@ func (r *Router) requireMutation(w http.ResponseWriter, req *http.Request) bool 
 		writeError(w, http.StatusForbidden, "origin is not allowed")
 		return false
 	}
+	return r.requireCSRF(w, req)
+}
+
+// requireExport allows browser GET fetch requests, which normally omit Origin,
+// only when both fetch metadata signals independently prove a same-origin request.
+// Every other mutation continues to require an explicit allowed Origin.
+func (r *Router) requireExport(w http.ResponseWriter, req *http.Request) bool {
+	if req.Header.Get("Origin") != "" {
+		return r.requireMutation(w, req)
+	}
+	referer, err := url.Parse(req.Header.Get("Referer"))
+	validMetadata := err == nil && referer.Scheme != "" && referer.Host != "" && referer.User == nil &&
+		req.Header.Get("Sec-Fetch-Site") == "same-origin" &&
+		r.originAllowed(req, referer.Scheme+"://"+referer.Host)
+	if !validMetadata {
+		writeError(w, http.StatusForbidden, "origin is not allowed")
+		return false
+	}
+	return r.requireCSRF(w, req)
+}
+
+func (r *Router) requireCSRF(w http.ResponseWriter, req *http.Request) bool {
 	cookie, err := req.Cookie(csrfCookieName)
 	header := req.Header.Get(csrfHeaderName)
 	if err != nil || header == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(header)) != 1 {

@@ -95,6 +95,11 @@ func (r *Router) live(w http.ResponseWriter, req *http.Request) {
 			if err := writeLiveEvent(connection, event); err != nil {
 				return
 			}
+			if hub, ok := r.deps.Hub.(interface{ QueueDepth(string) int }); ok {
+				r.deps.Metrics.SetWebSocketQueue(sessionID, float64(hub.QueueDepth(sessionID)))
+			} else {
+				r.deps.Metrics.SetWebSocketQueue(sessionID, float64(len(events)))
+			}
 			if event.Gap != nil {
 				r.deps.Metrics.WebSocketGap(event.Gap.SessionID)
 			}

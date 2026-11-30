@@ -13,8 +13,10 @@ import (
 
 	"github.com/gorilla/websocket"
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	"github.com/kubenetworks/kubecap/internal/ingest"
 	"github.com/kubenetworks/kubecap/internal/observability"
 	"github.com/kubenetworks/kubecap/internal/traffic"
+	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -241,6 +243,35 @@ func TestWorkloadsAndSessionsRequireNamespaceAuthorization(t *testing.T) {
 	if !strings.Contains(rr.Body.String(), `"name":"web"`) || !strings.Contains(rr.Body.String(), `"name":"db"`) {
 		t.Fatalf("workloads missing Deployment/StatefulSet: %s", rr.Body.String())
 	}
+}
+
+func TestWebSocketQueueMetricTracksRealHubBacklog(t *testing.T) {
+	registry := prometheus.NewPedanticRegistry()
+	hub := ingest.NewHub(1)
+	_ = NewRouter(Dependencies{Hub: hub, Metrics: observability.NewMetrics(registry)})
+	const sessionID = "25d60e0d-d6cb-49cd-9939-57d27837b0ee"
+	events, cancel := hub.Subscribe(sessionID, 2)
+	defer cancel()
+	assertDepth := func(expected string) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		observability.NewAdminHandler(registry).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		want := `kubecap_websocket_client_queue{session="` + sessionID + `"} ` + expected
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Fatalf("queue metric missing %q:\n%s", want, rr.Body.String())
+		}
+	}
+	hub.Publish(traffic.PacketRecord{Key: traffic.PacketKey{SessionID: sessionID, Generation: 1, Sequence: 1}})
+	assertDepth("1")
+	hub.Publish(traffic.PacketRecord{Key: traffic.PacketKey{SessionID: sessionID, Generation: 1, Sequence: 2}})
+	assertDepth("2")
+	hub.Publish(traffic.PacketRecord{Key: traffic.PacketKey{SessionID: sessionID, Generation: 1, Sequence: 3}})
+	assertDepth("1")
+	if event := <-events; event.Gap == nil {
+		t.Fatalf("full queue did not compact to gap: %#v", event)
+	}
+	cancel()
+	assertDepth("0")
 }
 
 func TestWebSocketRequiresOriginNamespaceAndSessionMembership(t *testing.T) {
