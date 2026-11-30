@@ -49,6 +49,11 @@ func SelectMode(r Request, c Capabilities) (Mode, error) {
 	if r.HostNetwork || c.HostNetwork {
 		return "", fmt.Errorf("hostNetwork Pods are unsupported")
 	}
+	switch r.Mode {
+	case ModeAuto, ModeEBPF, ModeLibpcap:
+	default:
+		return "", fmt.Errorf("invalid capture mode %q", r.Mode)
+	}
 	libpcapOnly := r.BPFFilter != "" || r.SnapLen == 0 || r.SnapLen > 2048 || r.Interface != "any"
 	if r.Mode == ModeEBPF && libpcapOnly {
 		return "", fmt.Errorf("requested options require libpcap")
@@ -64,9 +69,6 @@ func SelectMode(r Request, c Capabilities) (Mode, error) {
 			return "", fmt.Errorf("eBPF is unavailable")
 		}
 		return ModeEBPF, nil
-	}
-	if r.Mode != ModeAuto {
-		return "", fmt.Errorf("invalid capture mode %q", r.Mode)
 	}
 	if c.EBPF {
 		return ModeEBPF, nil
