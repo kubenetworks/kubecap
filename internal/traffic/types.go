@@ -38,10 +38,11 @@ type PacketRecord struct {
 }
 
 type RawPacket struct {
-	Key       PacketKey
-	Timestamp time.Time
-	LinkType  uint16
-	Data      []byte
+	Key            PacketKey
+	Timestamp      time.Time
+	LinkType       uint16
+	OriginalLength uint32
+	Data           []byte
 }
 
 type Gap struct {

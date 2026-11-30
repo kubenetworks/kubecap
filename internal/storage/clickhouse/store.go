@@ -112,6 +112,13 @@ func (s *Store) Close() error {
 	return s.conn.Close()
 }
 
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.conn == nil {
+		return fmt.Errorf("ClickHouse connection is unavailable")
+	}
+	return s.conn.Ping(ctx)
+}
+
 func (s *Store) WriteBatch(ctx context.Context, packets []traffic.PacketRecord, raw []traffic.RawPacket, messages []traffic.ProtocolMessage) error {
 	if err := s.writePart(ctx, "packets", len(packets), func() error {
 		return s.writePackets(ctx, packets)

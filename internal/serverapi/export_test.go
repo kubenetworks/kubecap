@@ -1,0 +1,150 @@
+package serverapi
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcapgo"
+	"github.com/kubenetworks/kubecap/internal/storage/clickhouse"
+	"github.com/kubenetworks/kubecap/internal/traffic"
+)
+
+func TestClickHouseStoreSatisfiesAPIStore(t *testing.T) {
+	var _ Store = (*clickhouse.Store)(nil)
+}
+
+func TestExportRejectsMixedLinkTypes(t *testing.T) {
+	at := newAPITest(t)
+	at.store.coverage = ExportCoverage{Total: 2, LinkTypes: []uint16{1, 113}}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if at.store.coverageCalls != 1 || at.store.streamCalls != 0 {
+		t.Fatalf("coverage/stream calls=%d/%d, want coverage before no stream", at.store.coverageCalls, at.store.streamCalls)
+	}
+}
+
+func TestExportRequiresViewPayloadNamespaceAndRange(t *testing.T) {
+	at := newAPITest(t)
+	delete(at.allowed, "shop/viewpayload")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	if rr := at.serve(req); rr.Code != http.StatusForbidden {
+		t.Fatalf("viewpayload denial status=%d", rr.Code)
+	}
+	validation := newAPITest(t)
+	for _, target := range []string{
+		"/api/v1/export.pcap?session=s&from=1&to=2",
+		"/api/v1/export.pcap?namespace=shop&from=1&to=2",
+		"/api/v1/export.pcap?namespace=shop&session=s&to=2",
+		"/api/v1/export.pcap?namespace=shop&session=s&from=1",
+		"/api/v1/export.pcap?namespace=shop&session=s&from=2&to=1",
+		"/api/v1/export.pcap?namespace=shop&session=s&from=bad&to=2",
+	} {
+		req = httptest.NewRequest(http.MethodGet, target, nil)
+		req.AddCookie(validation.cookie(t, "alice"))
+		if rr := validation.serve(req); rr.Code != http.StatusBadRequest {
+			t.Errorf("%s status=%d body=%s", target, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestExportStreamsValidOrderedPCAPWithCoverageHeaders(t *testing.T) {
+	at := newAPITest(t)
+	at.store.coverage = ExportCoverage{Total: 3, Missing: 1, Truncated: true, LinkTypes: []uint16{1}}
+	at.store.raw = []traffic.RawPacket{
+		{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 2}, Timestamp: time.Unix(1, 300), LinkType: 1, OriginalLength: 100, Data: []byte{0, 1, 2, 0xff}},
+		{Key: traffic.PacketKey{SessionID: "s", Generation: 2, Sequence: 1}, Timestamp: time.Unix(1, 900), LinkType: 1, Data: []byte{4, 5, 6}},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%q", rr.Code, rr.Body.String())
+	}
+	if got := rr.Header().Get("Content-Type"); got != "application/vnd.tcpdump.pcap" {
+		t.Fatalf("Content-Type=%q", got)
+	}
+	if !strings.Contains(rr.Header().Get("Content-Disposition"), "attachment") || !strings.Contains(rr.Header().Get("Content-Disposition"), ".pcap") {
+		t.Fatalf("Content-Disposition=%q", rr.Header().Get("Content-Disposition"))
+	}
+	if rr.Header().Get("Kubecap-Missing-Packets") != "1" || rr.Header().Get("Kubecap-Truncated") != "true" {
+		t.Fatalf("coverage headers=%v", rr.Header())
+	}
+	if at.store.exportFilter.Namespace != "shop" || at.store.exportFilter.SessionID != "s" || !at.store.exportFilter.From.Equal(time.Unix(1, 0)) || !at.store.exportFilter.To.Equal(time.Unix(2, 0)) {
+		t.Fatalf("unsafe export filter: %#v", at.store.exportFilter)
+	}
+
+	reader, err := pcapgo.NewReader(bytes.NewReader(rr.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("invalid PCAP: %v; body=%q", err, rr.Body.Bytes())
+	}
+	if reader.LinkType() != layers.LinkTypeEthernet {
+		t.Fatalf("link type=%v", reader.LinkType())
+	}
+	for index, want := range []struct {
+		data     []byte
+		original int
+	}{{data: []byte{0, 1, 2, 0xff}, original: 100}, {data: []byte{4, 5, 6}, original: 3}} {
+		data, capture, err := reader.ReadPacketData()
+		if err != nil {
+			t.Fatalf("packet %d: %v", index, err)
+		}
+		if !bytes.Equal(data, want.data) || capture.CaptureLength != len(want.data) || capture.Length != want.original {
+			t.Fatalf("packet %d data=%v capture=%#v, want original=%d", index, data, capture, want.original)
+		}
+	}
+	if _, _, err := reader.ReadPacketData(); err != io.EOF {
+		t.Fatalf("PCAP contains trailing summary or packets: %v", err)
+	}
+	audit := at.audit.String()
+	if !strings.Contains(audit, `"event":"export"`) || !strings.Contains(audit, `"namespace":"shop"`) || !strings.Contains(audit, `"identity":"alice"`) || strings.Contains(audit, "valid-token") || strings.Contains(audit, "\\u0000\\u0001") {
+		t.Fatalf("unsafe export audit: %s", audit)
+	}
+}
+
+func TestExportRefusesRangeWithoutRawPackets(t *testing.T) {
+	at := newAPITest(t)
+	at.store.coverage = ExportCoverage{Total: 2, Missing: 2, LinkTypes: nil}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	if rr := at.serve(req); rr.Code != http.StatusConflict || at.store.streamCalls != 0 {
+		t.Fatalf("empty raw export status/calls=%d/%d", rr.Code, at.store.streamCalls)
+	}
+}
+
+func TestExportGenerationIsPropagated(t *testing.T) {
+	at := newAPITest(t)
+	at.store.raw = nil
+	at.store.coverage = ExportCoverage{Total: 1, LinkTypes: []uint16{1}}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&generation=9&from=1&to=2", nil)
+	req.AddCookie(at.cookie(t, "alice"))
+	rr := at.serve(req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if at.store.exportFilter.Generation == nil || *at.store.exportFilter.Generation != 9 {
+		t.Fatalf("generation missing: %#v", at.store.exportFilter)
+	}
+	if rr.Header().Get("Kubecap-Missing-Packets") != strconv.FormatUint(0, 10) {
+		t.Fatal("missing zero coverage header")
+	}
+	reader, err := pcapgo.NewReader(bytes.NewReader(rr.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = reader.ReadPacketData()
+	if err != io.EOF {
+		t.Fatalf("empty packet stream err=%v", err)
+	}
+}
