@@ -30,15 +30,63 @@ type Config struct {
 }
 
 type Stats struct {
-	Received, Persisted, Published, QueueDropped uint64
+	Received, Persisted, Published                 uint64
+	QueueDropped, Abandoned, WriteDropped, Dropped uint64
+}
+
+// SessionStats is an immutable identity plus a point-in-time counter snapshot
+// for one capture incarnation. Dropped includes every form of packet loss.
+type SessionStats struct {
+	SessionID                                      string
+	Generation                                     uint64
+	Received, Persisted, Published                 uint64
+	QueueDropped, Abandoned, WriteDropped, Dropped uint64
+}
+
+type packetCounters struct {
+	received, persisted, published        atomic.Uint64
+	queueDropped, abandoned, writeDropped atomic.Uint64
+}
+
+// SessionStatsHandle is caller-owned, so completed captures require no
+// ingester registry or cleanup. A handle must not be copied after first use.
+type SessionStatsHandle struct {
+	sessionID  string
+	generation uint64
+	packetCounters
+}
+
+func NewSessionStats(sessionID string, generation uint64) *SessionStatsHandle {
+	return &SessionStatsHandle{sessionID: sessionID, generation: generation}
+}
+
+func (h *SessionStatsHandle) Snapshot() SessionStats {
+	if h == nil {
+		return SessionStats{}
+	}
+	stats := h.snapshot()
+	return SessionStats{
+		SessionID: h.sessionID, Generation: h.generation,
+		Received: stats.Received, Persisted: stats.Persisted, Published: stats.Published,
+		QueueDropped: stats.QueueDropped, Abandoned: stats.Abandoned,
+		WriteDropped: stats.WriteDropped, Dropped: stats.Dropped,
+	}
+}
+
+func (c *packetCounters) snapshot() Stats {
+	stats := Stats{
+		Received: c.received.Load(), Persisted: c.persisted.Load(), Published: c.published.Load(),
+		QueueDropped: c.queueDropped.Load(), Abandoned: c.abandoned.Load(), WriteDropped: c.writeDropped.Load(),
+	}
+	stats.Dropped = stats.QueueDropped + stats.Abandoned + stats.WriteDropped
+	return stats
 }
 
 type Ingester struct {
 	writer BatchWriter
 	hub    *Hub
 	config Config
-
-	received, persisted, published, queueDropped atomic.Uint64
+	packetCounters
 }
 
 func NewIngester(writer BatchWriter, hub *Hub, config Config) *Ingester {
@@ -55,16 +103,21 @@ func NewIngester(writer BatchWriter, hub *Hub, config Config) *Ingester {
 }
 
 func (i *Ingester) Stats() Stats {
-	return Stats{
-		Received:     i.received.Load(),
-		Persisted:    i.persisted.Load(),
-		Published:    i.published.Load(),
-		QueueDropped: i.queueDropped.Load(),
-	}
+	return i.snapshot()
 }
 
 func (i *Ingester) RunSession(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet) error {
-	ctx, cancel := context.WithCancel(ctx)
+	return i.runSession(ctx, meta, input, nil)
+}
+
+// RunSessionWithStats attributes every counter to the caller-owned capture
+// incarnation while retaining the Ingester's aggregate counters.
+func (i *Ingester) RunSessionWithStats(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
+	return i.runSession(ctx, meta, input, stats)
+}
+
+func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
+	ctx, cancel := context.WithCancel(parent)
 	queue := make(chan capture.Packet, i.config.QueueSize)
 	pumpDone := make(chan struct{})
 	go func() {
@@ -79,26 +132,47 @@ func (i *Ingester) RunSession(ctx context.Context, meta traffic.SessionMetadata,
 					return
 				}
 				i.received.Add(1)
+				if stats != nil {
+					stats.received.Add(1)
+				}
 				select {
 				case queue <- packet:
 				default:
-					i.recordQueueDrop()
+					i.recordQueueDrop(stats)
 				}
 			}
 		}
 	}()
 
-	err := i.consumeBatches(ctx, meta, queue)
+	pending, err := i.consumeBatches(ctx, meta, queue, stats)
+	cancelled := parent.Err() != nil
 	cancel()
 	<-pumpDone
+	if err != nil {
+		loss := uint64(pending + len(queue))
+		if cancelled {
+			i.abandoned.Add(loss)
+			if stats != nil {
+				stats.abandoned.Add(loss)
+			}
+		} else {
+			i.writeDropped.Add(loss)
+			if stats != nil {
+				stats.writeDropped.Add(loss)
+			}
+		}
+	}
 	return err
 }
 
-func (i *Ingester) recordQueueDrop() {
+func (i *Ingester) recordQueueDrop(stats *SessionStatsHandle) {
 	i.queueDropped.Add(1)
+	if stats != nil {
+		stats.queueDropped.Add(1)
+	}
 }
 
-func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet) error {
+func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle) (int, error) {
 	processor := sessionProcessor{
 		reassembler: protocol.NewReassembler(protocol.DefaultPerFlowLimit, protocol.DefaultGlobalLimit),
 		connections: newConnectionTracker(),
@@ -125,12 +199,18 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 		}
 		count := uint64(len(packets))
 		i.persisted.Add(count)
+		if stats != nil {
+			stats.persisted.Add(count)
+		}
 		if i.hub != nil {
 			for _, packet := range packets {
 				i.hub.Publish(packet)
 			}
 		}
 		i.published.Add(count)
+		if stats != nil {
+			stats.published.Add(count)
+		}
 		packets = packets[:0]
 		raw = raw[:0]
 		messages = messages[:0]
@@ -140,10 +220,13 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return len(packets), ctx.Err()
 		case packet, ok := <-queue:
 			if !ok {
-				return flush()
+				if err := flush(); err != nil {
+					return len(packets), err
+				}
+				return 0, nil
 			}
 			record := protocol.DecodePacket(packet, meta)
 			applicationMessages := processor.parse(record)
@@ -157,12 +240,12 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 			}
 			if len(packets) >= i.config.BatchSize {
 				if err := flush(); err != nil {
-					return err
+					return len(packets), err
 				}
 			}
 		case <-timer.C:
 			if err := flush(); err != nil {
-				return err
+				return len(packets), err
 			}
 			timer.Reset(i.config.BatchInterval)
 		}
@@ -202,6 +285,10 @@ func newConnectionTracker() *connectionTracker {
 }
 
 func (t *connectionTracker) connectionFor(record traffic.PacketRecord) (uint64, protocol.Direction, bool) {
+	return t.connectionForWithPresence(record, nil)
+}
+
+func (t *connectionTracker) connectionForWithPresence(record traffic.PacketRecord, hasConnection func(uint64) bool) (uint64, protocol.Direction, bool) {
 	if record.SrcPort == nil || record.DstPort == nil || record.SrcIP == "" || record.DstIP == "" ||
 		(record.TransportProtocol != "TCP" && record.TransportProtocol != "UDP") {
 		return 0, protocol.DirectionClientToServer, false
@@ -214,12 +301,16 @@ func (t *connectionTracker) connectionFor(record traffic.PacketRecord) (uint64, 
 	}
 	id := stableConnectionID(key)
 	state := t.connections[key]
-	if record.TransportProtocol == "TCP" && record.SYN && state == nil &&
+	connectionActive := false
+	if record.TransportProtocol == "TCP" && record.SYN && hasConnection != nil {
+		connectionActive = hasConnection(id)
+	}
+	if record.TransportProtocol == "TCP" && record.SYN && state == nil && !connectionActive &&
 		t.maxConnections > 0 && len(t.connections) < t.maxConnections {
 		state = &connectionState{id: id, client: key.low, server: key.high}
 		t.connections[key] = state
 	}
-	if state != nil && record.SYN {
+	if state != nil && record.SYN && !connectionActive {
 		ack := record.TCPFlags != nil && *record.TCPFlags&0x0010 != 0
 		if ack {
 			state.client, state.server = destination, source
@@ -270,7 +361,7 @@ type sessionProcessor struct {
 }
 
 func (p *sessionProcessor) parse(record traffic.PacketRecord) []protocol.ApplicationMessage {
-	connectionID, direction, ok := p.connections.connectionFor(record)
+	connectionID, direction, ok := p.connections.connectionForWithPresence(record, p.reassembler.HasConnection)
 	if !ok {
 		return nil
 	}
