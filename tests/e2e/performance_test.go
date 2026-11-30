@@ -1,0 +1,652 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+)
+
+const (
+	performanceServerRSSLimit = uint64(2 << 30)
+	performanceQueueCapacity  = 10000
+)
+
+func TestPerformanceAcceptance(t *testing.T) {
+	env := requirePerformanceCluster(t)
+	duration := durationEnvironment(t, "KUBECAP_E2E_PERF_DURATION", 30*time.Minute)
+	warmup := durationEnvironment(t, "KUBECAP_E2E_PERF_WARMUP", 2*time.Minute)
+	pps := intEnvironment(t, "KUBECAP_E2E_PERF_PPS", 5000)
+	acceptanceEligible := duration == 30*time.Minute && warmup >= 2*time.Minute && pps == 5000
+	sessions := env.StartPerformanceTraffic(t, "performance-acceptance", 10, pps/2, false)
+	if len(sessions) != 10 {
+		t.Fatalf("Session count=%d, want 10", len(sessions))
+	}
+	client := env.Login(t, "viewpayload", env.baseURL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recorder, err := env.StartLiveRecorder(ctx, client, sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recorder.Close()
+	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=1")
+	t.Logf("performance warmup=%s measurement=%s targetCapturedPPS=%d", warmup, duration, pps)
+	time.Sleep(warmup)
+	recorder.Reset()
+	startCounters := env.PolicyCounters(t, "shop", "performance-acceptance")
+	start := time.Now()
+	memory := env.SampleServerRSS(t, duration, minDuration(30*time.Second, maxDuration(time.Second, duration/20)))
+	elapsed := time.Since(start)
+	endCounters := env.PolicyCounters(t, "shop", "performance-acceptance")
+	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=0")
+	latencies, meanBytes, livePackets, negativeLatency := recorder.Statistics()
+	p95 := percentile95(latencies)
+	maxRSS, monotonic := memoryStatistics(memory)
+	report := env.PerformanceReport(t, "performance-acceptance", acceptanceEligible, pps, elapsed, memory)
+	report.Warmup = warmup.String()
+	report.LivePackets = livePackets
+	report.LiveP95Latency = p95.String()
+	report.MeanPacketBytes = meanBytes
+	report.NegativeLatencySamples = negativeLatency
+	report.MaxServerRSSBytes = maxRSS
+	report.PostWarmupMonotonicGrowth = monotonic
+	report.StartCounters = startCounters
+	report.EndCounters = endCounters
+	report.TotalReportedDrops = counterDropDelta(startCounters, endCounters)
+	report.APIDropsMatch = env.APIDropsEqual(t, client, "performance-acceptance", endCounters)
+	report.ObservedCapturedPPS = counterRate(startCounters, endCounters, elapsed)
+
+	if report.TotalReportedDrops == 0 {
+		report.InternalQueueDropsKnown = true
+		report.InternalQueueDrops = 0
+	} else {
+		report.Errors = append(report.Errors, fmt.Sprintf("aggregate internal/kernel/reader drops=%d, want 0; per-component drops are not exposed", report.TotalReportedDrops))
+	}
+	if livePackets == 0 {
+		report.Errors = append(report.Errors, "no live packets were measured")
+	}
+	if p95 > 2*time.Second {
+		report.Errors = append(report.Errors, fmt.Sprintf("live p95=%s, limit=2s", p95))
+	}
+	if negativeLatency != 0 {
+		report.Errors = append(report.Errors, fmt.Sprintf("negative capture-to-live latency samples=%d", negativeLatency))
+	}
+	if maxRSS == 0 || maxRSS > performanceServerRSSLimit {
+		report.Errors = append(report.Errors, fmt.Sprintf("Server maximum RSS=%d bytes, limit=%d", maxRSS, performanceServerRSSLimit))
+	}
+	if monotonic {
+		report.Errors = append(report.Errors, "Server RSS increased at every post-warmup sample")
+	}
+	if !report.APIDropsMatch {
+		report.Errors = append(report.Errors, "Session/API drop counters differ")
+	}
+	if report.ObservedCapturedPPS < float64(pps)*0.8 || report.ObservedCapturedPPS > float64(pps)*1.2 {
+		report.Errors = append(report.Errors, fmt.Sprintf("captured pps=%.1f, target=%d (+/-20%%)", report.ObservedCapturedPPS, pps))
+	}
+	if meanBytes < 900 || meanBytes > 1200 {
+		report.Errors = append(report.Errors, fmt.Sprintf("mean packet size=%.1f bytes, target approximately 1KiB", meanBytes))
+	}
+	report.AcceptancePass = acceptanceEligible && len(report.Errors) == 0
+	writePerformanceReport(t, env, "performance-acceptance.json", report)
+	for _, failure := range report.Errors {
+		t.Error(failure)
+	}
+	if !acceptanceEligible {
+		t.Log("SMOKE MEASUREMENT ONLY: duration, warmup, or pps override makes this ineligible for performance acceptance")
+	}
+}
+
+func TestPerformanceOverload(t *testing.T) {
+	env := requirePerformanceCluster(t)
+	t.Cleanup(func() {
+		_, _ = env.kubectl(context.Background(), nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=1")
+	})
+	duration := durationEnvironment(t, "KUBECAP_E2E_PERF_OVERLOAD_DURATION", 90*time.Second)
+	pps := intEnvironment(t, "KUBECAP_E2E_PERF_OVERLOAD_PPS", 50000)
+	sessions := env.StartPerformanceTraffic(t, "performance-overload", 2, pps, true)
+	if len(sessions) != 2 {
+		t.Fatalf("overload Session count=%d, want 2", len(sessions))
+	}
+	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=1")
+	start := time.Now()
+	outageAt := start.Add(duration / 4)
+	restoreAt := start.Add(duration / 2)
+	var memory []memorySample
+	var maxGeneration uint64
+	interval := minDuration(10*time.Second, maxDuration(time.Second, duration/12))
+	for time.Since(start) < duration {
+		now := time.Now()
+		if !now.Before(outageAt) && now.Before(restoreAt) {
+			env.Kubectl(t, nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=0")
+			outageAt = time.Now().Add(100 * 365 * 24 * time.Hour)
+		}
+		if !now.Before(restoreAt) {
+			env.Kubectl(t, nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=1")
+			restoreAt = time.Now().Add(100 * 365 * 24 * time.Hour)
+		}
+		memory = append(memory, memorySample{Elapsed: time.Since(start).String(), RSSBytes: env.ServerRSSBytes(t)})
+		if generation := totalGeneration(env.PolicyCounters(t, "shop", "performance-overload")); generation > maxGeneration {
+			maxGeneration = generation
+		}
+		time.Sleep(interval)
+	}
+	env.Kubectl(t, nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=1")
+	env.Kubectl(t, nil, "-n", "kubecap", "rollout", "status", "statefulset/kubecap-clickhouse", "--timeout=300s")
+	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=0")
+	endCounters := env.PolicyCounters(t, "shop", "performance-overload")
+	client := env.Login(t, "viewpayload", env.baseURL)
+	apiMatch := env.WaitPerformanceCountersMatch(t, client, "performance-overload")
+	stableGeneration := totalGeneration(env.PolicyCounters(t, "shop", "performance-overload"))
+	time.Sleep(15 * time.Second)
+	retriesAfterRecovery := totalGeneration(env.PolicyCounters(t, "shop", "performance-overload")) - stableGeneration
+	maxRSS, monotonic := memoryStatistics(memory)
+	report := env.PerformanceReport(t, "performance-overload", false, pps, time.Since(start), memory)
+	report.EndCounters = endCounters
+	report.TotalReportedDrops = totalDrops(endCounters)
+	report.APIDropsMatch = apiMatch
+	report.MaxServerRSSBytes = maxRSS
+	report.PostWarmupMonotonicGrowth = monotonic
+	report.MaxObservedGeneration = maxGeneration
+	report.GenerationChangesAfterRecovery = retriesAfterRecovery
+	report.QueueCapacityPerSession = performanceQueueCapacity
+	if report.TotalReportedDrops == 0 {
+		report.Errors = append(report.Errors, "overload did not produce any measured drops")
+	}
+	if !apiMatch {
+		report.Errors = append(report.Errors, "overload Session/API drops differ")
+	}
+	if maxRSS == 0 || maxRSS > performanceServerRSSLimit || monotonic {
+		report.Errors = append(report.Errors, fmt.Sprintf("bounded queue evidence failed: maxRSS=%d monotonic=%t", maxRSS, monotonic))
+	}
+	if retriesAfterRecovery != 0 {
+		report.Errors = append(report.Errors, fmt.Sprintf("capture retries continued after recovery: %d generation changes", retriesAfterRecovery))
+	}
+	report.OverloadPass = len(report.Errors) == 0
+	writePerformanceReport(t, env, "performance-overload.json", report)
+	for _, failure := range report.Errors {
+		t.Error(failure)
+	}
+}
+
+func requirePerformanceCluster(t *testing.T) *clusterEnv {
+	t.Helper()
+	if os.Getenv("KUBECAP_E2E_PERFORMANCE") != "1" {
+		t.Skip("performance verification is opt-in: set KUBECAP_E2E_PERFORMANCE=1")
+	}
+	return requireCluster(t)
+}
+
+func durationEnvironment(t *testing.T, name string, fallback time.Duration) time.Duration {
+	t.Helper()
+	if value := os.Getenv(name); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed <= 0 {
+			t.Fatalf("invalid %s=%q", name, value)
+		}
+		return parsed
+	}
+	return fallback
+}
+
+func intEnvironment(t *testing.T, name string, fallback int) int {
+	t.Helper()
+	if value := os.Getenv(name); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed <= 0 {
+			t.Fatalf("invalid %s=%q", name, value)
+		}
+		return parsed
+	}
+	return fallback
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (e *clusterEnv) StartPerformanceTraffic(t *testing.T, policyName string, replicas, generatorPPS int, oneWay bool) []kubecapv1.CaptureSession {
+	t.Helper()
+	e.Kubectl(t, nil, "-n", "shop", "scale", "deployment/traffic", "--replicas=0")
+	e.Kubectl(t, nil, "-n", "shop", "scale", "deployment/web", fmt.Sprintf("--replicas=%d", replicas))
+	e.Kubectl(t, nil, "-n", "shop", "rollout", "status", "deployment/web", "--timeout=300s")
+	policy := rolloutPolicy(policyName, "Deployment", "web", "ebpf", true)
+	e.ApplyPolicy(t, policy)
+	oneWayValue := "0"
+	if oneWay {
+		oneWayValue = "1"
+	}
+	manifest := fmt.Sprintf(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: performance-traffic
+  namespace: shop
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: performance-traffic
+  template:
+    metadata:
+      labels:
+        app: performance-traffic
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: traffic
+          image: kubecap-e2e-workload:test
+          imagePullPolicy: Never
+          command: ["/workload"]
+          args: ["generate"]
+          env:
+            - {name: UDP_ONLY, value: "1"}
+            - {name: UDP_ONE_WAY, value: %q}
+            - {name: UDP_TARGET, value: "web.shop.svc:9091"}
+            - {name: RATE, value: %q}
+            - {name: PACKET_SIZE, value: "1024"}
+            - {name: WORKERS, value: "16"}
+          resources:
+            requests: {cpu: 50m, memory: 16Mi}
+`, oneWayValue, strconv.Itoa(generatorPPS))
+	e.Kubectl(t, []byte(manifest), "apply", "-f", "-")
+	t.Cleanup(func() {
+		_, _ = e.kubectl(context.Background(), nil, "-n", "shop", "delete", "deployment/performance-traffic", "--ignore-not-found", "--wait=false")
+		_, _ = e.kubectl(context.Background(), nil, "-n", "shop", "scale", "deployment/web", "--replicas=2")
+		_, _ = e.kubectl(context.Background(), nil, "-n", "shop", "scale", "deployment/traffic", "--replicas=1")
+	})
+	deadline := time.Now().Add(3 * time.Minute)
+	for time.Now().Before(deadline) {
+		var result []kubecapv1.CaptureSession
+		for _, pod := range e.Pods(t, "shop", "app=web") {
+			if !podReady(pod) {
+				continue
+			}
+			for _, session := range e.Sessions(t, "shop") {
+				if session.Spec.PolicyRef == policyName && session.Spec.PodUID == string(pod.UID) && session.Status.Phase == "Running" && session.Status.SessionID != "" {
+					result = append(result, session)
+				}
+			}
+		}
+		if len(result) == replicas {
+			return result
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Fatalf("policy %s did not produce %d Running Sessions", policyName, replicas)
+	return nil
+}
+
+type liveSample struct {
+	latency time.Duration
+	length  uint32
+}
+
+type liveRecorder struct {
+	mu              sync.Mutex
+	samples         []liveSample
+	negativeLatency uint64
+	connections     []*websocket.Conn
+	wait            sync.WaitGroup
+	cancel          context.CancelFunc
+	closeOnce       sync.Once
+}
+
+func (e *clusterEnv) StartLiveRecorder(parent context.Context, client *apiClient, sessions []kubecapv1.CaptureSession) (*liveRecorder, error) {
+	ctx, cancel := context.WithCancel(parent)
+	recorder := &liveRecorder{cancel: cancel}
+	base, _ := url.Parse(e.baseURL)
+	scheme := "ws"
+	if base.Scheme == "https" {
+		scheme = "wss"
+	}
+	tlsConfig := e.transport.TLSClientConfig.Clone()
+	tlsConfig.NextProtos = []string{"http/1.1"}
+	dialer := websocket.Dialer{TLSClientConfig: tlsConfig, NetDialContext: e.transport.DialContext, HandshakeTimeout: 15 * time.Second}
+	for _, session := range sessions {
+		endpoint := &url.URL{Scheme: scheme, Host: base.Host, Path: "/api/v1/live", RawQuery: "namespace=shop&session=" + url.QueryEscape(session.Status.SessionID)}
+		header := http.Header{}
+		header.Set("Origin", e.baseURL)
+		for _, cookie := range client.http.Jar.Cookies(base) {
+			header.Add("Cookie", cookie.Name+"="+cookie.Value)
+		}
+		connection, response, err := dialer.DialContext(ctx, endpoint.String(), header)
+		if err != nil {
+			cancel()
+			for _, open := range recorder.connections {
+				_ = open.Close()
+			}
+			if response != nil {
+				body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+				_ = response.Body.Close()
+				return nil, fmt.Errorf("live WebSocket %s: %w: %s", session.Status.SessionID, err, body)
+			}
+			return nil, fmt.Errorf("live WebSocket %s: %w", session.Status.SessionID, err)
+		}
+		recorder.connections = append(recorder.connections, connection)
+		recorder.wait.Add(1)
+		go func() {
+			defer recorder.wait.Done()
+			for {
+				var event struct {
+					Type   string `json:"type"`
+					Packet *struct {
+						Timestamp time.Time `json:"timestamp"`
+						Length    uint32    `json:"length"`
+					} `json:"packet"`
+				}
+				if err := connection.ReadJSON(&event); err != nil {
+					return
+				}
+				if event.Type == "packet" && event.Packet != nil {
+					latency := time.Since(event.Packet.Timestamp)
+					recorder.mu.Lock()
+					recorder.samples = append(recorder.samples, liveSample{latency: latency, length: event.Packet.Length})
+					if latency < 0 {
+						recorder.negativeLatency++
+					}
+					recorder.mu.Unlock()
+				}
+			}
+		}()
+	}
+	return recorder, nil
+}
+
+func (r *liveRecorder) Reset() {
+	r.mu.Lock()
+	r.samples = nil
+	r.negativeLatency = 0
+	r.mu.Unlock()
+}
+
+func (r *liveRecorder) Close() {
+	r.closeOnce.Do(func() {
+		r.cancel()
+		for _, connection := range r.connections {
+			_ = connection.Close()
+		}
+		r.wait.Wait()
+	})
+}
+
+func (r *liveRecorder) Statistics() ([]time.Duration, float64, int, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	latencies := make([]time.Duration, 0, len(r.samples))
+	var totalBytes uint64
+	for _, sample := range r.samples {
+		latencies = append(latencies, sample.latency)
+		totalBytes += uint64(sample.length)
+	}
+	mean := float64(0)
+	if len(r.samples) != 0 {
+		mean = float64(totalBytes) / float64(len(r.samples))
+	}
+	return latencies, mean, len(r.samples), r.negativeLatency
+}
+
+func percentile95(values []time.Duration) time.Duration {
+	if len(values) == 0 {
+		return 0
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	return values[int(float64(len(values)-1)*0.95)]
+}
+
+type memorySample struct {
+	Elapsed  string `json:"elapsed"`
+	RSSBytes uint64 `json:"rssBytes"`
+}
+
+func (e *clusterEnv) ServerRSSBytes(t *testing.T) uint64 {
+	t.Helper()
+	pods := e.Pods(t, "kubecap", "app.kubernetes.io/name=kubecap-server")
+	if len(pods) == 0 {
+		t.Fatal("no Server Pod for RSS measurement")
+	}
+	agent := e.AgentOnNode(t, pods[0].Spec.NodeName)
+	script := `total=0; found=0; for proc in /proc/[0-9]*; do if test -r "$proc/cmdline" && tr '\000' ' ' < "$proc/cmdline" | grep -q '^/usr/local/bin/kubecap-server '; then found=1; while read key value rest; do if test "$key" = VmRSS:; then total=$((total + value)); fi; done < "$proc/status"; fi; done; if test "$found" = 1; then echo "$total"; else exit 1; fi`
+	output := e.Kubectl(t, nil, "-n", "kubecap", "exec", agent.Name, "--", "sh", "-c", script)
+	kib, err := strconv.ParseUint(strings.TrimSpace(string(output)), 10, 64)
+	if err != nil {
+		t.Fatalf("invalid Server VmRSS output %q: %v", output, err)
+	}
+	return kib * 1024
+}
+
+func (e *clusterEnv) SampleServerRSS(t *testing.T, duration, interval time.Duration) []memorySample {
+	t.Helper()
+	start := time.Now()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	samples := []memorySample{{Elapsed: "0s", RSSBytes: e.ServerRSSBytes(t)}}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			samples = append(samples, memorySample{Elapsed: time.Since(start).String(), RSSBytes: e.ServerRSSBytes(t)})
+		case <-timer.C:
+			return append(samples, memorySample{Elapsed: time.Since(start).String(), RSSBytes: e.ServerRSSBytes(t)})
+		}
+	}
+}
+
+func memoryStatistics(samples []memorySample) (uint64, bool) {
+	var maximum uint64
+	monotonic := len(samples) >= 3
+	for index, sample := range samples {
+		if sample.RSSBytes > maximum {
+			maximum = sample.RSSBytes
+		}
+		if index > 0 && sample.RSSBytes <= samples[index-1].RSSBytes {
+			monotonic = false
+		}
+	}
+	return maximum, monotonic
+}
+
+type counterSnapshot struct {
+	SessionID  string `json:"sessionID"`
+	PodUID     string `json:"podUID"`
+	Generation uint64 `json:"generation"`
+	Received   uint64 `json:"received"`
+	Written    uint64 `json:"written"`
+	Dropped    uint64 `json:"dropped"`
+}
+
+func (e *clusterEnv) PolicyCounters(t *testing.T, namespace, policy string) []counterSnapshot {
+	t.Helper()
+	var result []counterSnapshot
+	for _, session := range e.Sessions(t, namespace) {
+		if session.Spec.PolicyRef == policy && session.Status.Phase == "Running" {
+			result = append(result, counterSnapshot{SessionID: session.Status.SessionID, PodUID: session.Spec.PodUID, Generation: session.Status.Generation, Received: session.Status.Received, Written: session.Status.Written, Dropped: session.Status.Dropped})
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].SessionID < result[j].SessionID })
+	return result
+}
+
+func totalDrops(counters []counterSnapshot) uint64 {
+	var total uint64
+	for _, counter := range counters {
+		total += counter.Dropped
+	}
+	return total
+}
+
+func totalGeneration(counters []counterSnapshot) uint64 {
+	var total uint64
+	for _, counter := range counters {
+		total += counter.Generation
+	}
+	return total
+}
+
+func counterRate(start, end []counterSnapshot, elapsed time.Duration) float64 {
+	starts := map[string]uint64{}
+	for _, counter := range start {
+		starts[counter.SessionID] = counter.Received
+	}
+	var delta uint64
+	for _, counter := range end {
+		if counter.Received >= starts[counter.SessionID] {
+			delta += counter.Received - starts[counter.SessionID]
+		}
+	}
+	if elapsed <= 0 {
+		return 0
+	}
+	return float64(delta) / elapsed.Seconds()
+}
+
+func counterDropDelta(start, end []counterSnapshot) uint64 {
+	starts := map[string]uint64{}
+	for _, counter := range start {
+		starts[counter.SessionID] = counter.Dropped
+	}
+	var delta uint64
+	for _, counter := range end {
+		initial := starts[counter.SessionID]
+		if counter.Dropped >= initial {
+			delta += counter.Dropped - initial
+		} else {
+			// A reset/replacement starts a new counter interval.
+			delta += counter.Dropped
+		}
+	}
+	return delta
+}
+
+func (e *clusterEnv) APIDropsEqual(t *testing.T, client *apiClient, policy string, expected []counterSnapshot) bool {
+	t.Helper()
+	response := client.Do(t, http.MethodGet, "/api/v1/sessions", map[string]string{"namespace": "shop"}, nil)
+	if response.Status != http.StatusOK {
+		return false
+	}
+	var result struct {
+		Sessions []kubecapv1.CaptureSession `json:"sessions"`
+	}
+	if json.Unmarshal(response.Body, &result) != nil {
+		return false
+	}
+	actual := map[string]uint64{}
+	for _, session := range result.Sessions {
+		if session.Spec.PolicyRef == policy && session.Status.Phase == "Running" {
+			actual[session.Status.SessionID] = session.Status.Dropped
+		}
+	}
+	if len(actual) != len(expected) {
+		return false
+	}
+	for _, counter := range expected {
+		if actual[counter.SessionID] != counter.Dropped {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *clusterEnv) WaitPerformanceCountersMatch(t *testing.T, client *apiClient, policy string) bool {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		counters := e.PolicyCounters(t, "shop", policy)
+		if len(counters) != 0 && e.APIDropsEqual(t, client, policy, counters) {
+			return true
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return false
+}
+
+type performanceReport struct {
+	Scenario                       string            `json:"scenario"`
+	AcceptanceEligible             bool              `json:"acceptanceEligible"`
+	AcceptancePass                 bool              `json:"acceptancePass"`
+	OverloadPass                   bool              `json:"overloadPass"`
+	TargetCapturedPPS              int               `json:"targetCapturedPPS"`
+	ObservedCapturedPPS            float64           `json:"observedCapturedPPS"`
+	Duration                       string            `json:"duration"`
+	Warmup                         string            `json:"warmup,omitempty"`
+	Architecture                   string            `json:"architecture"`
+	Kernel                         string            `json:"kernel"`
+	BTF                            string            `json:"btf"`
+	CNI                            string            `json:"cni"`
+	ClickHouse                     string            `json:"clickhouse"`
+	Nodes                          json.RawMessage   `json:"nodes"`
+	LivePackets                    int               `json:"livePackets"`
+	LiveP95Latency                 string            `json:"liveP95Latency"`
+	MeanPacketBytes                float64           `json:"meanPacketBytes"`
+	NegativeLatencySamples         uint64            `json:"negativeLatencySamples"`
+	MaxServerRSSBytes              uint64            `json:"maxServerRSSBytes"`
+	PostWarmupMonotonicGrowth      bool              `json:"postWarmupMonotonicGrowth"`
+	MemorySamples                  []memorySample    `json:"memorySamples"`
+	StartCounters                  []counterSnapshot `json:"startCounters,omitempty"`
+	EndCounters                    []counterSnapshot `json:"endCounters"`
+	TotalReportedDrops             uint64            `json:"totalReportedDrops"`
+	InternalQueueDropsKnown        bool              `json:"internalQueueDropsKnown"`
+	InternalQueueDrops             uint64            `json:"internalQueueDrops"`
+	DropCounterScope               string            `json:"dropCounterScope"`
+	APIDropsMatch                  bool              `json:"apiDropsMatch"`
+	QueueCapacityPerSession        int               `json:"queueCapacityPerSession,omitempty"`
+	MaxObservedGeneration          uint64            `json:"maxObservedGeneration,omitempty"`
+	GenerationChangesAfterRecovery uint64            `json:"generationChangesAfterRecovery,omitempty"`
+	Errors                         []string          `json:"errors"`
+}
+
+func (e *clusterEnv) PerformanceReport(t *testing.T, scenario string, eligible bool, pps int, duration time.Duration, memory []memorySample) performanceReport {
+	t.Helper()
+	nodes := e.Kubectl(t, nil, "get", "nodes", "-o", "json")
+	var agent corev1.Pod
+	for _, pod := range e.Pods(t, "kubecap", "app.kubernetes.io/name=kubecap-agent") {
+		if podReady(pod) {
+			agent = pod
+			break
+		}
+	}
+	kernel := strings.TrimSpace(string(e.Kubectl(t, nil, "-n", "kubecap", "exec", agent.Name, "--", "uname", "-a")))
+	btf := string(e.Kubectl(t, nil, "-n", "kubecap", "exec", agent.Name, "--", "sh", "-c", "if test -r /sys/kernel/btf/vmlinux; then echo available; else echo unavailable; fi"))
+	clickhouse := strings.TrimSpace(string(e.Kubectl(t, nil, "-n", "kubecap", "get", "statefulset/kubecap-clickhouse", "-o", "jsonpath={.spec.template.spec.containers[0].image}")))
+	return performanceReport{Scenario: scenario, AcceptanceEligible: eligible, TargetCapturedPPS: pps, Duration: duration.String(), Architecture: runtime.GOARCH, Kernel: kernel, BTF: strings.TrimSpace(btf), CNI: "kindnet", ClickHouse: clickhouse, Nodes: json.RawMessage(nodes), MemorySamples: memory, DropCounterScope: "CaptureSession.status.dropped aggregate: agent rate/ring-buffer/queue plus ingest queue/abandoned/write drops; zero rules out every component", Errors: []string{}}
+}
+
+func writePerformanceReport(t *testing.T, env *clusterEnv, name string, report performanceReport) {
+	t.Helper()
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.artifacts, name)
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("performance evidence: %s", path)
+}

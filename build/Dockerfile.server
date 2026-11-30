@@ -9,6 +9,6 @@ RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=${TAR
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/kubecap-server /usr/local/bin/kubecap-server
-USER nonroot:nonroot
+USER 65532:65532
 EXPOSE 8080 9090
 ENTRYPOINT ["/usr/local/bin/kubecap-server"]

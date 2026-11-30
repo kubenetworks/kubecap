@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -197,6 +198,36 @@ func TestPolicyDeleteForwardsSecureCookiesOverNumericLoopback(t *testing.T) {
 	}
 }
 
+func TestPolicyServerUsesConfiguredCertificateAuthority(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/token":
+			http.SetCookie(w, &http.Cookie{Name: "kubecap_session", Value: "opaque", Path: "/", Secure: true})
+			_ = json.NewEncoder(w).Encode(map[string]any{"identity": "alice", "csrfToken": "csrf"})
+		case "/api/v1/policies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"policies": []any{}})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	caPath := filepath.Join(t.TempDir(), "server-ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := NewRootCommand("kubecap")
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	command.SetArgs([]string{"policy", "list", "--server", server.URL, "--certificate-authority", caPath, "--token-file", tokenPath})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("policy list with custom Server CA: %v", err)
+	}
+}
+
 func TestPolicyApplyAndDeleteSendCSRFAndOrigin(t *testing.T) {
 	const token = "another-secret"
 	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
@@ -222,6 +253,15 @@ func TestPolicyApplyAndDeleteSendCSRFAndOrigin(t *testing.T) {
 			body, _ := io.ReadAll(r.Body)
 			if !bytes.Contains(body, []byte(`"name":"payments"`)) {
 				t.Errorf("apply body = %s", body)
+			}
+			decoder := json.NewDecoder(bytes.NewReader(body))
+			decoder.DisallowUnknownFields()
+			var payload struct {
+				Metadata json.RawMessage `json:"metadata"`
+				Spec     json.RawMessage `json:"spec"`
+			}
+			if err := decoder.Decode(&payload); err != nil {
+				t.Errorf("apply body rejected by production policy DTO: %v; body=%s", err, body)
 			}
 			w.WriteHeader(http.StatusCreated)
 			return

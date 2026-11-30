@@ -99,6 +99,9 @@ func TestEngineUsesOriginalBPFFilter(t *testing.T) {
 	if err := engine.Run(context.Background(), req, out); err == nil || err.Error() != "unexpected tcpdump exit" {
 		t.Fatalf("Run() error = %v; want unexpected tcpdump exit", err)
 	}
+	if got := strings.Join(helper.args, " "); !strings.Contains(got, "-i any -y LINUX_SLL -s 0") {
+		t.Fatalf("any-interface arguments = %q; want explicit LINUX_SLL before snapLen", got)
+	}
 	if got := helper.args[len(helper.args)-1]; got != req.BPFFilter {
 		t.Fatalf("BPF argument = %q; want original %q", got, req.BPFFilter)
 	}

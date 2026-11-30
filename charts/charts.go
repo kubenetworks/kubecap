@@ -6,5 +6,5 @@ import "embed"
 
 // Files contains the complete kubecap chart, including its CRDs.
 //
-//go:embed kubecap
+//go:embed all:kubecap
 var Files embed.FS
