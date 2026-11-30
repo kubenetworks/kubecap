@@ -1,0 +1,57 @@
+server:
+  replicas: 1
+  image:
+    repository: ghcr.io/kubenetworks/kubecap-server
+    tag: latest
+    pullPolicy: IfNotPresent
+  service:
+    port: 8080
+  adminPort: 9090
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  ingest:
+    queueSize: 10000
+    batchSize: 5000
+    batchInterval: 500ms
+    liveQueueSize: 256
+agent:
+  image:
+    repository: ghcr.io/kubenetworks/kubecap-agent
+    tag: latest
+    pullPolicy: IfNotPresent
+  port: 9443
+  privileged: false
+  hostPID: true
+  capabilities: ["SYS_ADMIN", "SYS_PTRACE", "NET_RAW", "NET_ADMIN", "BPF", "PERFMON", "SYS_RESOURCE", "IPC_LOCK"]
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+clickhouse:
+  embedded:
+    enabled: false
+    storage: 20Gi
+    image: clickhouse/clickhouse-server:25.8
+  dsn: ""
+  credentialsSecret: ""
+  database: kubecap
+  metadataTTL: 168h
+  rawTTL: 24h
+ingress:
+  enabled: false
+  tls: true
+  className: ""
+  host: ""
+  annotations: {}
+  tlsSecret: kubecap-ingress-tls
+networkPolicy:
+  enabled: true
+  allowCIDRs: []

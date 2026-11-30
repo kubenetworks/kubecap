@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "kubecap.agentName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubecap.agentLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kubecap.agentName" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubecap.agentLabels" . | nindent 8 }}
+    spec:
+      hostPID: {{ .Values.agent.hostPID }}
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: agent
+          image: "{{ .Values.agent.image.repository }}:{{ .Values.agent.image.tag }}"
+          imagePullPolicy: {{ .Values.agent.image.pullPolicy }}
+          args: ["--listen=:{{ .Values.agent.port }}"]
+          securityContext:
+            runAsUser: 0
+            privileged: {{ .Values.agent.privileged }}
+            capabilities:
+              add:
+                {{- range .Values.agent.capabilities }}
+                - {{ . }}
+                {{- end }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.agent.port }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: TLS_DIR
+              value: /etc/kubecap/tls
+          resources:
+            {{- toYaml .Values.agent.resources | nindent 12 }}
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            periodSeconds: 10
+          volumeMounts:
+            - name: mtls
+              mountPath: /etc/kubecap/tls
+              readOnly: true
+      volumes:
+        - name: mtls
+          secret:
+            secretName: {{ include "kubecap.tlsSecretName" . }}
+            optional: false
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key

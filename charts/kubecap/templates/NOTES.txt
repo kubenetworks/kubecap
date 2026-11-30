@@ -1,0 +1,8 @@
+{{- if .Values.agent.privileged }}
+WARNING: Agent privileged mode is enabled. Prefer the default explicit capability set.
+{{- end }}
+{{- if .Values.clickhouse.embedded.enabled }}
+WARNING: The demo ClickHouse is single-replica and not highly available. Use external ClickHouse for production.
+Uninstall leaves the demo PVC and its data intact; delete the PVC separately only when the data is no longer needed.
+{{- end }}
+Open the UI with: kubecap web --namespace {{ .Release.Namespace }} --release {{ .Release.Name }}
