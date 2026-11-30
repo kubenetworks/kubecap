@@ -213,7 +213,7 @@ func TestDecodePacketMalformedPreservesRecord(t *testing.T) {
 		assertStrings(t, "Layers", got.Layers, []string{"DecodeFailure"})
 	})
 
-	t.Run("truncated transport retains network fields", func(t *testing.T) {
+	t.Run("truncated TCP retains only valid fields", func(t *testing.T) {
 		eth := layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
 		ip := layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}}
 		tcp := layers.TCP{SrcPort: 12345, DstPort: 80, SYN: true}
@@ -229,6 +229,93 @@ func TestDecodePacketMalformedPreservesRecord(t *testing.T) {
 		}
 		if got.SrcIP != "10.0.0.1" || got.DstIP != "10.0.0.2" || got.IPVersion != 4 {
 			t.Errorf("valid network fields were not preserved: %#v", got)
+		}
+		if got.SrcPort != nil || got.DstPort != nil || got.TCPFlags != nil {
+			t.Errorf("truncated TCP fabricated transport fields: %#v", got)
+		}
+		if got.Summary != "TCP 10.0.0.1 -> 10.0.0.2" || strings.Contains(got.Summary, ":0") {
+			t.Errorf("Summary = %q, want endpoints without fabricated ports", got.Summary)
+		}
+	})
+}
+
+func TestDecodePacketTruncatedHeadersDoNotFabricateFields(t *testing.T) {
+	t.Run("UDP", func(t *testing.T) {
+		eth := layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
+		ip := layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: []byte{192, 168, 1, 10}, DstIP: []byte{192, 168, 1, 20}}
+		udp := layers.UDP{SrcPort: 12345, DstPort: 54321}
+		if err := udp.SetNetworkLayerForChecksum(&ip); err != nil {
+			t.Fatal(err)
+		}
+		data := serializeLayers(t, &eth, &ip, &udp)
+		data = data[:14+20+7] // Ethernet, IPv4, and one byte short of a UDP header.
+		got := DecodePacket(testPacket(data, 1), traffic.SessionMetadata{})
+
+		if got.ParseError == "" {
+			t.Fatal("ParseError is empty for truncated UDP input")
+		}
+		if got.IPVersion != 4 || got.SrcIP != "192.168.1.10" || got.DstIP != "192.168.1.20" || got.TransportProtocol != "UDP" {
+			t.Errorf("valid network fields were not preserved: %#v", got)
+		}
+		if got.SrcPort != nil || got.DstPort != nil || got.TCPFlags != nil {
+			t.Errorf("truncated UDP fabricated transport fields: %#v", got)
+		}
+		if got.Summary != "UDP 192.168.1.10 -> 192.168.1.20" || strings.Contains(got.Summary, ":0") {
+			t.Errorf("Summary = %q, want endpoints without fabricated ports", got.Summary)
+		}
+	})
+
+	t.Run("IPv4", func(t *testing.T) {
+		eth := layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4}
+		ip := layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}}
+		tcp := layers.TCP{SrcPort: 12345, DstPort: 80, SYN: true}
+		if err := tcp.SetNetworkLayerForChecksum(&ip); err != nil {
+			t.Fatal(err)
+		}
+		data := serializeLayers(t, &eth, &ip, &tcp)
+		data = data[:14+19] // Ethernet and one byte short of an IPv4 header.
+		got := DecodePacket(testPacket(data, 1), traffic.SessionMetadata{})
+
+		if got.ParseError == "" {
+			t.Fatal("ParseError is empty for truncated IPv4 input")
+		}
+		if got.SrcIP != "" || got.DstIP != "" {
+			t.Errorf("truncated IPv4 fabricated addresses: %q -> %q", got.SrcIP, got.DstIP)
+		}
+		if got.SrcPort != nil || got.DstPort != nil || got.TCPFlags != nil {
+			t.Errorf("truncated IPv4 fabricated transport fields: %#v", got)
+		}
+		if got.Summary != "Packet" || strings.Contains(got.Summary, "<nil>") {
+			t.Errorf("Summary = %q, want no unavailable endpoints", got.Summary)
+		}
+	})
+
+	t.Run("IPv6", func(t *testing.T) {
+		eth := layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv6}
+		ip := layers.IPv6{
+			Version: 6, HopLimit: 64, NextHeader: layers.IPProtocolTCP,
+			SrcIP: []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+			DstIP: []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2},
+		}
+		tcp := layers.TCP{SrcPort: 12345, DstPort: 443, SYN: true}
+		if err := tcp.SetNetworkLayerForChecksum(&ip); err != nil {
+			t.Fatal(err)
+		}
+		data := serializeLayers(t, &eth, &ip, &tcp)
+		data = data[:14+39] // Ethernet and one byte short of an IPv6 header.
+		got := DecodePacket(testPacket(data, 1), traffic.SessionMetadata{})
+
+		if got.ParseError == "" {
+			t.Fatal("ParseError is empty for truncated IPv6 input")
+		}
+		if got.SrcIP != "" || got.DstIP != "" {
+			t.Errorf("truncated IPv6 fabricated addresses: %q -> %q", got.SrcIP, got.DstIP)
+		}
+		if got.SrcPort != nil || got.DstPort != nil || got.TCPFlags != nil {
+			t.Errorf("truncated IPv6 fabricated transport fields: %#v", got)
+		}
+		if got.Summary != "Packet" || strings.Contains(got.Summary, "<nil>") {
+			t.Errorf("Summary = %q, want no unavailable endpoints", got.Summary)
 		}
 	})
 }
