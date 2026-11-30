@@ -19,6 +19,7 @@ const (
 	correlationEntryBytes  = 256
 	packetProvenanceBytes  = 16
 	detectionRangeBytes    = 24
+	pendingEntryBytes      = 64
 	defaultMaxHTTPRequests = 128
 	defaultMaxDNSQueries   = 256
 )
@@ -53,8 +54,9 @@ type packetSpan struct {
 }
 
 type pendingSegment struct {
-	data           []byte
-	packetSequence uint64
+	data            []byte
+	packetSequences []uint64
+	spans           []packetSpan
 }
 
 type protocolKind uint8
@@ -71,6 +73,7 @@ type streamState struct {
 	closed      bool
 	cursor      uint32
 	pending     map[uint32]pendingSegment
+	pendingEnds map[uint32]uint32
 	finSet      bool
 	finSequence uint32
 	finPacket   uint64
@@ -224,11 +227,10 @@ func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []Appl
 			return nil
 		}
 	}
-	r.touchConnectionLocked(flow, now)
-	flow.lastPacketSequence = segment.PacketSequence
-	if flow.disabled {
-		return nil
+	if !flow.disabled {
+		r.touchConnectionLocked(flow, now)
 	}
+	flow.lastPacketSequence = segment.PacketSequence
 	direction := flow.directions[segment.Direction]
 	if direction.closed {
 		return nil
@@ -249,6 +251,16 @@ func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []Appl
 		direction.finSet = true
 		direction.finSequence = sequence + uint32(len(segment.Data))
 		direction.finPacket = segment.PacketSequence
+	}
+	if flow.disabled {
+		direction.cursor = sequence + uint32(len(segment.Data))
+		if segment.FIN {
+			direction.closed = true
+		}
+		if direction.closed && flow.directions[1-segment.Direction].closed {
+			r.removeConnectionLocked(segment.ConnectionID)
+		}
+		return nil
 	}
 	if flow.upgraded {
 		direction.cursor = sequence + uint32(len(segment.Data))
@@ -289,6 +301,7 @@ func (r *Reassembler) createConnectionLocked(id uint64, now time.Time, legacy bo
 	for i := range flow.directions {
 		flow.directions[i] = &streamState{
 			pending:          make(map[uint32]pendingSegment),
+			pendingEnds:      make(map[uint32]uint32),
 			detectionPackets: make(map[uint64]struct{}),
 			dnsPackets:       make(map[uint64]struct{}),
 		}
@@ -405,15 +418,117 @@ func (r *Reassembler) insertSegment(flow *flowState, direction *streamState, seq
 		if length == 0 {
 			continue
 		}
-		if !r.reserve(flow, length) {
-			return false
-		}
 		start := direction.cursor + uint32(part.start)
 		copyOfData := append([]byte(nil), data[offset:offset+length]...)
-		direction.pending[start] = pendingSegment{data: copyOfData, packetSequence: packetSequence}
-		if flow.legacy {
-			flow.pending[start] = copyOfData
+		if !r.storePending(flow, direction, start, copyOfData, []uint64{packetSequence}) {
+			return false
 		}
+	}
+	return true
+}
+
+func pendingEntryCharge(part pendingSegment) int {
+	extraSpans := max(0, len(part.spans)-1)
+	return len(part.data) + pendingEntryBytes + len(part.packetSequences)*packetProvenanceBytes + extraSpans*detectionRangeBytes
+}
+
+func (r *Reassembler) reservePending(flow *flowState, part pendingSegment) bool {
+	if !r.reserve(flow, len(part.data)) {
+		return false
+	}
+	if !r.reserveMetadata(flow, pendingEntryCharge(part)-len(part.data)) {
+		r.release(flow, len(part.data))
+		return false
+	}
+	return true
+}
+
+func (r *Reassembler) releasePending(flow *flowState, part pendingSegment) {
+	r.release(flow, len(part.data))
+	r.releaseMetadata(flow, pendingEntryCharge(part)-len(part.data))
+}
+
+func (r *Reassembler) storePending(flow *flowState, direction *streamState, start uint32, data []byte, packets []uint64) bool {
+	end := start + uint32(len(data))
+	var left, right *pendingSegment
+	leftStart, hasLeft := direction.pendingEnds[start]
+	if hasLeft {
+		part := direction.pending[leftStart]
+		left = &part
+	}
+	if part, exists := direction.pending[end]; exists {
+		right = &part
+	}
+	combined := pendingSegment{data: data, packetSequences: packets, spans: []packetSpan{{start: 0, end: len(data), packetSequences: packets}}}
+	if left != nil || right != nil {
+		length := len(data)
+		if left != nil {
+			length += len(left.data)
+		}
+		if right != nil {
+			length += len(right.data)
+		}
+		combined.data = make([]byte, 0, length)
+		uniquePackets := make(map[uint64]struct{})
+		if left != nil {
+			combined.data = append(combined.data, left.data...)
+			for _, packet := range left.packetSequences {
+				uniquePackets[packet] = struct{}{}
+			}
+		}
+		combined.data = append(combined.data, data...)
+		for _, packet := range packets {
+			uniquePackets[packet] = struct{}{}
+		}
+		if right != nil {
+			combined.data = append(combined.data, right.data...)
+			for _, packet := range right.packetSequences {
+				uniquePackets[packet] = struct{}{}
+			}
+		}
+		combined.packetSequences = sortedPacketSet(uniquePackets)
+		combined.spans = nil
+		offset := 0
+		appendSpans := func(spans []packetSpan) {
+			for _, span := range spans {
+				span.start += offset
+				span.end += offset
+				combined.spans = append(combined.spans, span)
+			}
+		}
+		if left != nil {
+			appendSpans(left.spans)
+			offset += len(left.data)
+		}
+		appendSpans([]packetSpan{{start: 0, end: len(data), packetSequences: packets}})
+		offset += len(data)
+		if right != nil {
+			appendSpans(right.spans)
+		}
+		if left != nil {
+			r.releasePending(flow, *left)
+			delete(direction.pending, leftStart)
+			delete(direction.pendingEnds, leftStart+uint32(len(left.data)))
+			delete(flow.pending, leftStart)
+		}
+		if right != nil {
+			r.releasePending(flow, *right)
+			delete(direction.pending, end)
+			delete(direction.pendingEnds, end+uint32(len(right.data)))
+			delete(flow.pending, end)
+		}
+	}
+	if !r.reservePending(flow, combined) {
+		return false
+	}
+	storeStart := start
+	if left != nil {
+		storeStart = leftStart
+	}
+	direction.pending[storeStart] = combined
+	direction.pendingEnds[storeStart+uint32(len(combined.data))] = storeStart
+	if flow.legacy {
+		flow.pending[storeStart] = combined.data
 	}
 	return true
 }
@@ -426,10 +541,17 @@ func (r *Reassembler) drainPending(flow *flowState, direction *streamState) []pe
 			break
 		}
 		delete(direction.pending, direction.cursor)
+		delete(direction.pendingEnds, direction.cursor+uint32(len(part.data)))
 		delete(flow.pending, direction.cursor)
 		direction.cursor += uint32(len(part.data))
-		r.release(flow, len(part.data))
-		ready = append(ready, part)
+		r.releasePending(flow, part)
+		if len(part.spans) <= 1 {
+			ready = append(ready, part)
+			continue
+		}
+		for _, span := range part.spans {
+			ready = append(ready, pendingSegment{data: part.data[span.start:span.end], packetSequences: span.packetSequences})
+		}
 	}
 	return ready
 }
@@ -460,7 +582,7 @@ func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction
 			}
 			continue
 		}
-		messages = append(messages, r.feedParser(flow, directionIndex, direction, part.data, []uint64{part.packetSequence})...)
+		messages = append(messages, r.feedParser(flow, directionIndex, direction, part.data, part.packetSequences)...)
 	}
 	if flow.disabled {
 		return messages
@@ -505,10 +627,12 @@ func (r *Reassembler) feedDetection(flow *flowState, direction *streamState, par
 		r.disableConnection(flow)
 		return protocolNoMatch
 	}
-	direction.detectionRanges = append(direction.detectionRanges, packetSpan{start: start, end: len(direction.detection), packetSequences: []uint64{part.packetSequence}})
-	if !r.addPacket(flow, direction.detectionPackets, part.packetSequence) {
-		r.disableConnection(flow)
-		return protocolNoMatch
+	direction.detectionRanges = append(direction.detectionRanges, packetSpan{start: start, end: len(direction.detection), packetSequences: part.packetSequences})
+	for _, packet := range part.packetSequences {
+		if !r.addPacket(flow, direction.detectionPackets, packet) {
+			r.disableConnection(flow)
+			return protocolNoMatch
+		}
 	}
 	for direction.detectScanned < len(direction.detection) {
 		index := direction.detectScanned
@@ -644,7 +768,13 @@ func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, dire
 	case protocolDNS:
 		events, err := r.feedDNSStream(flow, direction, data, packets)
 		messages := make([]ApplicationMessage, 0, len(events))
-		for _, event := range events {
+		for i, event := range events {
+			if flow.disabled {
+				for _, remaining := range events[i:] {
+					r.releasePacketSet(flow, remaining.packets)
+				}
+				break
+			}
 			packets := sortedPacketSet(event.packets)
 			r.releasePacketSet(flow, event.packets)
 			messages = append(messages, r.completeDNS(flow, directionIndex, event.message, event.id, event.response, event.question, packets)...)
@@ -707,11 +837,12 @@ func dnsHeaderPlausible(header []byte, payloadLength int) bool {
 }
 
 func (r *Reassembler) releaseDirection(flow *flowState, direction *streamState) {
-	for start, part := range direction.pending {
-		r.release(flow, len(part.data))
-		delete(flow.pending, start)
+	for _, part := range direction.pending {
+		r.releasePending(flow, part)
 	}
 	direction.pending = make(map[uint32]pendingSegment)
+	direction.pendingEnds = make(map[uint32]uint32)
+	flow.pending = make(map[uint32][]byte)
 	r.release(flow, len(direction.detection))
 	r.releaseMetadata(flow, len(direction.detectionRanges)*detectionRangeBytes)
 	r.releasePacketSet(flow, direction.detectionPackets)
@@ -731,9 +862,6 @@ func (r *Reassembler) releaseDirection(flow *flowState, direction *streamState) 
 }
 
 func (r *Reassembler) disableConnection(flow *flowState) {
-	if flow.disabled {
-		return
-	}
 	for _, direction := range flow.directions {
 		r.releaseDirection(flow, direction)
 	}
@@ -964,6 +1092,9 @@ func (r *Reassembler) finishDNSStream(flow *flowState, direction *streamState) b
 }
 
 func (r *Reassembler) completeDNS(flow *flowState, direction Direction, message ApplicationMessage, id uint16, response bool, question string, packets []uint64) []ApplicationMessage {
+	if flow.disabled {
+		return nil
+	}
 	flow.nextMessageID++
 	messageID := flow.nextMessageID
 	message.PacketSequences = sortedPacketSetFromSlice(packets)
@@ -995,6 +1126,9 @@ func (r *Reassembler) completeDNS(flow *flowState, direction Direction, message 
 }
 
 func (r *Reassembler) enqueueDNS(flow *flowState, request dnsRequestContext) {
+	if flow.disabled {
+		return
+	}
 	request.chargedBytes = correlationEntryBytes + len(request.question)
 	if r.maxDNSQueries <= 0 || r.dnsQueryCount(flow) >= r.maxDNSQueries ||
 		(request.charged && !r.canReserveCorrelation(flow, request.chargedBytes)) {

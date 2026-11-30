@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -487,6 +488,13 @@ func makeHTTP1Message(protocol, summary string, full, redacted map[string]any) (
 }
 
 func redactedHTTPTarget(target string) string {
+	if parsed, err := url.Parse(target); err == nil && parsed.IsAbs() && parsed.Host != "" {
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		parsed.Fragment = ""
+		return parsed.String()
+	}
 	if index := strings.IndexAny(target, "?#"); index >= 0 {
 		target = target[:index]
 	}
