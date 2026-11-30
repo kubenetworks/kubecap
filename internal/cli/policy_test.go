@@ -1,0 +1,171 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestPolicyTokenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readToken(path, "")
+	if err != nil || got != "secret" {
+		t.Fatalf("token=%q err=%v", got, err)
+	}
+	if _, err := readToken("", ""); err == nil {
+		t.Fatal("expected missing token error")
+	}
+}
+
+func TestPolicyTokenEnvironment(t *testing.T) {
+	got, err := readToken("", " environment-token\n")
+	if err != nil || got != "environment-token" {
+		t.Fatalf("token=%q err=%v", got, err)
+	}
+}
+
+func TestPolicyListUsesLoginSessionWithoutLoggingToken(t *testing.T) {
+	const token = "super-secret-token"
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	loginCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/token":
+			mu.Lock()
+			loginCount++
+			mu.Unlock()
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["token"] != token {
+				t.Errorf("invalid login body: %#v, %v", body, err)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "kubecap_session", Value: "opaque", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"identity": "alice", "csrfToken": "csrf"})
+		case "/api/v1/policies":
+			if r.URL.Query().Get("namespace") != "shop" {
+				t.Errorf("namespace query = %q", r.URL.RawQuery)
+			}
+			cookie, err := r.Cookie("kubecap_session")
+			if err != nil || cookie.Value != "opaque" {
+				t.Errorf("missing opaque session cookie: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"policies": []any{map[string]any{"metadata": map[string]any{"name": "payments"}}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	command := NewRootCommand("kubecap")
+	var stdout, stderr bytes.Buffer
+	command.SetOut(&stdout)
+	command.SetErr(&stderr)
+	command.SetArgs([]string{"policy", "list", "--namespace", "shop", "--server", server.URL, "--token-file", tokenPath})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("policy list: %v; stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "payments") {
+		t.Fatalf("output does not contain policy: %s", stdout.String())
+	}
+	if strings.Contains(stdout.String(), token) || strings.Contains(stderr.String(), token) {
+		t.Fatal("policy command logged the bearer token")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if loginCount != 1 {
+		t.Fatalf("login count = %d, want 1", loginCount)
+	}
+}
+
+func TestPolicyApplyAndDeleteSendCSRFAndOrigin(t *testing.T) {
+	const token = "another-secret"
+	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(policyPath, []byte("apiVersion: kubecap.io/v1alpha1\nkind: CapturePolicy\nmetadata:\n  name: payments\n  namespace: shop\nspec:\n  workloadRef:\n    kind: Deployment\n    name: api\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mutations []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"identity": "alice", "csrfToken": "csrf-value"})
+			return
+		}
+		if r.Header.Get("X-CSRF-Token") != "csrf-value" || r.Header.Get("Origin") != serverURL(r) {
+			t.Errorf("mutation missing CSRF or Origin: headers=%v", r.Header)
+		}
+		if r.URL.Path == "/api/v1/logout" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mutations = append(mutations, fmt.Sprintf("%s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery))
+		if r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			if !bytes.Contains(body, []byte(`"name":"payments"`)) {
+				t.Errorf("apply body = %s", body)
+			}
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	for _, args := range [][]string{
+		{"policy", "apply", "--filename", policyPath, "--server", server.URL},
+		{"policy", "delete", "payments", "--namespace", "shop", "--server", server.URL},
+	} {
+		command := NewRootCommand("kubecap")
+		command.SetOut(io.Discard)
+		command.SetErr(io.Discard)
+		command.SetArgs(args)
+		t.Setenv("KUBECAP_TOKEN", token)
+		if err := command.Execute(); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if len(mutations) != 2 || !strings.HasPrefix(mutations[0], "POST /api/v1/policies?") || !strings.HasPrefix(mutations[1], "DELETE /api/v1/policies/payments?") {
+		t.Fatalf("mutations = %#v", mutations)
+	}
+}
+
+func serverURL(r *http.Request) string {
+	return "http://" + r.Host
+}
+
+func TestUninstallRequiresConfirmation(t *testing.T) {
+	command := NewRootCommand("kubecap")
+	command.SetArgs([]string{"uninstall"})
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("uninstall error = %v, want --yes confirmation error", err)
+	}
+}
+
+func TestPrivilegedInstallWarning(t *testing.T) {
+	var output bytes.Buffer
+	printInstallWarnings(&output, map[string]any{
+		"agent":      map[string]any{"privileged": true},
+		"clickhouse": map[string]any{"embedded": map[string]any{"enabled": true}},
+	})
+	for _, warning := range []string{"privileged", "single-replica", "not highly available"} {
+		if !strings.Contains(output.String(), warning) {
+			t.Errorf("warning %q missing from %q", warning, output.String())
+		}
+	}
+}

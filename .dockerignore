@@ -1,0 +1,10 @@
+.git
+.claude
+.superpowers
+bin
+web/node_modules
+web/test-results
+web/playwright-report
+**/*.test
+*.exe
+.DS_Store

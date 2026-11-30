@@ -1,0 +1,14 @@
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY . .
+ARG TARGETARCH
+ARG GOPROXY
+RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/kubecap-agent ./cmd/kubecap-agent
+
+FROM debian:bookworm-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tcpdump util-linux iproute2 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/kubecap-agent /usr/local/bin/kubecap-agent
+COPY internal/agent/ebpf/bpf_amd64.o internal/agent/ebpf/bpf_arm64.o /opt/kubecap/ebpf/
+EXPOSE 9443
+ENTRYPOINT ["/usr/local/bin/kubecap-agent"]

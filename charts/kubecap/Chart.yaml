@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kubecap
+description: Continuous Kubernetes workload packet capture and protocol analysis
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

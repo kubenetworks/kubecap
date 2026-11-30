@@ -1,0 +1,130 @@
+{{- if ne (int .Values.server.replicas) 1 }}{{ fail "server.replicas must be 1" }}{{ end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubecap.serverName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubecap.serverLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kubecap.serverName" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "kubecap.serverLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "kubecap.serverName" . }}
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: server
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          args: [{{ printf "--listen=:%d" (int .Values.server.service.port) | quote }}]
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.service.port }}
+            - name: metrics
+              containerPort: {{ .Values.server.adminPort }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: TLS_DIR
+              value: /etc/kubecap/tls
+            - name: TLS_SECRET
+              value: {{ include "kubecap.tlsSecretName" . }}
+            - name: SERVER_NAME
+              value: {{ include "kubecap.serverName" . }}
+            - name: AGENT_NAME
+              value: {{ include "kubecap.agentName" . }}
+            - name: AGENT_PORT
+              value: {{ .Values.agent.port | quote }}
+            - name: AGENT_NAMESPACE
+              value: {{ .Release.Namespace }}
+            - name: ADMIN_PORT
+              value: {{ .Values.server.adminPort | quote }}
+            - name: INGEST_QUEUE_SIZE
+              value: {{ .Values.server.ingest.queueSize | quote }}
+            - name: CLICKHOUSE_BATCH_SIZE
+              value: {{ .Values.server.ingest.batchSize | quote }}
+            - name: CLICKHOUSE_BATCH_INTERVAL
+              value: {{ .Values.server.ingest.batchInterval | quote }}
+            - name: LIVE_QUEUE_SIZE
+              value: {{ .Values.server.ingest.liveQueueSize | quote }}
+            - name: CLICKHOUSE_METADATA_TTL
+              value: {{ .Values.clickhouse.metadataTTL | quote }}
+            - name: CLICKHOUSE_RAW_TTL
+              value: {{ .Values.clickhouse.rawTTL | quote }}
+            - name: CLICKHOUSE_DSN
+              {{- if .Values.clickhouse.embedded.enabled }}
+              value: {{ printf "tcp://%s:9000/%s" (include "kubecap.clickhouseName" .) .Values.clickhouse.database | quote }}
+              {{- else }}
+              value: {{ .Values.clickhouse.dsn | quote }}
+              {{- end }}
+            {{- if .Values.clickhouse.credentialsSecret }}
+            - name: CLICKHOUSE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.clickhouse.credentialsSecret }}
+                  key: username
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.clickhouse.credentialsSecret }}
+                  key: password
+            {{- end }}
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: mtls
+              mountPath: /etc/kubecap/tls
+              readOnly: true
+      volumes:
+        - name: mtls
+          secret:
+            secretName: {{ include "kubecap.tlsSecretName" . }}
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kubecap.serverName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kubecap.serverLabels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ include "kubecap.serverName" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.server.service.port }}
+      targetPort: http
