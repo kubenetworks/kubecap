@@ -2,6 +2,7 @@ package capture
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"strings"
 )
@@ -22,8 +23,8 @@ func ValidateRequest(r Request) error {
 	if r.MaxPacketsPerSecond == 0 || r.MaxBytesPerSecond == 0 {
 		return fmt.Errorf("packet and byte limits must be positive")
 	}
-	if r.SnapLen != 0 && r.SnapLen < 64 {
-		return fmt.Errorf("snapLen must be 0 or at least 64")
+	if (r.SnapLen != 0 && r.SnapLen < 64) || int64(r.SnapLen) > math.MaxUint32 {
+		return fmt.Errorf("snapLen must be 0 or between 64 and uint32 maximum")
 	}
 	lists := []int{len(r.Filter.Protocols), len(r.Filter.SourceCIDRs), len(r.Filter.DestinationCIDRs), len(r.Filter.SourcePorts), len(r.Filter.DestinationPorts)}
 	for _, n := range lists {

@@ -11,6 +11,7 @@ import (
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	"github.com/kubenetworks/kubecap/internal/capture"
+	"github.com/kubenetworks/kubecap/internal/captureconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -116,39 +117,23 @@ func ToCaptureRequest(policy *kubecapv1.CapturePolicy, session *kubecapv1.Captur
 	}
 
 	spec := defaultedPolicySpec(policy.Spec)
-	// StoreRaw is a persistence setting rather than an Agent capture setting.
-	// Dereference it after defaulting and retain it in ConfigurationHash; the
-	// versioned Agent protocol deliberately has no StoreRaw field.
-	storeRaw := *spec.StoreRaw
-	_ = storeRaw
+	// StoreRaw remains in ConfigurationHash but is a persistence setting rather
+	// than an Agent capture setting, so it is not copied into the request.
 	podUID := session.Spec.PodUID
 	if podUID == "" {
 		podUID = string(pod.UID)
 	}
-	request := capture.Request{
-		SessionID: session.Status.SessionID, Generation: session.Status.Generation,
-		PodUID: podUID, ContainerID: containerID,
-		Mode: capture.Mode(spec.CaptureMode), Interface: spec.Interface,
-		Filter: capture.Filter{
-			Protocols:        append([]string(nil), spec.Filter.Protocols...),
-			SourceCIDRs:      append([]string(nil), spec.Filter.SourceCIDRs...),
-			DestinationCIDRs: append([]string(nil), spec.Filter.DestinationCIDRs...),
-			SourcePorts:      convertPortRanges(spec.Filter.SourcePorts),
-			DestinationPorts: convertPortRanges(spec.Filter.DestinationPorts),
-		},
-		BPFFilter: spec.BPFFilter, SnapLen: *spec.SnapLen,
-		MaxPacketsPerSecond: spec.MaxPacketsPerSecond, MaxBytesPerSecond: spec.MaxBytesPerSecond,
-		HostNetwork: pod.Spec.HostNetwork, ConfigurationVersion: ConfigurationHash(policy.Spec),
+	request, err := captureconfig.RequestFromPolicySpec(spec)
+	if err != nil {
+		return capture.Request{}, err
 	}
-	return request, capture.ValidateRequest(request)
-}
-
-func convertPortRanges(ranges []kubecapv1.PortRange) []capture.PortRange {
-	converted := make([]capture.PortRange, len(ranges))
-	for i, value := range ranges {
-		converted[i] = capture.PortRange{First: value.First, Last: value.Last}
-	}
-	return converted
+	request.SessionID = session.Status.SessionID
+	request.Generation = session.Status.Generation
+	request.PodUID = podUID
+	request.ContainerID = containerID
+	request.HostNetwork = pod.Spec.HostNetwork
+	request.ConfigurationVersion = ConfigurationHash(policy.Spec)
+	return request, captureconfig.ValidateRequest(request)
 }
 
 func resolveWorkloadOwner(c client.Client, pod *corev1.Pod) (kubecapv1.WorkloadRef, error) {

@@ -150,6 +150,7 @@ type apiTest struct {
 	store         *fakeStore
 	hub           *fakeHub
 	kube          ctrlclient.Client
+	policyWrites  *policyWriteRecorder
 	metrics       *prometheus.Registry
 	audit         *syncBuffer
 	allowed       map[string]bool
@@ -207,14 +208,18 @@ func newAPITest(t *testing.T) *apiTest {
 		t.Fatal(err)
 	}
 	tracker := k8stesting.NewObjectTracker(scheme, serializer.NewCodecFactory(scheme).UniversalDecoder())
-	at.kube = crtfake.NewClientBuilder().WithScheme(scheme).WithObjectTracker(tracker).
-		WithStatusSubresource(&kubecapv1.CapturePolicy{}, &kubecapv1.CaptureSession{}).WithObjects(
-		&kubecapv1.CaptureSession{
-			ObjectMeta: metav1.ObjectMeta{Name: "capture-s", Namespace: "shop"},
-			Status:     kubecapv1.CaptureSessionStatus{SessionID: "s"},
-		},
-		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"}},
-	).Build()
+	at.policyWrites = &policyWriteRecorder{}
+	at.kube = &policyWriteRecordingClient{
+		Client: crtfake.NewClientBuilder().WithScheme(scheme).WithObjectTracker(tracker).
+			WithStatusSubresource(&kubecapv1.CapturePolicy{}, &kubecapv1.CaptureSession{}).WithObjects(
+			&kubecapv1.CaptureSession{
+				ObjectMeta: metav1.ObjectMeta{Name: "capture-s", Namespace: "shop"},
+				Status:     kubecapv1.CaptureSessionStatus{SessionID: "s"},
+			},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"}},
+		).Build(),
+		recorder: at.policyWrites,
+	}
 
 	at.handler = NewRouter(Dependencies{
 		Authenticator:       at.authenticator,
