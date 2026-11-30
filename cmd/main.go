@@ -7,7 +7,7 @@ import (
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
-	"github.com/wencaiwule/kubecap/cmd/kubecap/cmds"
+	"github.com/kubenetworks/kubecap/cmd/kubecap/cmds"
 )
 
 func main() {
