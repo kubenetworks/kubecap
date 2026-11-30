@@ -49,15 +49,28 @@ const emptyDraft: FilterDraft = {
 
 const previewSession: AuthSession = { identity: 'Preview', groups: [], expires: '', csrfToken: '' };
 const maxPackets = 5000;
+type GapEvent = Extract<LiveEvent, { type: 'gap' }>;
+
+function packetKey(packet: Packet): string {
+  return `${packet.sessionID}:${packet.generation}:${packet.sequence}`;
+}
+
+function orderedPackets(packets: Iterable<Packet>): Packet[] {
+  return [...packets].sort((left, right) =>
+    left.timestamp.localeCompare(right.timestamp) || left.generation - right.generation || left.sequence - right.sequence,
+  ).slice(-maxPackets);
+}
 
 function mergePackets(current: Packet[], incoming: Packet[]): Packet[] {
   const unique = new Map<string, Packet>();
-  for (const packet of [...current, ...incoming]) {
-    unique.set(packet.id || `${packet.sessionID}:${packet.generation}:${packet.sequence}`, packet);
-  }
-  return [...unique.values()].sort((left, right) =>
-    left.timestamp.localeCompare(right.timestamp) || left.generation - right.generation || left.sequence - right.sequence,
-  ).slice(-maxPackets);
+  for (const packet of [...current, ...incoming]) unique.set(packetKey(packet), packet);
+  return orderedPackets(unique.values());
+}
+
+function queryIdentity(filter: PacketFilter): string {
+  return JSON.stringify(Object.entries(filter)
+    .filter(([key, value]) => key !== 'cursor' && key !== 'limit' && value !== undefined && value !== '')
+    .sort(([left], [right]) => left.localeCompare(right)));
 }
 
 function inputTime(date: Date): string {
@@ -147,27 +160,26 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const [workloads, setWorkloads] = useState<Workload[]>([]);
   const [policies, setPolicies] = useState<PolicyResource[]>([]);
   const [packets, setPackets] = useState<Packet[]>(() => mergePackets([], initialPackets));
-  const packetsRef = useRef(packets);
+  const packetsRef = useRef(new Map<string, Packet>(packets.map((packet) => [packetKey(packet), packet])));
   const [draft, setDraft] = useState<FilterDraft>(emptyDraft);
   const [appliedFilters, setAppliedFilters] = useState<Omit<PacketFilter, 'namespace'>>({});
   const filtersRef = useRef(appliedFilters);
   filtersRef.current = appliedFilters;
   const [queryPending, setQueryPending] = useState(false);
   const [queryError, setQueryError] = useState('');
-  const snapshotRequest = useRef(0);
+  const queryGeneration = useRef(0);
+  const activeQuery = useRef(queryIdentity({ namespace: initialNamespace, session: initialSession || eventSession || undefined }));
   const snapshotPending = useRef(0);
-  const snapshotPackets = useRef<Packet[]>([]);
   const [selected, setSelected] = useState<Packet | null>(null);
   const detailRequest = useRef(0);
   const [detailPending, setDetailPending] = useState(false);
   const [detailError, setDetailError] = useState('');
   const [selectedField, setSelectedField] = useState<{ path: string; range: ByteRange }>();
   const [paused, setPaused] = useState(false);
-  const pausedRef = useRef(false);
-  const pausedPackets = useRef<Packet[]>([]);
-  const [pausedCount, setPausedCount] = useState(0);
+  const [pausedView, setPausedView] = useState<Packet[]>([]);
   const recovering = useRef(false);
-  const queuedGap = useRef<Extract<LiveEvent, { type: 'gap' }> | null>(null);
+  const outstandingGap = useRef<GapEvent | null>(null);
+  const queuedGaps = useRef<GapEvent[]>([]);
   const recoveryPackets = useRef<Packet[]>([]);
   const initialRecoveryStarted = useRef(false);
   const [liveStatus, setLiveStatus] = useState<LiveStatus>('idle');
@@ -179,57 +191,68 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const [exportTo, setExportTo] = useState(() => inputTime(new Date()));
   const [exportCustomRange, setExportCustomRange] = useState(false);
 
-  const replacePackets = useCallback((next: Packet[]) => {
-    const merged = mergePackets([], next);
-    packetsRef.current = merged;
-    setPackets(merged);
+  const upsertPackets = useCallback((incoming: Packet[]) => {
+    if (incoming.length === 0) return;
+    const next = new Map(packetsRef.current);
+    for (const packet of incoming) next.set(packetKey(packet), packet);
+    const ordered = orderedPackets(next.values());
+    packetsRef.current = new Map(ordered.map((packet) => [packetKey(packet), packet]));
+    setPackets(ordered);
   }, []);
 
-  const addPackets = useCallback((incoming: Packet[]) => {
-    if (incoming.length === 0) return;
-    if (pausedRef.current) {
-      pausedPackets.current = mergePackets(pausedPackets.current, incoming);
-      setPausedCount(pausedPackets.current.length);
-      return;
-    }
-    const merged = mergePackets(packetsRef.current, incoming);
-    packetsRef.current = merged;
-    setPackets(merged);
+  const clearPackets = useCallback(() => {
+    packetsRef.current = new Map();
+    setPackets([]);
   }, []);
 
   const querySnapshot = useCallback(async (filter: PacketFilter) => {
+    const identity = queryIdentity(filter);
+    if (identity !== activeQuery.current) {
+      activeQuery.current = identity;
+      queryGeneration.current += 1;
+      snapshotPending.current = 0;
+      clearPackets();
+      setPaused(false);
+      setPausedView([]);
+      recovering.current = false;
+      outstandingGap.current = null;
+      queuedGaps.current = [];
+      recoveryPackets.current = [];
+      setLastGap(null);
+      setGapMessage('');
+    }
+    const query = queryGeneration.current;
     const generation = authGeneration.current;
-    const request = ++snapshotRequest.current;
     snapshotPending.current += 1;
     setQueryPending(true);
     try {
       const page = await client.listPackets(filter);
-      if (generation !== authGeneration.current || request !== snapshotRequest.current) return;
-      const buffered = snapshotPackets.current;
-      snapshotPackets.current = [];
-      replacePackets(pausedRef.current ? page.packets : [...page.packets, ...buffered]);
+      if (generation !== authGeneration.current || query !== queryGeneration.current) return;
+      // Historical responses only upsert the active canonical map. They never
+      // replace live or recovered entries, regardless of request completion order.
+      upsertPackets(page.packets);
       setQueryError('');
     } catch (cause) {
-      if (generation === authGeneration.current && request === snapshotRequest.current) setQueryError(errorText(cause));
+      if (generation === authGeneration.current && query === queryGeneration.current) setQueryError(errorText(cause));
     } finally {
-      if (generation === authGeneration.current) {
+      if (generation === authGeneration.current && query === queryGeneration.current) {
         snapshotPending.current = Math.max(0, snapshotPending.current - 1);
-        if (request === snapshotRequest.current) setQueryPending(false);
-        if (snapshotPending.current === 0 && snapshotPackets.current.length > 0) {
-          const buffered = snapshotPackets.current;
-          snapshotPackets.current = [];
-          addPackets(buffered);
-        }
+        setQueryPending(snapshotPending.current > 0);
       }
     }
-  }, [addPackets, client, replacePackets]);
+  }, [clearPackets, client, upsertPackets]);
 
-  const recoverGap = useCallback(async (gap: Extract<LiveEvent, { type: 'gap' }>) => {
-    if (recovering.current) {
-      queuedGap.current = gap;
-      return;
-    }
+  const visiblePackets = paused ? pausedView : packets;
+  const pausedCount = useMemo(() => {
+    if (!paused) return 0;
+    const visible = new Set(pausedView.map(packetKey));
+    return packets.filter((packet) => !visible.has(packetKey(packet))).length;
+  }, [paused, pausedView, packets]);
+
+  const runRecovery = useCallback(async (gap: GapEvent) => {
+    if (recovering.current) return;
     const generation = authGeneration.current;
+    const query = queryGeneration.current;
     recovering.current = true;
     setLastGap(gap);
     setGapMessage(`Live data gap after sequence ${gap.lastSequence}; recovering over HTTP…`);
@@ -249,10 +272,8 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
           cursor,
           limit: 1000,
         });
-        if (generation !== authGeneration.current) return;
+        if (generation !== authGeneration.current || query !== queryGeneration.current) return;
         for (const candidate of page.packets) {
-          // Hub gaps name the undelivered boundary packet, so it is included and
-          // canonical packet identity removes duplicates with live delivery.
           if (candidate.sessionID === gap.sessionID && candidate.sequence >= gap.lastSequence && liveMatches(candidate, filtersRef.current)) {
             collected.push(candidate);
           }
@@ -262,37 +283,53 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       } while (cursor);
 
       const recovered = mergePackets([], collected);
-      const known = new Set([...packetsRef.current, ...pausedPackets.current, ...recoveryPackets.current].map((packet) => packet.id));
-      const added = recovered.filter((candidate) => !known.has(candidate.id));
-      addPackets(recovered);
+      const added = recovered.filter((candidate) => !packetsRef.current.has(packetKey(candidate)));
+      upsertPackets(recovered);
       setGapMessage(`Recovered live data gap after sequence ${gap.lastSequence}: ${added.length} packet${added.length === 1 ? '' : 's'} loaded over HTTP.`);
       setLastGap(null);
       completed = true;
     } catch (cause) {
-      if (generation === authGeneration.current) {
+      if (generation === authGeneration.current && query === queryGeneration.current) {
         setGapMessage(`Live data gap after sequence ${gap.lastSequence}; HTTP recovery failed: ${errorText(cause)}`);
       }
     } finally {
-      if (generation === authGeneration.current) {
+      if (generation === authGeneration.current && query === queryGeneration.current) {
         recovering.current = false;
         if (completed) {
+          outstandingGap.current = null;
           const buffered = recoveryPackets.current;
           recoveryPackets.current = [];
-          addPackets(buffered);
+          upsertPackets(buffered);
+          const nextGap = queuedGaps.current.shift();
+          if (nextGap) {
+            outstandingGap.current = nextGap;
+            queueMicrotask(() => { void runRecovery(nextGap); });
+          }
         }
-        const nextGap = completed ? queuedGap.current : null;
-        if (completed) queuedGap.current = null;
-        if (nextGap) queueMicrotask(() => { void recoverGap(nextGap); });
       }
     }
-  }, [activeNamespace, addPackets, client]);
+  }, [activeNamespace, client, upsertPackets]);
+
+  const receiveGap = useCallback((gap: GapEvent) => {
+    if (outstandingGap.current || recovering.current) {
+      const duplicate = outstandingGap.current?.lastSequence === gap.lastSequence && outstandingGap.current.sessionID === gap.sessionID;
+      const queued = queuedGaps.current.some((item) => item.lastSequence === gap.lastSequence && item.sessionID === gap.sessionID);
+      if (!duplicate && !queued) {
+        queuedGaps.current.push(gap);
+        queuedGaps.current.sort((left, right) => left.lastSequence - right.lastSequence);
+      }
+      return;
+    }
+    outstandingGap.current = gap;
+    void runRecovery(gap);
+  }, [runRecovery]);
 
   useEffect(() => {
     if (!initialRecoveryStarted.current && initialGap?.type === 'gap') {
       initialRecoveryStarted.current = true;
-      void recoverGap(initialGap);
+      receiveGap(initialGap);
     }
-  }, [initialGap, recoverGap]);
+  }, [initialGap, receiveGap]);
 
   useEffect(() => {
     if (!auth || !session || (preview && !injectedClient)) {
@@ -303,21 +340,15 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     const close = client.connectLive(activeNamespace, session, (event) => {
       if (!active) return;
       if (event.type === 'gap') {
-        void recoverGap(event);
+        receiveGap(event);
         return;
       }
       if (event.packet.sessionID !== session || !liveMatches(event.packet, filtersRef.current)) return;
-      if (recovering.current) {
-        recoveryPackets.current.push(event.packet);
-      } else {
-        // Track every arrival for the oldest outstanding snapshot even when the
-        // visible path is paused; resume may replay it before the query resolves.
-        if (snapshotPending.current > 0) snapshotPackets.current.push(event.packet);
-        addPackets([event.packet]);
-      }
+      if (recovering.current) recoveryPackets.current.push(event.packet);
+      else upsertPackets([event.packet]);
     }, (status) => { if (active) setLiveStatus(status); });
     return () => { active = false; close(); };
-  }, [activeNamespace, addPackets, auth, client, injectedClient, preview, recoverGap, session]);
+  }, [activeNamespace, auth, client, injectedClient, preview, receiveGap, session, upsertPackets]);
 
   useEffect(() => {
     if (!auth || preview) return;
@@ -342,18 +373,16 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   function invalidateAuthorizedState() {
     authGeneration.current += 1;
     detailRequest.current += 1;
-    snapshotRequest.current += 1;
+    queryGeneration.current += 1;
+    activeQuery.current = '';
     recovering.current = false;
-    queuedGap.current = null;
+    outstandingGap.current = null;
+    queuedGaps.current = [];
     recoveryPackets.current = [];
     snapshotPending.current = 0;
-    snapshotPackets.current = [];
-    pausedRef.current = false;
-    pausedPackets.current = [];
-    packetsRef.current = [];
-    setPackets([]);
+    clearPackets();
     setPaused(false);
-    setPausedCount(0);
+    setPausedView([]);
     setSelected(null);
     setDetailPending(false);
     setDetailError('');
@@ -441,15 +470,10 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   }
 
   function togglePause() {
-    if (pausedRef.current) {
-      pausedRef.current = false;
+    if (paused) {
       setPaused(false);
-      const buffered = pausedPackets.current;
-      pausedPackets.current = [];
-      setPausedCount(0);
-      addPackets(buffered);
     } else {
-      pausedRef.current = true;
+      setPausedView(orderedPackets(packetsRef.current.values()));
       setPaused(true);
     }
   }
@@ -553,10 +577,10 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
           </div>
         </form>
 
-        {gapMessage && <div className="gap-banner" role="alert"><span>{gapMessage}</span>{lastGap && <button type="button" className="secondary" onClick={() => void recoverGap(lastGap)}>Retry recovery</button>}</div>}
+        {gapMessage && <div className="gap-banner" role="alert"><span>{gapMessage}</span>{lastGap && <button type="button" className="secondary" onClick={() => void runRecovery(lastGap)}>Retry recovery</button>}</div>}
         {queryError && <p className="error" role="alert">{queryError}</p>}
-        <div className="packet-heading"><h2>Packets</h2><span>{queryPending ? 'Loading…' : `${packets.length} shown${pausedCount ? ` · ${pausedCount} buffered` : ''}`}</span></div>
-        <PacketTable packets={packets} selectedID={selected?.id ?? ''} onSelect={(packet) => void selectPacket(packet)} follow={!paused} />
+        <div className="packet-heading"><h2>Packets</h2><span>{queryPending ? 'Loading…' : `${visiblePackets.length} shown${pausedCount ? ` · ${pausedCount} buffered` : ''}`}</span></div>
+        <PacketTable packets={visiblePackets} selectedID={selected?.id ?? ''} onSelect={(packet) => void selectPacket(packet)} follow={!paused} />
 
         <section className="detail-panel">
           {selected ? <>

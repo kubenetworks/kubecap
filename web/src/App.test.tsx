@@ -289,11 +289,13 @@ it('retries the earliest failed recovery before advancing to a queued newer gap'
   let rejectFirst!: (cause: Error) => void;
   const firstBoundary = { ...packet, id: 'boundary-8', sequence: 8, summary: 'first boundary' };
   const newerBoundary = { ...packet, id: 'boundary-9', sequence: 9, summary: 'newer boundary' };
+  const newestBoundary = { ...packet, id: 'boundary-10', sequence: 10, summary: 'newest boundary' };
   const client = makeClient({
     listPackets: vi.fn()
       .mockImplementationOnce(() => new Promise<Page>((_resolve, reject) => { rejectFirst = reject; }))
       .mockResolvedValueOnce({ packets: [firstBoundary] })
-      .mockResolvedValueOnce({ packets: [newerBoundary] }),
+      .mockResolvedValueOnce({ packets: [newerBoundary] })
+      .mockResolvedValueOnce({ packets: [newestBoundary] }),
     connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
   });
   render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 8 }]} />);
@@ -303,10 +305,53 @@ it('retries the earliest failed recovery before advancing to a queued newer gap'
   expect(await screen.findByText(/HTTP recovery failed: first recovery failed/i)).toBeInTheDocument();
   expect(client.listPackets).toHaveBeenCalledTimes(1);
   expect(screen.getByRole('button', { name: /retry recovery/i })).toBeInTheDocument();
+  act(() => receive?.({ type: 'gap', sessionID: 's', lastSequence: 10 }));
+  expect(client.listPackets).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole('button', { name: /retry recovery/i }));
   expect(await screen.findByRole('row', { name: /first boundary/ })).toBeInTheDocument();
   expect(await screen.findByRole('row', { name: /newer boundary/ })).toBeInTheDocument();
-  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(3));
+  expect(await screen.findByRole('row', { name: /newest boundary/ })).toBeInTheDocument();
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(4));
+});
+
+it('retains live-before-pause rows when an old snapshot resolves', async () => {
+  const user = userEvent.setup();
+  let receive: ((event: LiveEvent) => void) | undefined;
+  let resolveSnapshot!: (page: Page) => void;
+  const client = makeClient({
+    listPackets: vi.fn(() => new Promise<Page>((resolve) => { resolveSnapshot = resolve; })),
+    connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+  await waitFor(() => expect(receive).toBeDefined());
+  await user.click(screen.getByRole('button', { name: /apply filters/i }));
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalled());
+  act(() => receive?.({ type: 'packet', packet }));
+  expect(screen.getByRole('row', { name: /GET \/live/ })).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: /pause live/i }));
+  await act(async () => { resolveSnapshot({ packets: [] }); });
+  expect(screen.getByRole('row', { name: /GET \/live/ })).toBeInTheDocument();
+});
+
+it('retains recovered rows when an older empty snapshot resolves', async () => {
+  const user = userEvent.setup();
+  let receive: ((event: LiveEvent) => void) | undefined;
+  let resolveSnapshot!: (page: Page) => void;
+  const recovered = { ...packet, id: 'recovered-9', summary: 'recovered before old snapshot' };
+  const client = makeClient({
+    listPackets: vi.fn()
+      .mockImplementationOnce(() => new Promise<Page>((resolve) => { resolveSnapshot = resolve; }))
+      .mockResolvedValueOnce({ packets: [recovered] }),
+    connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+  await waitFor(() => expect(receive).toBeDefined());
+  await user.click(screen.getByRole('button', { name: /apply filters/i }));
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(1));
+  act(() => receive?.({ type: 'gap', sessionID: 's', lastSequence: 9 }));
+  expect(await screen.findByRole('row', { name: /recovered before old snapshot/ })).toBeInTheDocument();
+  await act(async () => { resolveSnapshot({ packets: [] }); });
+  expect(screen.getByRole('row', { name: /recovered before old snapshot/ })).toBeInTheDocument();
 });
 
 it('invalidates a deferred old-identity export across logout and login', async () => {
