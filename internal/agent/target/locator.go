@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -68,12 +69,49 @@ func (l Locator) NetworkNamespace(pid int) string {
 	return filepath.Join(l.ProcRoot, strconv.Itoa(pid), "ns", "net")
 }
 
+const maxCommandStderr = 64 << 10
+
+type boundedBuffer struct {
+	buffer bytes.Buffer
+	limit  int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := b.limit - b.buffer.Len()
+	if remaining <= 0 {
+		return n, nil
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+	}
+	_, _ = b.buffer.Write(p)
+	return n, nil
+}
+
+func (b *boundedBuffer) String() string {
+	return b.buffer.String()
+}
+
+func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout bytes.Buffer
+	stderr := boundedBuffer{limit: maxCommandStderr}
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if diagnostic := strings.TrimSpace(stderr.String()); diagnostic != "" {
+			return nil, fmt.Errorf("%w: %s", err, diagnostic)
+		}
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
 func (l Locator) HostInterface(ctx context.Context, pid int) (HostInterface, error) {
 	run := l.RunCommand
 	if run == nil {
-		run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).Output()
-		}
+		run = runCommand
 	}
 	output, err := run(ctx, "nsenter", "-t", strconv.Itoa(pid), "-n", "ip", "-o", "link", "show")
 	if err != nil {
