@@ -81,6 +81,27 @@ func TestAuthorizationCacheKeyIncludesGroups(t *testing.T) {
 	}
 }
 
+func TestAuthorizationCacheGroupEncodingCannotCollide(t *testing.T) {
+	var calls atomic.Int32
+	client := subjectAccessReviewClient(func(review *authorizationv1.SubjectAccessReview) (*authorizationv1.SubjectAccessReview, error) {
+		calls.Add(1)
+		review.Status.Allowed = reflect.DeepEqual(review.Spec.Groups, []string{"a", "b"})
+		return review, nil
+	})
+	a := NewAuthorizer(client)
+	allowed, err := a.Allowed(context.Background(), Identity{Username: "alice", Groups: []string{"a\x00b"}}, "shop", VerbViewTraffic)
+	if err != nil || allowed {
+		t.Fatalf("single embedded-NUL group allowed=%v err=%v, want denial", allowed, err)
+	}
+	allowed, err = a.Allowed(context.Background(), Identity{Username: "alice", Groups: []string{"a", "b"}}, "shop", VerbViewTraffic)
+	if err != nil || !allowed {
+		t.Fatalf("distinct two-group identity reused colliding cache entry: allowed=%v err=%v", allowed, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("SAR calls=%d, want separate reviews for collision-resistant group keys", calls.Load())
+	}
+}
+
 func TestAuthorizationCacheExpiresAfterThirtySeconds(t *testing.T) {
 	now := time.Now()
 	var calls atomic.Int32

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync"
@@ -51,13 +52,24 @@ func NewAuthorizer(client SubjectAccessReviewClient) *Authorizer {
 	return &Authorizer{client: client, cache: make(map[authorizationKey]authorizationEntry), now: time.Now}
 }
 
+func encodeAuthorizationGroups(groups []string) string {
+	var encoded strings.Builder
+	var length [8]byte
+	for _, group := range groups {
+		binary.BigEndian.PutUint64(length[:], uint64(len(group)))
+		encoded.Write(length[:])
+		encoded.WriteString(group)
+	}
+	return encoded.String()
+}
+
 func (a *Authorizer) Allowed(ctx context.Context, identity Identity, namespace string, verb Verb) (bool, error) {
 	if identity.Username == "" || namespace == "" {
 		return false, nil
 	}
 	key := authorizationKey{
 		user:      identity.Username,
-		groups:    strings.Join(identity.Groups, "\x00"),
+		groups:    encodeAuthorizationGroups(identity.Groups),
 		namespace: namespace,
 		verb:      verb,
 	}

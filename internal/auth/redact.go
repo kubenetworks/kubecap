@@ -17,44 +17,22 @@ var sensitiveHeaders = map[string]struct{}{
 }
 
 // RedactTarget retains the request path while removing query strings,
-// fragments, and absolute-URL userinfo.
+// fragments, and userinfo. Malformed targets fail closed to a fixed value.
 func RedactTarget(target string) string {
 	parsed, err := url.Parse(target)
-	if err == nil && parsed.Host != "" {
-		parsed.User = nil
-		parsed.RawQuery = ""
-		parsed.ForceQuery = false
-		parsed.Fragment = ""
-		parsed.RawFragment = ""
-		return parsed.String()
-	}
-	if index := strings.IndexAny(target, "?#"); index >= 0 {
-		target = target[:index]
-	}
 	if err != nil {
-		target = stripMalformedUserinfo(target)
-	}
-	if target == "" {
 		return "/"
 	}
-	return target
-}
-
-func stripMalformedUserinfo(target string) string {
-	schemeEnd := strings.Index(target, "://")
-	if schemeEnd < 0 {
-		return target
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	redacted := parsed.String()
+	if redacted == "" {
+		return "/"
 	}
-	authorityStart := schemeEnd + 3
-	authorityEnd := len(target)
-	if slash := strings.IndexByte(target[authorityStart:], '/'); slash >= 0 {
-		authorityEnd = authorityStart + slash
-	}
-	authority := target[authorityStart:authorityEnd]
-	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-		target = target[:authorityStart] + authority[at+1:] + target[authorityEnd:]
-	}
-	return target
+	return redacted
 }
 
 // RedactHeaders removes credential-bearing headers and independently copies
