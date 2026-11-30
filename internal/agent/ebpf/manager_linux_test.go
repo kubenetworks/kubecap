@@ -607,6 +607,60 @@ func TestDetachFailureRejectsCaptureBeforeRemainingCleanupCompletes(t *testing.T
 	}
 }
 
+func TestCloseAfterCompletedDetachFailureReturnsStickyError(t *testing.T) {
+	manager, _, _, tc := newFakeManager(t)
+	cancel, _, done := startFakeCapture(t, manager, managerRequest(managerSessionA, 1), 11)
+	detachErr := errors.New("post-completion detach failed")
+	tc.setDeleteHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent == netlink.HANDLE_MIN_INGRESS {
+			return detachErr
+		}
+		return nil
+	})
+	cancel()
+	if err := waitCaptureError(t, done); !errors.Is(err, detachErr) {
+		t.Fatalf("RunCapture error = %v; want detach failure", err)
+	}
+	if err := manager.Close(); !errors.Is(err, detachErr) {
+		t.Fatalf("Close after completed capture error = %v; want sticky detach failure", err)
+	}
+	if err := manager.Close(); !errors.Is(err, detachErr) {
+		t.Fatalf("second Close error = %v; want retained detach failure", err)
+	}
+}
+
+func TestCloseAfterCompletedPartialAttachRollbackReturnsStickyError(t *testing.T) {
+	manager, _, _, tc := newFakeManager(t)
+	attachErr := errors.New("post-completion egress add failed")
+	rollbackErr := errors.New("post-completion ingress rollback failed")
+	tc.setAddHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent == netlink.HANDLE_MIN_EGRESS {
+			return attachErr
+		}
+		return nil
+	})
+	tc.setDeleteHook(func(filter netlink.Filter) error {
+		if filter.Attrs().Parent == netlink.HANDLE_MIN_INGRESS {
+			return rollbackErr
+		}
+		return nil
+	})
+	out := make(chan capture.Event, 1)
+	err := manager.RunCapture(context.Background(), managerRequest(managerSessionA, 1), 11, out)
+	if !errors.Is(err, attachErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("RunCapture error = %v; want attach and rollback failures", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("partial attach emitted %d events", len(out))
+	}
+	if err := manager.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("Close after completed partial attach error = %v; want sticky rollback failure", err)
+	}
+	if err := manager.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("second Close error = %v; want retained rollback failure", err)
+	}
+}
+
 func TestPartialAttachRollbackFailureRejectsQueuedSuccessor(t *testing.T) {
 	manager, _, sessions, tc := newFakeManager(t)
 	attachErr := errors.New("egress add failed")

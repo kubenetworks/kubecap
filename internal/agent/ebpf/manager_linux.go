@@ -570,6 +570,7 @@ func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
+		terminalErr := m.terminalErr
 		subscribers := make([]*captureSubscriber, 0, len(m.active))
 		for subscriber := range m.active {
 			subscribers = append(subscribers, subscriber)
@@ -580,6 +581,9 @@ func (m *Manager) Close() error {
 			subscriber.fail(errManagerClosed)
 		}
 		var closeErrors []error
+		if terminalErr != nil {
+			closeErrors = append(closeErrors, terminalErr)
+		}
 		if m.reader != nil {
 			if err := m.reader.Close(); err != nil {
 				closeErrors = append(closeErrors, fmt.Errorf("close eBPF ring buffer: %w", err))
