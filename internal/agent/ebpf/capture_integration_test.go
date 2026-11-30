@@ -4,6 +4,7 @@ package ebpf
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -495,5 +496,222 @@ func testRingBufferDrops(t *testing.T) {
 	}
 	if cfg.Accepted != packets || cfg.RingbufDropped == 0 {
 		t.Fatalf("ring buffer counters = accepted %d, dropped %d; want %d and nonzero", cfg.Accepted, cfg.RingbufDropped, packets)
+	}
+}
+
+func requireManagerIntegration(t *testing.T) {
+	t.Helper()
+	if os.Getenv("KUBECAP_EBPF_TEST") != "1" {
+		t.Skip("set KUBECAP_EBPF_TEST=1 on a privileged Linux host to run eBPF integration tests")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("remove memlock limit: %v", err)
+	}
+}
+
+type managerVeth struct {
+	host, peer     *net.Interface
+	hostFD, peerFD int
+	hostName       string
+}
+
+func newManagerVeth(t *testing.T) *managerVeth {
+	t.Helper()
+	suffix := os.Getpid()
+	hostName := fmt.Sprintf("kcmh%d", suffix)
+	peerName := fmt.Sprintf("kcmp%d", suffix)
+	runIP(t, "link", "add", hostName, "type", "veth", "peer", "name", peerName)
+	veth := &managerVeth{hostFD: -1, peerFD: -1, hostName: hostName}
+	t.Cleanup(func() {
+		if veth.hostFD >= 0 {
+			_ = unix.Close(veth.hostFD)
+		}
+		if veth.peerFD >= 0 {
+			_ = unix.Close(veth.peerFD)
+		}
+		_ = exec.Command("ip", "link", "del", hostName).Run()
+	})
+	for _, name := range []string{hostName, peerName} {
+		path := fmt.Sprintf("/proc/sys/net/ipv6/conf/%s/disable_ipv6", name)
+		if err := os.WriteFile(path, []byte("1\n"), 0o644); err != nil {
+			t.Fatalf("disable IPv6 on %s: %v", name, err)
+		}
+		runIP(t, "link", "set", "dev", name, "up")
+	}
+	var err error
+	veth.host, err = net.InterfaceByName(hostName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	veth.peer, err = net.InterfaceByName(peerName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	veth.hostFD = packetSocket(t, veth.host.Index)
+	veth.peerFD = packetSocket(t, veth.peer.Index)
+	return veth
+}
+
+func (v *managerVeth) send(t *testing.T, fromPeer bool, marker string) []byte {
+	t.Helper()
+	src, dst := v.host.HardwareAddr, v.peer.HardwareAddr
+	fd, ifindex := v.hostFD, v.host.Index
+	if fromPeer {
+		src, dst, fd, ifindex = dst, src, v.peerFD, v.peer.Index
+	}
+	frame := make([]byte, 14, 14+len(marker))
+	copy(frame[0:6], dst)
+	copy(frame[6:12], src)
+	binary.BigEndian.PutUint16(frame[12:14], 0x0806)
+	frame = append(frame, marker...)
+	if err := unix.Sendto(fd, frame, 0, &unix.SockaddrLinklayer{Ifindex: ifindex}); err != nil {
+		t.Fatalf("send %s: %v", marker, err)
+	}
+	return frame
+}
+
+func nextManagerPacket(t *testing.T, out chan capture.Event, marker string) capture.Packet {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case event := <-out:
+			if event.Packet == nil {
+				continue
+			}
+			if !bytes.Contains(event.Packet.Data, []byte(marker)) {
+				t.Fatalf("received packet before marker %q: %x", marker, event.Packet.Data)
+			}
+			return *event.Packet
+		case <-deadline:
+			t.Fatalf("timed out waiting for %q", marker)
+		}
+	}
+}
+
+func managerFilterCount(t *testing.T, ifindex int, name string) int {
+	t.Helper()
+	link, err := netlink.LinkByIndex(ifindex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
+		filters, err := netlink.FilterList(link, parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, filter := range filters {
+			if bpfFilter, ok := filter.(*netlink.BpfFilter); ok && bpfFilter.Name == name {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func TestManagerCapture(t *testing.T) {
+	requireManagerIntegration(t)
+	veth := newManagerVeth(t)
+	manager, err := NewManager()
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+
+	req := integrationRequest()
+	req.SnapLen = 64
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan capture.Event, 16)
+	done := make(chan error, 1)
+	go func() { done <- manager.RunCapture(ctx, req, veth.host.Index, out) }()
+	select {
+	case event := <-out:
+		if event.Info == nil || event.Info.Mode != capture.ModeEBPF || event.Info.HostInterface != veth.host.Name || event.Info.LinkType != 1 {
+			t.Fatalf("Info = %#v", event)
+		}
+	case err := <-done:
+		t.Fatalf("RunCapture returned before Info: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for manager Info")
+	}
+	if got := managerFilterCount(t, veth.host.Index, kubeCAPFilterName); got != 2 {
+		t.Fatalf("attached KubeCAP filters = %d; want 2", got)
+	}
+
+	ingressFrame := veth.send(t, true, "manager-ingress")
+	ingress := nextManagerPacket(t, out, "manager-ingress")
+	if ingress.SessionID != req.SessionID || ingress.Generation != req.Generation || ingress.Sequence != 1 || ingress.Direction != capture.DirectionIngress || ingress.OriginalLength != uint32(len(ingressFrame)) || !bytes.Equal(ingress.Data, ingressFrame) || ingress.Timestamp.IsZero() {
+		t.Fatalf("ingress packet = %#v", ingress)
+	}
+	egressFrame := veth.send(t, false, "manager-egress")
+	egress := nextManagerPacket(t, out, "manager-egress")
+	if egress.Sequence != 2 || egress.Direction != capture.DirectionEgress || !bytes.Equal(egress.Data, egressFrame) {
+		t.Fatalf("egress packet = %#v", egress)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunCapture cancellation error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunCapture did not stop after cancellation")
+	}
+	if got := managerFilterCount(t, veth.host.Index, kubeCAPFilterName); got != 0 {
+		t.Fatalf("KubeCAP filters after detach = %d; want 0", got)
+	}
+	var cfg bpfSessionConfig
+	if err := manager.objects.Sessions.Lookup(uint32(veth.host.Index), &cfg); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("session map lookup after detach = %v; want ErrKeyNotExist", err)
+	}
+}
+
+func TestStaleFilterCleanup(t *testing.T) {
+	requireManagerIntegration(t)
+	veth := newManagerVeth(t)
+	var stale bpfObjects
+	if err := loadBpfObjects(&stale, nil); err != nil {
+		t.Fatalf("load stale objects: %v", err)
+	}
+	defer stale.Close()
+	qdisc := &netlink.Clsact{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: veth.host.Index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT}}
+	if err := netlink.QdiscAdd(qdisc); err != nil {
+		t.Fatal(err)
+	}
+	for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
+		staleFilter := newKubeCAPFilter(veth.host.Index, parent, 8, stale.CaptureIngress.FD())
+		if err := netlink.FilterAdd(staleFilter); err != nil {
+			t.Fatalf("add stale filter: %v", err)
+		}
+	}
+	foreign := &netlink.BpfFilter{
+		FilterAttrs: netlink.FilterAttrs{LinkIndex: veth.host.Index, Parent: netlink.HANDLE_MIN_INGRESS, Handle: netlink.MakeHandle(0, 1), Protocol: unix.ETH_P_ALL, Priority: 1},
+		Fd:          stale.CaptureIngress.FD(), Name: "kubecap-foreign", DirectAction: true,
+	}
+	if err := netlink.FilterAdd(foreign); err != nil {
+		t.Fatalf("add foreign filter: %v", err)
+	}
+
+	manager, err := NewManager()
+	if err != nil {
+		t.Fatalf("NewManager with stale filters: %v", err)
+	}
+	if got := managerFilterCount(t, veth.host.Index, kubeCAPFilterName); got != 0 {
+		t.Fatalf("stale KubeCAP filters after startup = %d; want 0", got)
+	}
+	if got := managerFilterCount(t, veth.host.Index, "kubecap-foreign"); got != 1 {
+		t.Fatalf("foreign filters after startup = %d; want 1", got)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatalf("close manager: %v", err)
+	}
+	if got := managerFilterCount(t, veth.host.Index, "kubecap-foreign"); got != 1 {
+		t.Fatalf("foreign filters after manager close = %d; want 1", got)
 	}
 }
