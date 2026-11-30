@@ -70,6 +70,9 @@ type captureSubscriber struct {
 	done        chan struct{}
 	cancel      context.CancelFunc
 
+	cleanupMu  sync.Mutex
+	cleanupErr error
+
 	sequence     atomic.Uint64
 	received     atomic.Uint64
 	sent         atomic.Uint64
@@ -82,6 +85,18 @@ func (s *captureSubscriber) fail(err error) {
 	default:
 	}
 	s.cancel()
+}
+
+func (s *captureSubscriber) publishCleanupResult(err error) {
+	s.cleanupMu.Lock()
+	s.cleanupErr = err
+	s.cleanupMu.Unlock()
+}
+
+func (s *captureSubscriber) cleanupResult() error {
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	return s.cleanupErr
 }
 
 type tcAttachment struct {
@@ -99,8 +114,10 @@ type Manager struct {
 	tc          tcBackend
 	registry    *GenerationRegistry
 	subscribers map[uuid.UUID]*captureSubscriber
+	active      map[*captureSubscriber]struct{}
 	bySession   map[string]*captureSubscriber
 	byInterface map[int]*captureSubscriber
+	terminalErr error
 	clock       ClockConverter
 
 	interfaceByIndex func(int) (*net.Interface, error)
@@ -148,6 +165,7 @@ func newManagerWithDependencies(reader ringReader, sessions sessionMap, tc tcBac
 		tc:               tc,
 		registry:         NewGenerationRegistry(),
 		subscribers:      make(map[uuid.UUID]*captureSubscriber),
+		active:           make(map[*captureSubscriber]struct{}),
 		bySession:        make(map[string]*captureSubscriber),
 		byInterface:      make(map[int]*captureSubscriber),
 		clock:            clock,
@@ -174,9 +192,13 @@ func readClockConverter() (ClockConverter, error) {
 	return NewClockConverter(uint64(monotonic.Nano()), time.Unix(realtime.Unix())), nil
 }
 
-// RunCapture registers a session before attaching its TC filters. All setup
-// failures precede the initial Info event and are marked as capability errors.
+// RunCapture registers a session before attaching its TC filters. Ordinary
+// setup failures precede the initial Info event and are capability errors;
+// predecessor cleanup and terminal reader failures remain runtime errors.
 func (m *Manager) RunCapture(ctx context.Context, req capture.Request, hostIfIndex int, out chan<- capture.Event) (returnErr error) {
+	if err := m.terminalFailure(); err != nil {
+		return err
+	}
 	cfg, err := configFromRequest(req)
 	if err != nil {
 		return capabilityError(fmt.Errorf("configure eBPF capture: %w", err))
@@ -201,11 +223,19 @@ func (m *Manager) RunCapture(ctx context.Context, req capture.Request, hostIfInd
 	old, err := m.register(subscriber)
 	if err != nil {
 		cancel()
+		if terminalErr := m.terminalFailure(); terminalErr != nil {
+			return terminalErr
+		}
 		return capabilityError(err)
 	}
 	var attachment *tcAttachment
+	var predecessorCleanupErr error
 	defer func() {
 		cleanupErr := m.cleanupCapture(subscriber, attachment)
+		subscriber.publishCleanupResult(errors.Join(predecessorCleanupErr, cleanupErr))
+		m.mu.Lock()
+		delete(m.active, subscriber)
+		m.mu.Unlock()
 		cancel()
 		close(subscriber.done)
 		if cleanupErr != nil {
@@ -215,10 +245,13 @@ func (m *Manager) RunCapture(ctx context.Context, req capture.Request, hostIfInd
 
 	if old != nil {
 		old.fail(context.Canceled)
-		select {
-		case <-old.done:
-		case <-runCtx.Done():
-			return runCtx.Err()
+		<-old.done
+		predecessorCleanupErr = old.cleanupResult()
+		if predecessorCleanupErr != nil {
+			return fmt.Errorf("predecessor capture cleanup failed: %w", predecessorCleanupErr)
+		}
+		if err := runCtx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -265,6 +298,9 @@ func (m *Manager) RunCapture(ctx context.Context, req capture.Request, hostIfInd
 func (m *Manager) register(subscriber *captureSubscriber) (*captureSubscriber, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.terminalErr != nil {
+		return nil, m.terminalErr
+	}
 	if m.closed {
 		return nil, errManagerClosed
 	}
@@ -275,6 +311,7 @@ func (m *Manager) register(subscriber *captureSubscriber) (*captureSubscriber, e
 	m.registry.Replace(subscriber.sessionID, subscriber.generation)
 	m.bySession[subscriber.sessionID] = subscriber
 	m.subscribers[subscriber.id] = subscriber
+	m.active[subscriber] = struct{}{}
 	m.byInterface[subscriber.hostIfIndex] = subscriber
 	return old, nil
 }
@@ -297,16 +334,17 @@ func (m *Manager) cleanupCapture(subscriber *captureSubscriber, attachment *tcAt
 	if current {
 		delete(m.bySession, subscriber.sessionID)
 		delete(m.subscribers, subscriber.id)
-		if m.byInterface[subscriber.hostIfIndex] == subscriber {
-			delete(m.byInterface, subscriber.hostIfIndex)
-		}
 		m.registry.Remove(subscriber.sessionID, subscriber.generation)
 	}
+	if m.byInterface[subscriber.hostIfIndex] == subscriber {
+		delete(m.byInterface, subscriber.hostIfIndex)
+	}
 	m.mu.Unlock()
-	if current {
-		if err := m.sessionMap.Delete(uint32(subscriber.hostIfIndex)); err != nil && !errors.Is(err, ciliumbpf.ErrKeyNotExist) {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove host interface %d session config: %w", subscriber.hostIfIndex, err))
-		}
+
+	// Replacements wait for this cleanup before updating either the old or new
+	// ifindex, so deleting this subscriber's own map key cannot erase a new config.
+	if err := m.sessionMap.Delete(uint32(subscriber.hostIfIndex)); err != nil && !errors.Is(err, ciliumbpf.ErrKeyNotExist) {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove host interface %d session config: %w", subscriber.hostIfIndex, err))
 	}
 	return cleanupErr
 }
@@ -481,14 +519,24 @@ func (m *Manager) dispatch(sample []byte) error {
 
 func (m *Manager) failAll(err error) {
 	m.mu.Lock()
-	subscribers := make([]*captureSubscriber, 0, len(m.subscribers))
-	for _, subscriber := range m.subscribers {
+	if m.terminalErr == nil {
+		m.terminalErr = fmt.Errorf("eBPF capture runtime: %w", err)
+	}
+	terminalErr := m.terminalErr
+	subscribers := make([]*captureSubscriber, 0, len(m.active))
+	for subscriber := range m.active {
 		subscribers = append(subscribers, subscriber)
 	}
 	m.mu.Unlock()
 	for _, subscriber := range subscribers {
-		subscriber.fail(fmt.Errorf("eBPF capture runtime: %w", err))
+		subscriber.fail(terminalErr)
 	}
+}
+
+func (m *Manager) terminalFailure() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.terminalErr
 }
 
 func (m *Manager) emitStats(ctx context.Context, subscriber *captureSubscriber, out chan<- capture.Event) error {
@@ -518,8 +566,8 @@ func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
-		subscribers := make([]*captureSubscriber, 0, len(m.subscribers))
-		for _, subscriber := range m.subscribers {
+		subscribers := make([]*captureSubscriber, 0, len(m.active))
+		for subscriber := range m.active {
 			subscribers = append(subscribers, subscriber)
 		}
 		m.mu.Unlock()
@@ -538,6 +586,9 @@ func (m *Manager) Close() error {
 		}
 		for _, subscriber := range subscribers {
 			<-subscriber.done
+			if err := subscriber.cleanupResult(); err != nil {
+				closeErrors = append(closeErrors, err)
+			}
 		}
 		if m.objects != nil {
 			if err := m.objects.Close(); err != nil {
