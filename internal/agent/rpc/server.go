@@ -11,7 +11,22 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-const ServerURI = "spiffe://kubecap/server"
+const (
+	ServerURI = "spiffe://kubecap/server"
+	AgentURI  = "spiffe://kubecap/agent"
+)
+
+func VerifyURI(certificate *x509.Certificate, expectedURI string) error {
+	if certificate == nil {
+		return fmt.Errorf("certificate is required for URI SAN %q", expectedURI)
+	}
+	for _, uri := range certificate.URIs {
+		if uri.String() == expectedURI {
+			return nil
+		}
+	}
+	return fmt.Errorf("certificate must contain URI SAN %q", expectedURI)
+}
 
 func NewServer(service *Service, caPath, serverCertPath, serverKeyPath string) (*grpc.Server, error) {
 	serverCertificate, err := tls.LoadX509KeyPair(serverCertPath, serverKeyPath)
@@ -35,12 +50,7 @@ func NewServer(service *Service, caPath, serverCertPath, serverKeyPath string) (
 			if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
 				return fmt.Errorf("client certificate has no verified chain")
 			}
-			for _, uri := range verifiedChains[0][0].URIs {
-				if uri.String() == ServerURI {
-					return nil
-				}
-			}
-			return fmt.Errorf("client certificate must contain URI SAN %q", ServerURI)
+			return VerifyURI(verifiedChains[0][0], ServerURI)
 		},
 	}
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))

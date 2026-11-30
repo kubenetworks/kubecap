@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -61,57 +62,113 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 		batch = make([]*agentv1.PacketEvent, 0, 256)
 		return err
 	}
+	finish := func(sendErr error) error {
+		cancel()
+		for range events {
+		}
+		return captureTerminalError(stream.Context(), sendErr, <-done)
+	}
 	for {
 		select {
-		case <-ctx.Done():
-			_ = flush()
-			<-done
-			return ctx.Err()
+		case <-stream.Context().Done():
+			return finish(nil)
 		case event, ok := <-events:
 			if !ok {
 				if err := flush(); err != nil {
-					return err
+					return finish(err)
 				}
-				err := <-done
-				if err != nil && err != context.Canceled {
-					return status.Error(codes.Internal, err.Error())
-				}
-				return nil
+				return captureTerminalError(stream.Context(), nil, <-done)
 			}
 			switch {
 			case event.Info != nil:
 				if err := flush(); err != nil {
-					return err
+					return finish(err)
 				}
 				if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Info{Info: InfoToProto(*event.Info)}}); err != nil {
-					return err
+					return finish(err)
 				}
 			case event.Packet != nil:
 				batch = append(batch, PacketToProto(*event.Packet))
 				if len(batch) == 256 {
 					if err := flush(); err != nil {
-						return err
+						return finish(err)
 					}
 				}
 			case event.Stats != nil:
 				if err := flush(); err != nil {
-					return err
+					return finish(err)
 				}
 				if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Stats{Stats: StatsToProto(*event.Stats)}}); err != nil {
-					return err
+					return finish(err)
 				}
 			}
 		case <-ticker.C:
 			if err := flush(); err != nil {
-				return err
+				return finish(err)
 			}
 		}
 	}
 }
 
+func captureTerminalError(streamCtx context.Context, sendErr, engineErr error) error {
+	streamErr := streamCtx.Err()
+	if sendErr != nil {
+		if cancellationOnly(engineErr) {
+			engineErr = nil
+		}
+		if engineErr != nil {
+			joined := errors.Join(sendErr, engineErr)
+			return status.Error(status.Code(sendErr), joined.Error())
+		}
+		return sendErr
+	}
+	if engineErr != nil {
+		if streamErr != nil && cancellationOnly(engineErr) && errors.Is(engineErr, streamErr) {
+			return status.Error(contextCode(streamErr), streamErr.Error())
+		}
+		return status.Error(codes.Internal, engineErr.Error())
+	}
+	if streamErr != nil {
+		return status.Error(contextCode(streamErr), streamErr.Error())
+	}
+	return nil
+}
+
+func cancellationOnly(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !cancellationOnly(child) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func contextCode(err error) codes.Code {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return codes.DeadlineExceeded
+	}
+	if errors.Is(err, context.Canceled) {
+		return codes.Canceled
+	}
+	return codes.Internal
+}
+
 func RequestFromProto(p *agentv1.CaptureRequest) (capture.Request, error) {
 	if p == nil {
 		return capture.Request{}, fmt.Errorf("request is required")
+	}
+	if err := capture.ValidateMode(capture.Mode(p.Mode)); err != nil {
+		return capture.Request{}, err
 	}
 	r := capture.Request{
 		SessionID:            p.SessionId,

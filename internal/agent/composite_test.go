@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/kubenetworks/kubecap/internal/capture"
 )
@@ -77,6 +78,69 @@ func TestCompositeDoesNotFallBackAfterEvent(t *testing.T) {
 	}
 	if event := <-out; event.Info == nil || event.Info.Mode != capture.ModeEBPF {
 		t.Fatalf("eBPF event was not forwarded: %#v", event)
+	}
+}
+
+func TestCompositeCancellationDuringForwardingDoesNotFallBack(t *testing.T) {
+	capabilityErr := &capture.CapabilityError{Err: errors.New("late eBPF failure")}
+	produced := make(chan struct{})
+	libpcapRuns := 0
+	composite := Composite{
+		Capabilities: capture.Capabilities{EBPF: true, Libpcap: true},
+		EBPF: compositeEngineFunc(func(_ context.Context, _ capture.Request, out chan<- capture.Event) error {
+			out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+			close(produced)
+			return capabilityErr
+		}),
+		Libpcap: compositeEngineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+			libpcapRuns++
+			return nil
+		}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- composite.Run(ctx, compositeRequest(), make(chan capture.Event)) }()
+	<-produced
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, capabilityErr) {
+			t.Fatalf("Run() error = %v, want original capability error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Composite did not finish after cancellation")
+	}
+	if libpcapRuns != 0 {
+		t.Fatal("libpcap ran after event production was interrupted by cancellation")
+	}
+}
+
+func TestCompositeCancellationBeforeEventsDoesNotFallBack(t *testing.T) {
+	capabilityErr := &capture.CapabilityError{Err: errors.New("setup interrupted")}
+	started := make(chan struct{})
+	libpcapRuns := 0
+	composite := Composite{
+		Capabilities: capture.Capabilities{EBPF: true, Libpcap: true},
+		EBPF: compositeEngineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
+			close(started)
+			<-ctx.Done()
+			return capabilityErr
+		}),
+		Libpcap: compositeEngineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+			libpcapRuns++
+			return nil
+		}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- composite.Run(ctx, compositeRequest(), make(chan capture.Event)) }()
+	<-started
+	cancel()
+	if err := <-result; !errors.Is(err, capabilityErr) {
+		t.Fatalf("Run() error = %v, want original capability error", err)
+	}
+	if libpcapRuns != 0 {
+		t.Fatal("libpcap ran with an already-canceled context")
 	}
 }
 
