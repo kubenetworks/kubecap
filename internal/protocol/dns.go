@@ -12,8 +12,11 @@ import (
 )
 
 type dnsRequestContext struct {
+	id        uint16
 	messageID uint64
 	question  string
+	direction Direction
+	charged   bool
 }
 
 type dnsEvent struct {
