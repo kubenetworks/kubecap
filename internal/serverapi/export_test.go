@@ -23,8 +23,7 @@ func TestClickHouseStoreSatisfiesAPIStore(t *testing.T) {
 func TestExportRejectsMixedLinkTypes(t *testing.T) {
 	at := newAPITest(t)
 	at.store.coverage = ExportCoverage{Total: 2, LinkTypes: []uint16{1, 113}}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
-	req.AddCookie(at.cookie(t, "alice"))
+	req := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2")
 	rr := at.serve(req)
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
@@ -37,8 +36,7 @@ func TestExportRejectsMixedLinkTypes(t *testing.T) {
 func TestExportRequiresViewPayloadNamespaceAndRange(t *testing.T) {
 	at := newAPITest(t)
 	delete(at.allowed, "shop/viewpayload")
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
-	req.AddCookie(at.cookie(t, "alice"))
+	req := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2")
 	if rr := at.serve(req); rr.Code != http.StatusForbidden {
 		t.Fatalf("viewpayload denial status=%d", rr.Code)
 	}
@@ -51,8 +49,7 @@ func TestExportRequiresViewPayloadNamespaceAndRange(t *testing.T) {
 		"/api/v1/export.pcap?namespace=shop&session=s&from=2&to=1",
 		"/api/v1/export.pcap?namespace=shop&session=s&from=bad&to=2",
 	} {
-		req = httptest.NewRequest(http.MethodGet, target, nil)
-		req.AddCookie(validation.cookie(t, "alice"))
+		req = authorizedExportRequest(t, validation, target)
 		if rr := validation.serve(req); rr.Code != http.StatusBadRequest {
 			t.Errorf("%s status=%d body=%s", target, rr.Code, rr.Body.String())
 		}
@@ -66,8 +63,7 @@ func TestExportStreamsValidOrderedPCAPWithCoverageHeaders(t *testing.T) {
 		{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 2}, Timestamp: time.Unix(1, 300), LinkType: 1, OriginalLength: 100, Data: []byte{0, 1, 2, 0xff}},
 		{Key: traffic.PacketKey{SessionID: "s", Generation: 2, Sequence: 1}, Timestamp: time.Unix(1, 900), LinkType: 1, Data: []byte{4, 5, 6}},
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
-	req.AddCookie(at.cookie(t, "alice"))
+	req := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2")
 	rr := at.serve(req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%q", rr.Code, rr.Body.String())
@@ -116,19 +112,69 @@ func TestExportStreamsValidOrderedPCAPWithCoverageHeaders(t *testing.T) {
 func TestExportRefusesRangeWithoutRawPackets(t *testing.T) {
 	at := newAPITest(t)
 	at.store.coverage = ExportCoverage{Total: 2, Missing: 2, LinkTypes: nil}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
-	req.AddCookie(at.cookie(t, "alice"))
+	req := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2")
 	if rr := at.serve(req); rr.Code != http.StatusConflict || at.store.streamCalls != 0 {
 		t.Fatalf("empty raw export status/calls=%d/%d", rr.Code, at.store.streamCalls)
 	}
+}
+
+func TestExportRequiresOriginAndValidCSRFToken(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		origin     bool
+		token      string
+		omitHeader bool
+		wantStatus int
+	}{
+		{name: "missing token", origin: true, omitHeader: true, wantStatus: http.StatusForbidden},
+		{name: "invalid token", origin: true, token: "invalid-token", wantStatus: http.StatusForbidden},
+		{name: "missing origin", token: "valid", wantStatus: http.StatusForbidden},
+		{name: "valid token", origin: true, token: "valid", wantStatus: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			at := newAPITest(t)
+			login, rr := at.login(t, "valid-token", false)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("login status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2", nil)
+			req.AddCookie(login.session)
+			req.AddCookie(login.csrf)
+			if test.origin {
+				req.Header.Set("Origin", testOrigin)
+			}
+			if !test.omitHeader {
+				token := login.csrf.Value
+				if test.token != "valid" {
+					token = test.token
+				}
+				req.Header.Set(csrfHeaderName, token)
+			}
+			rr = at.serve(req)
+			if rr.Code != test.wantStatus {
+				t.Fatalf("status=%d body=%s, want %d", rr.Code, rr.Body.String(), test.wantStatus)
+			}
+			wantCoverageCalls := 0
+			if test.wantStatus == http.StatusOK {
+				wantCoverageCalls = 1
+			}
+			if at.store.coverageCalls != wantCoverageCalls {
+				t.Fatalf("coverage calls=%d, want %d", at.store.coverageCalls, wantCoverageCalls)
+			}
+		})
+	}
+}
+
+func authorizedExportRequest(t *testing.T, at *apiTest, target string) *http.Request {
+	t.Helper()
+	return at.request(t, http.MethodGet, target, nil)
 }
 
 func TestExportGenerationIsPropagated(t *testing.T) {
 	at := newAPITest(t)
 	at.store.raw = nil
 	at.store.coverage = ExportCoverage{Total: 1, LinkTypes: []uint16{1}}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/export.pcap?namespace=shop&session=s&generation=9&from=1&to=2", nil)
-	req.AddCookie(at.cookie(t, "alice"))
+	req := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&generation=9&from=1&to=2")
 	rr := at.serve(req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())

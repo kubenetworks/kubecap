@@ -305,11 +305,7 @@ func (s *Store) writeRaw(ctx context.Context, records []traffic.RawPacket) error
 }
 
 func (s *Store) writeMessages(ctx context.Context, records []traffic.ProtocolMessage) error {
-	batch, err := s.conn.PrepareBatch(ctx, `INSERT INTO protocol_messages (
-		messageTimestamp, sessionID, generation, sequence, flowID, messageSequence,
-		protocol, direction, requestMessageSequence, method, target, httpStatus,
-		dnsQuery, dnsType, dnsResponseCode, latencyNs, detailsJSON, packetSequences
-	)`)
+	batch, err := s.conn.PrepareBatch(ctx, `INSERT INTO protocol_messages (`+messageColumns+`)`)
 	if err != nil {
 		return fmt.Errorf("prepare protocol message batch: %w", err)
 	}

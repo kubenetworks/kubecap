@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -81,16 +82,11 @@ func (r *Router) listPackets(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	result := make([]packetDTO, 0, len(packets))
-	summaryFilter := strings.ToLower(req.URL.Query().Get("q"))
 	for _, packet := range packets {
 		if packet.Metadata.Namespace != "" && packet.Metadata.Namespace != namespace {
 			continue
 		}
-		dto := makePacketDTO(packet, fullDetails)
-		if summaryFilter != "" && !strings.Contains(strings.ToLower(dto.Summary), summaryFilter) {
-			continue
-		}
-		result = append(result, dto)
+		result = append(result, makePacketDTO(packet, fullDetails))
 	}
 	response := map[string]any{"packets": result}
 	if len(packets) == filter.Limit && len(packets) != 0 {
@@ -139,8 +135,14 @@ func (r *Router) packetDetail(w http.ResponseWriter, req *http.Request) {
 	dto := makePacketDTO(*found, fullDetails)
 	if fullDetails {
 		raw, err := r.deps.Store.ReadRawPacket(req.Context(), key)
-		if err == nil {
+		switch {
+		case err == nil:
 			dto.RawBase64 = base64.StdEncoding.EncodeToString(raw.Data)
+		case errors.Is(err, clickhouse.ErrRawPacketNotFound):
+			// Raw retention can expire before packet metadata; metadata remains viewable.
+		default:
+			writeError(w, http.StatusInternalServerError, "raw packet unavailable")
+			return
 		}
 	}
 	writeJSON(w, http.StatusOK, dto)
@@ -254,7 +256,7 @@ func packetFilter(req *http.Request, namespace string) (clickhouse.PacketFilter,
 	filter := clickhouse.PacketFilter{
 		Namespace: namespace, SessionID: query.Get("session"), WorkloadKind: query.Get("workloadKind"),
 		WorkloadName: query.Get("workloadName"), PodName: query.Get("pod"), Protocol: query.Get("protocol"),
-		IP: query.Get("ip"), SrcIP: query.Get("srcIP"), DstIP: query.Get("dstIP"),
+		Summary: query.Get("q"), IP: query.Get("ip"), SrcIP: query.Get("srcIP"), DstIP: query.Get("dstIP"),
 	}
 	if filter.PodName == "" {
 		filter.PodName = query.Get("podName")
