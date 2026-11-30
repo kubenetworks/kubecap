@@ -9,12 +9,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -126,6 +128,27 @@ func TestCaptureRejectsMalformedRequestWithoutStartingEngine(t *testing.T) {
 	}
 }
 
+func TestCaptureRejectsInvalidModeWithoutStartingEngine(t *testing.T) {
+	var runs atomic.Int32
+	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+		runs.Add(1)
+		return nil
+	})})
+	defer cleanup()
+	req := validProtoRequest()
+	req.Mode = "invalid"
+	stream, err := client.Capture(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Capture Recv() error = %v, want InvalidArgument", err)
+	}
+	if runs.Load() != 0 {
+		t.Fatal("engine ran for invalid capture mode")
+	}
+}
+
 func TestCapturePreservesEventOrderingAndStats(t *testing.T) {
 	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
 		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
@@ -181,6 +204,41 @@ func TestCaptureBatchesAt256Packets(t *testing.T) {
 	}
 }
 
+func TestCaptureFlushesHeldPartialBatchOnTicker(t *testing.T) {
+	releaseEngine := make(chan struct{})
+	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
+		out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}}
+		select {
+		case <-releaseEngine:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})})
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stream, err := client.Capture(ctx, validProtoRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	event, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("held partial batch did not flush before the bounded deadline: %v", err)
+	}
+	if len(event.GetBatch().GetPackets()) != 1 {
+		t.Fatalf("ticker event = %v, want one-packet batch", event)
+	}
+	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+		t.Fatalf("partial batch flush took %v, want less than two seconds", elapsed)
+	}
+	close(releaseEngine)
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("terminal Recv() error = %v, want EOF", err)
+	}
+}
+
 func TestCapturePropagatesEngineError(t *testing.T) {
 	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
 		return errors.New("capture failed")
@@ -227,6 +285,150 @@ func TestCaptureCancellationStopsEngine(t *testing.T) {
 	}
 }
 
+type directCaptureStream struct {
+	grpc.ServerStream
+	ctx  context.Context
+	send func(*agentv1.CaptureEvent) error
+}
+
+func (s *directCaptureStream) Context() context.Context { return s.ctx }
+func (s *directCaptureStream) Send(event *agentv1.CaptureEvent) error {
+	return s.send(event)
+}
+
+func TestCaptureEngineOriginatedCancellationIsInternal(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "canceled", err: context.Canceled},
+		{name: "wrapped canceled", err: fmt.Errorf("engine stopped: %w", context.Canceled)},
+		{name: "deadline exceeded", err: context.DeadlineExceeded},
+		{name: "wrapped deadline exceeded", err: fmt.Errorf("engine stopped: %w", context.DeadlineExceeded)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service := Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+				return test.err
+			})}
+			stream := &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return nil }}
+			err := service.Capture(validProtoRequest(), stream)
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("Capture() error = %v, want Internal", err)
+			}
+		})
+	}
+}
+
+func TestCaptureStreamCancellationUsesContextStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		code codes.Code
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{name: "canceled", code: codes.Canceled, ctx: func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(context.Background())
+		}},
+		{name: "deadline exceeded", code: codes.DeadlineExceeded, ctx: func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := test.ctx()
+			cancel()
+			service := Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
+				<-ctx.Done()
+				return fmt.Errorf("engine stopped: %w", ctx.Err())
+			})}
+			stream := &directCaptureStream{ctx: ctx, send: func(*agentv1.CaptureEvent) error { return nil }}
+			if err := service.Capture(validProtoRequest(), stream); status.Code(err) != test.code {
+				t.Fatalf("Capture() error = %v, want %v", err, test.code)
+			}
+		})
+	}
+}
+
+func TestCaptureCancellationPreservesEngineFailure(t *testing.T) {
+	started := make(chan struct{})
+	cleanupErr := errors.New("detach filter failed")
+	service := Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
+		close(started)
+		<-ctx.Done()
+		return cleanupErr
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &directCaptureStream{ctx: ctx, send: func(*agentv1.CaptureEvent) error { return nil }}
+	result := make(chan error, 1)
+	go func() { result <- service.Capture(validProtoRequest(), stream) }()
+	<-started
+	cancel()
+	select {
+	case err := <-result:
+		if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), cleanupErr.Error()) {
+			t.Fatalf("Capture() error = %v, want Internal containing cleanup failure", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Capture did not finish after cancellation")
+	}
+}
+
+func TestCaptureSendFailuresWaitForAndReportCleanup(t *testing.T) {
+	tests := []struct {
+		name  string
+		event func(*capture.Request) []capture.Event
+	}{
+		{name: "direct Info send", event: func(req *capture.Request) []capture.Event {
+			return []capture.Event{{Info: &capture.Info{Mode: capture.ModeEBPF}}}
+		}},
+		{name: "partial batch flush", event: func(req *capture.Request) []capture.Event {
+			return []capture.Event{
+				{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}},
+				{Info: &capture.Info{Mode: capture.ModeEBPF}},
+			}
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cleanupStarted := make(chan struct{})
+			releaseCleanup := make(chan struct{})
+			cleanupErr := errors.New("cleanup failed")
+			service := Service{Engine: engineFunc(func(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
+				for _, event := range test.event(&req) {
+					out <- event
+				}
+				<-ctx.Done()
+				close(cleanupStarted)
+				<-releaseCleanup
+				return errors.Join(ctx.Err(), cleanupErr)
+			})}
+			sendErr := status.Error(codes.Unavailable, "send failed")
+			stream := &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return sendErr }}
+			result := make(chan error, 1)
+			go func() { result <- service.Capture(validProtoRequest(), stream) }()
+			select {
+			case <-cleanupStarted:
+			case <-time.After(time.Second):
+				t.Fatal("engine did not begin cleanup after send failure")
+			}
+			select {
+			case err := <-result:
+				t.Fatalf("Capture returned before engine cleanup: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(releaseCleanup)
+			select {
+			case err := <-result:
+				if !strings.Contains(err.Error(), "send failed") || !strings.Contains(err.Error(), cleanupErr.Error()) {
+					t.Fatalf("Capture() error = %v, want joined send and cleanup failures", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Capture did not return after engine cleanup")
+			}
+		})
+	}
+}
+
 func TestNewServerAcceptsFixedServerURIClientCertificate(t *testing.T) {
 	pki := newTestPKI(t)
 	err := callGetInfoWithTLS(t, pki, &pki.validClient)
@@ -251,10 +453,33 @@ func TestNewServerRequiresClientCertificate(t *testing.T) {
 	}
 }
 
+func TestAgentURIVerificationRejectsWrongAndMissingIdentity(t *testing.T) {
+	pki := newTestPKI(t)
+	tests := []struct {
+		name              string
+		certPath, keyPath string
+		wantCode          codes.Code
+	}{
+		{name: "correct Agent URI", certPath: pki.serverCertPath, keyPath: pki.serverKeyPath},
+		{name: "wrong Agent URI", certPath: pki.wrongURIServerCertPath, keyPath: pki.wrongURIServerKeyPath, wantCode: codes.Unavailable},
+		{name: "missing Agent URI", certPath: pki.missingURIServerCertPath, keyPath: pki.missingURIServerKeyPath, wantCode: codes.Unavailable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := callGetInfoWithAgentURIVerification(t, pki, test.certPath, test.keyPath)
+			if status.Code(err) != test.wantCode {
+				t.Fatalf("GetInfo() error = %v, want code %v", err, test.wantCode)
+			}
+		})
+	}
+}
+
 type testPKI struct {
-	caPath, serverCertPath, serverKeyPath string
-	roots                                 *x509.CertPool
-	validClient, wrongURIClient           tls.Certificate
+	caPath, serverCertPath, serverKeyPath             string
+	wrongURIServerCertPath, wrongURIServerKeyPath     string
+	missingURIServerCertPath, missingURIServerKeyPath string
+	roots                                             *x509.CertPool
+	validClient, wrongURIClient                       tls.Certificate
 }
 
 func newTestPKI(t *testing.T) testPKI {
@@ -300,6 +525,33 @@ func newTestPKI(t *testing.T) testPKI {
 		DNSNames:     []string{"localhost"},
 		URIs:         []*url.URL{agentURI},
 	})
+	wrongAgentURI, err := url.Parse("spiffe://kubecap/not-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongURIServerCertPath := filepath.Join(directory, "wrong-uri-server.crt")
+	wrongURIServerKeyPath := filepath.Join(directory, "wrong-uri-server.key")
+	issueTestCertificate(t, ca, caPrivate, wrongURIServerCertPath, wrongURIServerKeyPath, &x509.Certificate{
+		SerialNumber: big.NewInt(5),
+		Subject:      pkix.Name{CommonName: "wrong URI agent"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		URIs:         []*url.URL{wrongAgentURI},
+	})
+	missingURIServerCertPath := filepath.Join(directory, "missing-uri-server.crt")
+	missingURIServerKeyPath := filepath.Join(directory, "missing-uri-server.key")
+	issueTestCertificate(t, ca, caPrivate, missingURIServerCertPath, missingURIServerKeyPath, &x509.Certificate{
+		SerialNumber: big.NewInt(6),
+		Subject:      pkix.Name{CommonName: "missing URI agent"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+	})
 
 	fixedURI, err := url.Parse("spiffe://kubecap/server")
 	if err != nil {
@@ -331,6 +583,8 @@ func newTestPKI(t *testing.T) testPKI {
 	roots.AddCert(ca)
 	return testPKI{
 		caPath: caPath, serverCertPath: serverCertPath, serverKeyPath: serverKeyPath,
+		wrongURIServerCertPath: wrongURIServerCertPath, wrongURIServerKeyPath: wrongURIServerKeyPath,
+		missingURIServerCertPath: missingURIServerCertPath, missingURIServerKeyPath: missingURIServerKeyPath,
 		roots: roots, validClient: validClient, wrongURIClient: wrongURIClient,
 	}
 }
@@ -367,10 +621,26 @@ func writePEM(t *testing.T, path, blockType string, der []byte) {
 
 func callGetInfoWithTLS(t *testing.T, pki testPKI, clientCertificate *tls.Certificate) error {
 	t.Helper()
+	return callGetInfoWithTLSVerification(t, pki, pki.serverCertPath, pki.serverKeyPath, clientCertificate, nil)
+}
+
+func callGetInfoWithAgentURIVerification(t *testing.T, pki testPKI, certPath, keyPath string) error {
+	t.Helper()
+	verify := func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
+		if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 {
+			return errors.New("missing verified Agent chain")
+		}
+		return VerifyURI(verifiedChains[0][0], AgentURI)
+	}
+	return callGetInfoWithTLSVerification(t, pki, certPath, keyPath, &pki.validClient, verify)
+}
+
+func callGetInfoWithTLSVerification(t *testing.T, pki testPKI, serverCertPath, serverKeyPath string, clientCertificate *tls.Certificate, verifyURI func([][]byte, [][]*x509.Certificate) error) error {
+	t.Helper()
 	service := &Service{Host: hostInfoFunc(func(context.Context) (capture.HostInfo, error) {
 		return capture.HostInfo{Version: "test"}, nil
 	})}
-	server, err := NewServer(service, pki.caPath, pki.serverCertPath, pki.serverKeyPath)
+	server, err := NewServer(service, pki.caPath, serverCertPath, serverKeyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,9 +653,10 @@ func callGetInfoWithTLS(t *testing.T, pki testPKI, clientCertificate *tls.Certif
 		_ = listener.Close()
 	}()
 	tlsConfig := &tls.Config{
-		RootCAs:    pki.roots,
-		ServerName: "localhost",
-		MinVersion: tls.VersionTLS12,
+		RootCAs:               pki.roots,
+		ServerName:            "localhost",
+		MinVersion:            tls.VersionTLS12,
+		VerifyPeerCertificate: verifyURI,
 	}
 	if clientCertificate != nil {
 		tlsConfig.Certificates = []tls.Certificate{*clientCertificate}

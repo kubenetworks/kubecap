@@ -2,6 +2,19 @@ package capture
 
 import "testing"
 
+func TestValidateMode(t *testing.T) {
+	for _, mode := range []Mode{ModeAuto, ModeEBPF, ModeLibpcap} {
+		if err := ValidateMode(mode); err != nil {
+			t.Errorf("ValidateMode(%q) error = %v", mode, err)
+		}
+	}
+	for _, mode := range []Mode{"", "invalid"} {
+		if err := ValidateMode(mode); err == nil {
+			t.Errorf("ValidateMode(%q) accepted an invalid mode", mode)
+		}
+	}
+}
+
 func TestSelectMode(t *testing.T) {
 	tests := []struct {
 		name string

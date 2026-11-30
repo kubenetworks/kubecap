@@ -22,10 +22,10 @@ func (c Composite) Run(ctx context.Context, req capture.Request, out chan<- capt
 	}
 
 	ebpfEvents := make(chan capture.Event)
-	forwarded := make(chan bool, 1)
+	production := make(chan bool, 1)
 	go func() {
-		emitted := false
-		defer func() { forwarded <- emitted }()
+		produced := false
+		defer func() { production <- produced }()
 		for {
 			select {
 			case <-ctx.Done():
@@ -34,9 +34,9 @@ func (c Composite) Run(ctx context.Context, req capture.Request, out chan<- capt
 				if !ok {
 					return
 				}
+				produced = true
 				select {
 				case out <- event:
-					emitted = true
 				case <-ctx.Done():
 					return
 				}
@@ -45,10 +45,10 @@ func (c Composite) Run(ctx context.Context, req capture.Request, out chan<- capt
 	}()
 	err = c.EBPF.Run(ctx, req, ebpfEvents)
 	close(ebpfEvents)
-	emitted := <-forwarded
+	produced := <-production
 
 	var capability *capture.CapabilityError
-	if req.Mode == capture.ModeAuto && !emitted && errors.As(err, &capability) && c.Capabilities.Libpcap {
+	if req.Mode == capture.ModeAuto && !produced && ctx.Err() == nil && errors.As(err, &capability) && c.Capabilities.Libpcap {
 		req.FallbackReason = capability.Error()
 		return c.Libpcap.Run(ctx, req, out)
 	}

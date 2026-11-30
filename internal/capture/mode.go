@@ -6,6 +6,15 @@ import (
 	"strings"
 )
 
+func ValidateMode(mode Mode) error {
+	switch mode {
+	case ModeAuto, ModeEBPF, ModeLibpcap:
+		return nil
+	default:
+		return fmt.Errorf("invalid capture mode %q", mode)
+	}
+}
+
 func ValidateRequest(r Request) error {
 	if r.SessionID == "" || r.Generation == 0 || r.ContainerID == "" {
 		return fmt.Errorf("session, generation and container are required")
@@ -49,10 +58,8 @@ func SelectMode(r Request, c Capabilities) (Mode, error) {
 	if r.HostNetwork || c.HostNetwork {
 		return "", fmt.Errorf("hostNetwork Pods are unsupported")
 	}
-	switch r.Mode {
-	case ModeAuto, ModeEBPF, ModeLibpcap:
-	default:
-		return "", fmt.Errorf("invalid capture mode %q", r.Mode)
+	if err := ValidateMode(r.Mode); err != nil {
+		return "", err
 	}
 	libpcapOnly := r.BPFFilter != "" || r.SnapLen == 0 || r.SnapLen > 2048 || r.Interface != "any"
 	if r.Mode == ModeEBPF && libpcapOnly {
