@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -130,6 +131,64 @@ func TestHostInterfaceRequiresPeer(t *testing.T) {
 	if _, err := l.HostInterface(context.Background(), 42); err == nil {
 		t.Fatal("HostInterface() accepted output without a host peer")
 	}
+}
+
+func TestDefaultCommandRunnerIncludesTrimmedStderr(t *testing.T) {
+	t.Setenv("GO_WANT_TARGET_COMMAND_HELPER", "1")
+	_, err := runCommand(context.Background(), os.Args[0], "-test.run=^TestTargetCommandHelperProcess$", "--", "diagnostic")
+	if err == nil {
+		t.Fatal("runCommand() succeeded; want helper-process failure")
+	}
+	if !strings.Contains(err.Error(), ": nsenter: target PID 42 vanished") ||
+		!strings.HasSuffix(err.Error(), "nsenter: target PID 42 vanished") ||
+		strings.Contains(err.Error(), "\n") {
+		t.Fatalf("runCommand() error does not contain trimmed stderr: %q", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("runCommand() error does not preserve *exec.ExitError: %v", err)
+	}
+}
+
+func TestDefaultCommandRunnerBoundsStderr(t *testing.T) {
+	t.Setenv("GO_WANT_TARGET_COMMAND_HELPER", "1")
+	_, err := runCommand(context.Background(), os.Args[0], "-test.run=^TestTargetCommandHelperProcess$", "--", "oversized")
+	if err == nil {
+		t.Fatal("runCommand() succeeded; want helper-process failure")
+	}
+	_, diagnostic, ok := strings.Cut(err.Error(), ": ")
+	if !ok {
+		t.Fatalf("runCommand() error has no diagnostic: %q", err)
+	}
+	if got, want := len(diagnostic), 64<<10; got != want {
+		t.Fatalf("runCommand() retained %d stderr bytes; want exactly %d", got, want)
+	}
+	if strings.Trim(diagnostic, "x") != "" {
+		t.Fatal("runCommand() diagnostic contains data other than the bounded stderr")
+	}
+}
+
+func TestTargetCommandHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_TARGET_COMMAND_HELPER") != "1" {
+		return
+	}
+	separator := -1
+	for i, arg := range os.Args {
+		if arg == "--" {
+			separator = i
+			break
+		}
+	}
+	if separator < 0 || separator+1 >= len(os.Args) {
+		os.Exit(2)
+	}
+	switch os.Args[separator+1] {
+	case "diagnostic":
+		_, _ = os.Stderr.WriteString("\n  nsenter: target PID 42 vanished  \n")
+	case "oversized":
+		_, _ = os.Stderr.WriteString(strings.Repeat("x", 70<<10))
+	}
+	os.Exit(7)
 }
 
 func writeCgroup(t *testing.T, root string, pid int, text string) {
