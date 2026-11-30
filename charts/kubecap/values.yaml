@@ -54,4 +54,12 @@ ingress:
   tlsSecret: kubecap-ingress-tls
 networkPolicy:
   enabled: true
+  # External web path defaults to the conventional ingress-nginx controller.
+  # Override both selectors for another controller; allowCIDRs supports SNAT/source-IP paths.
+  ingressNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ingress-nginx
+  ingressPodSelector:
+    matchLabels:
+      app.kubernetes.io/name: ingress-nginx
   allowCIDRs: []

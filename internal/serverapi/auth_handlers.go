@@ -63,7 +63,7 @@ func (r *Router) login(w http.ResponseWriter, req *http.Request) {
 	r.csrf[session] = csrfRecord{token: csrf, expires: identity.Expires}
 	r.csrfMu.Unlock()
 
-	secure := req.TLS != nil
+	secure := req.TLS != nil || r.deps.SecureCookies
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: session, Path: "/", HttpOnly: true,
 		Secure: secure, SameSite: http.SameSiteStrictMode, Expires: identity.Expires,
@@ -87,7 +87,7 @@ func (r *Router) logout(w http.ResponseWriter, req *http.Request) {
 	r.csrfMu.Lock()
 	delete(r.csrf, p.sessionID)
 	r.csrfMu.Unlock()
-	secure := req.TLS != nil
+	secure := req.TLS != nil || r.deps.SecureCookies
 	for _, name := range []string{sessionCookieName, csrfCookieName} {
 		http.SetCookie(w, &http.Cookie{
 			Name: name, Value: "", Path: "/", HttpOnly: name == sessionCookieName,

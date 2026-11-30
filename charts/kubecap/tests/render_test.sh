@@ -53,6 +53,8 @@ assert server_env["CLICKHOUSE_BATCH_INTERVAL"]["value"] == "500ms"
 assert server_env["CLICKHOUSE_METADATA_TTL"]["value"] == "168h"
 assert server_env["CLICKHOUSE_RAW_TTL"]["value"] == "24h"
 assert server_env["POD_IP"]["valueFrom"]["fieldRef"]["fieldPath"] == "status.podIP"
+assert server_env["ALLOWED_ORIGINS"]["value"] == "https://kubecap.example.com"
+assert server_env["SECURE_COOKIES"]["value"] == "true"
 admin_port = [port for port in server_container["ports"] if port["name"] == "metrics"][0]
 assert admin_port["containerPort"] == 9090
 assert server["spec"]["template"]["spec"]["volumes"][0]["secret"]["optional"] is True
@@ -81,10 +83,19 @@ assert len(secret_rules) == 1
 assert {"get", "create", "update"}.issubset(set(secret_rules[0]["verbs"]))
 one(external, "RoleBinding", "kubecap-server-tls")
 one(external, "ClusterRole", "kubecap-server")
-one(external, "NetworkPolicy", "kubecap")
-network_policy = one(external, "NetworkPolicy", "kubecap")
-ingress_ports = {port["port"] for rule in network_policy["spec"]["ingress"] for port in rule.get("ports", [])}
-assert {8080, 9090, 9443, 9000}.issubset(ingress_ports)
+server_policy = one(external, "NetworkPolicy", "kubecap-server")
+agent_policy = one(external, "NetworkPolicy", "kubecap-agent")
+assert not any(item.get("kind") == "NetworkPolicy" and item.get("metadata", {}).get("name") == "kubecap" for item in external)
+assert agent_policy["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "kubecap-agent"
+assert len(agent_policy["spec"]["ingress"]) == 1
+assert agent_policy["spec"]["ingress"][0]["from"] == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "kubecap-server", "app.kubernetes.io/instance": "kubecap"}}}]
+assert agent_policy["spec"]["ingress"][0]["ports"] == [{"port": 9443}]
+server_web_rules = [rule for rule in server_policy["spec"]["ingress"] if any(port["port"] == 8080 for port in rule.get("ports", []))]
+assert len(server_web_rules) == 1
+web_from = server_web_rules[0]["from"]
+assert {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}, "podSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress-nginx"}}} in web_from
+assert all(rule.get("from") != [{"podSelector": {}}] for rule in server_web_rules)
+assert all(port["port"] not in {9443, 9000} for rule in server_policy["spec"]["ingress"] for port in rule.get("ports", []))
 ingress = one(external, "Ingress", "kubecap-server")
 assert ingress["spec"]["tls"][0]["hosts"] == ["kubecap.example.com"]
 assert ingress["spec"]["tls"][0]["secretName"]
@@ -96,6 +107,10 @@ assert clickhouse["spec"]["replicas"] == 1
 assert len(clickhouse["spec"]["volumeClaimTemplates"]) == 1
 assert clickhouse["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] == "20Gi"
 assert one(embedded, "Service", "kubecap-clickhouse")["spec"]["clusterIP"] == "None"
+clickhouse_policy = one(embedded, "NetworkPolicy", "kubecap-clickhouse")
+assert len(clickhouse_policy["spec"]["ingress"]) == 1
+assert clickhouse_policy["spec"]["ingress"][0]["from"] == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "kubecap-server", "app.kubernetes.io/instance": "kubecap"}}}]
+assert clickhouse_policy["spec"]["ingress"][0]["ports"] == [{"port": 9000}]
 privileged_agent = container(one(embedded, "DaemonSet", "kubecap-agent"), "agent")
 assert privileged_agent["securityContext"]["privileged"] is True
 
@@ -106,9 +121,10 @@ custom_server_env = {item["name"]: item for item in custom_server["env"]}
 assert custom_server_env["AGENT_PORT"]["value"] == "19443"
 custom_agent = container(one(custom, "DaemonSet", "kubecap-agent"), "agent")
 assert custom_agent["args"] == ["--listen=:19443"]
-custom_policy = one(custom, "NetworkPolicy", "kubecap")
+custom_policy = one(custom, "NetworkPolicy", "kubecap-server")
 custom_ingress = {port["port"] for rule in custom_policy["spec"]["ingress"] for port in rule.get("ports", [])}
-assert {18080, 19090, 19443}.issubset(custom_ingress)
+assert {18080, 19090}.issubset(custom_ingress)
+assert one(custom, "NetworkPolicy", "kubecap-agent")["spec"]["ingress"][0]["ports"] == [{"port": 19443}]
 custom_egress = {port["port"] for rule in custom_policy["spec"]["egress"] for port in rule.get("ports", [])}
 assert 19000 in custom_egress
 print("Helm render assertions passed")
