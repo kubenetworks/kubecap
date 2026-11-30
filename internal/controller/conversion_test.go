@@ -160,6 +160,53 @@ func TestToCaptureRequestRejectsUnsupportedOrUnavailablePods(t *testing.T) {
 	}
 }
 
+func TestToCaptureRequestRejectsInvalidCaptureConfiguration(t *testing.T) {
+	session := &kubecapv1.CaptureSession{
+		Spec:   kubecapv1.CaptureSessionSpec{PodUID: "pod-uid"},
+		Status: kubecapv1.CaptureSessionStatus{SessionID: "session-id", Generation: 1},
+	}
+	tests := []struct {
+		name   string
+		mutate func(*kubecapv1.CapturePolicySpec)
+	}{
+		{name: "invalid CIDR", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			spec.Filter.SourceCIDRs = []string{"not-a-cidr"}
+		}},
+		{name: "unsupported protocol", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			spec.Filter.Protocols = []string{"sctp"}
+		}},
+		{name: "filter list overflow", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			spec.Filter.Protocols = make([]string, 17)
+			for i := range spec.Filter.Protocols {
+				spec.Filter.Protocols[i] = "tcp"
+			}
+		}},
+		{name: "invalid port range", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			spec.Filter.DestinationPorts = []kubecapv1.PortRange{{First: 81, Last: 80}}
+		}},
+		{name: "invalid capture mode", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			spec.CaptureMode = "invalid"
+		}},
+		{name: "eBPF with BPF filter", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			spec.CaptureMode = "ebpf"
+			spec.BPFFilter = "tcp port 80"
+		}},
+		{name: "snapLen overflows uint32", mutate: func(spec *kubecapv1.CapturePolicySpec) {
+			snapLen := int(uint64(1) << 32)
+			spec.SnapLen = &snapLen
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &kubecapv1.CapturePolicy{}
+			tc.mutate(&policy.Spec)
+			if _, err := ToCaptureRequest(policy, session, runningPod("web-0", "pod-uid")); err == nil {
+				t.Fatal("expected invalid policy configuration to be rejected")
+			}
+		})
+	}
+}
+
 func TestConfigurationHashIsStableAfterDefaulting(t *testing.T) {
 	defaultSnapLen, defaultStoreRaw := 2048, true
 	explicit := kubecapv1.CapturePolicySpec{SnapLen: &defaultSnapLen, StoreRaw: &defaultStoreRaw}

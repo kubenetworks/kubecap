@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	"github.com/kubenetworks/kubecap/internal/auth"
+	"github.com/kubenetworks/kubecap/internal/captureconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -234,21 +234,7 @@ func validatePolicySpec(spec kubecapv1.CapturePolicySpec) error {
 	if spec.WorkloadRef.Name == "" || (spec.WorkloadRef.Kind != "Deployment" && spec.WorkloadRef.Kind != "StatefulSet") {
 		return fmt.Errorf("spec.workloadRef must name a Deployment or StatefulSet")
 	}
-	switch spec.CaptureMode {
-	case "auto", "ebpf", "libpcap":
-	default:
-		return fmt.Errorf("spec.captureMode is invalid")
-	}
-	if spec.SnapLen == nil || spec.StoreRaw == nil {
-		return fmt.Errorf("policy defaults were not applied")
-	}
-	if *spec.SnapLen != 0 && *spec.SnapLen < 64 || int64(*spec.SnapLen) > math.MaxUint32 {
-		return fmt.Errorf("spec.snapLen must be 0 or between 64 and uint32 maximum")
-	}
-	if spec.MaxPacketsPerSecond == 0 || spec.MaxBytesPerSecond == 0 {
-		return fmt.Errorf("capture limits must be positive")
-	}
-	return nil
+	return captureconfig.ValidatePolicySpec(spec)
 }
 
 func (r *Router) kubernetesAvailable(w http.ResponseWriter) bool {
