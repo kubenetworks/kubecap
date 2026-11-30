@@ -18,6 +18,7 @@ type httpRequestContext struct {
 	redactedTarget string
 	messageID      uint64
 	charged        bool
+	chargedBytes   int
 }
 
 type httpBodyKind uint8
@@ -42,7 +43,8 @@ type httpMessageState struct {
 	request  *http.Request
 	response *http.Response
 	previous *httpRequestContext
-	legacy   bool
+	context  *httpRequestContext
+	upgraded bool
 
 	readingHeader bool
 	header        []byte
@@ -59,6 +61,8 @@ type httpMessageParser struct {
 	legacy    bool
 	current   *httpMessageState
 	hint      func() *httpRequestContext
+	onRequest func(*httpRequestContext)
+	stopped   bool
 	onEvent   func(*httpEvent)
 }
 
@@ -66,6 +70,8 @@ type httpEvent struct {
 	request  *http.Request
 	response *http.Response
 	previous *httpRequestContext
+	context  *httpRequestContext
+	upgraded bool
 	body     []byte
 	packets  map[uint64]struct{}
 }
@@ -105,15 +111,22 @@ func ParseHTTP1(data []byte) (ApplicationMessage, error) {
 func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, packets []uint64, hint *httpRequestContext) ([]*httpEvent, error) {
 	var events []*httpEvent
 	for len(data) > 0 {
+		if p.stopped {
+			return events, nil
+		}
 		if p.current == nil {
 			messageHint := hint
 			if p.hint != nil {
 				messageHint = p.hint()
 			}
-			p.current = &httpMessageState{readingHeader: true, legacy: p.legacy, previous: messageHint, packets: make(map[uint64]struct{})}
+			p.current = &httpMessageState{readingHeader: true, previous: messageHint, packets: make(map[uint64]struct{})}
 		}
 		for _, packet := range packets {
-			p.current.packets[packet] = struct{}{}
+			if r == nil {
+				p.current.packets[packet] = struct{}{}
+			} else if !r.addPacket(flow, p.current.packets, packet) {
+				return events, fmt.Errorf("HTTP packet provenance budget exceeded")
+			}
 		}
 		state := p.current
 		if state.readingHeader {
@@ -124,9 +137,15 @@ func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, p
 			}
 			state.header = append(state.header, b)
 			complete := false
-			if len(state.header) >= 4 && bytes.Equal(state.header[len(state.header)-4:], []byte("\r\n\r\n")) {
-				complete = true
-			} else if len(state.header) >= 2 && bytes.Equal(state.header[len(state.header)-2:], []byte("\n\n")) {
+			if len(state.header) >= 4 {
+				suffix := state.header[len(state.header)-4:]
+				complete = bytes.Equal(suffix, []byte("\r\n\r\n"))
+			}
+			if !complete && len(state.header) >= 3 {
+				suffix := state.header[len(state.header)-3:]
+				complete = bytes.Equal(suffix, []byte("\r\n\n")) || bytes.Equal(suffix, []byte("\n\r\n"))
+			}
+			if !complete && len(state.header) >= 2 && bytes.Equal(state.header[len(state.header)-2:], []byte("\n\n")) {
 				complete = true
 			}
 			if !complete {
@@ -134,6 +153,9 @@ func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, p
 			}
 			if err := p.parseHeader(r, flow, state); err != nil {
 				return events, err
+			}
+			if p.stopped {
+				return events, nil
 			}
 			if p.messageHasNoBody(state) {
 				events = p.emit(events, p.finishCurrent(r, flow))
@@ -193,17 +215,23 @@ func (p *httpMessageParser) parseHeader(r *Reassembler, flow *flowState, state *
 			return err
 		}
 		state.response = response
+		state.upgraded = response.StatusCode == http.StatusSwitchingProtocols ||
+			(response.StatusCode >= 200 && response.StatusCode < 300 && state.previous != nil && state.previous.method == http.MethodConnect)
 	} else {
 		request, err := http.ReadRequest(reader)
 		if err != nil {
 			return err
 		}
 		state.request = request
+		state.context = &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI)}
 	}
 	releaseParserBytes(r, flow, len(header))
 	state.header = nil
 	state.readingHeader = false
 	state.chunkState = httpChunkSize
+	if state.request != nil && p.onRequest != nil {
+		p.onRequest(state.context)
+	}
 
 	if state.request != nil {
 		switch {
@@ -228,6 +256,9 @@ func (p *httpMessageParser) parseHeader(r *Reassembler, flow *flowState, state *
 }
 
 func (p *httpMessageParser) messageHasNoBody(state *httpMessageState) bool {
+	if state.upgraded {
+		return true
+	}
 	if state.request != nil {
 		return state.request.Body == http.NoBody || len(state.request.TransferEncoding) == 0 && state.request.ContentLength <= 0
 	}
@@ -354,7 +385,7 @@ func (p *httpMessageParser) emit(events []*httpEvent, event *httpEvent) []*httpE
 
 func (p *httpMessageParser) finishCurrent(r *Reassembler, flow *flowState) *httpEvent {
 	state := p.current
-	event := &httpEvent{request: state.request, response: state.response, previous: state.previous, body: state.body, packets: state.packets}
+	event := &httpEvent{request: state.request, response: state.response, previous: state.previous, context: state.context, upgraded: state.upgraded, body: state.body, packets: state.packets}
 	releaseParserBytes(r, flow, len(state.body)+len(state.header)+len(state.chunkLine))
 	p.current = nil
 	return event
@@ -376,6 +407,9 @@ func (p *httpMessageParser) release(r *Reassembler, flow *flowState) {
 		return
 	}
 	releaseParserBytes(r, flow, len(p.current.header)+len(p.current.body)+len(p.current.chunkLine))
+	if r != nil {
+		r.releasePacketSet(flow, p.current.packets)
+	}
 	p.current = nil
 }
 
@@ -395,7 +429,10 @@ func releaseParserBytes(r *Reassembler, flow *flowState, count int) {
 func (e *httpEvent) message() (ApplicationMessage, *httpRequestContext) {
 	if e.request != nil {
 		request := e.request
-		context := &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI)}
+		context := e.context
+		if context == nil {
+			context = &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI)}
+		}
 		full := map[string]any{
 			"kind": "request", "method": request.Method, "target": request.RequestURI,
 			"http_version": request.Proto, "host": request.Host,
