@@ -1,0 +1,429 @@
+//go:build integration
+
+package clickhouse
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kubenetworks/kubecap/internal/traffic"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+func TestBatchRoundTripAndCoverage(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+	key := traffic.PacketKey{SessionID: "3fa7f7a2-82c1-4b50-a2f1-c1266ec08e3a", Generation: 1, Sequence: 1}
+	record := traffic.PacketRecord{Key: key, Metadata: traffic.SessionMetadata{SessionID: key.SessionID, Namespace: "shop"}, Timestamp: time.Now().UTC(), Summary: "TCP"}
+	packetsBefore := testutil.ToFloat64(acceptedRecords.WithLabelValues("packets"))
+	rawBefore := testutil.ToFloat64(acceptedRecords.WithLabelValues("packet_payloads"))
+	if err := store.WriteBatch(ctx, []traffic.PacketRecord{record}, []traffic.RawPacket{{Key: key, Timestamp: record.Timestamp, LinkType: 1, Data: []byte{1, 2}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteBatch(ctx, []traffic.PacketRecord{record}, []traffic.RawPacket{{Key: key, Timestamp: record.Timestamp, LinkType: 1, Data: []byte{1, 2}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.QueryPackets(ctx, PacketFilter{Namespace: "shop", Limit: 10})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %d, %v", len(got), err)
+	}
+	raw, err := store.ReadRawPacket(ctx, key)
+	if err != nil || len(raw.Data) != 2 {
+		t.Fatalf("raw=%v err=%v", raw, err)
+	}
+	if delta := testutil.ToFloat64(acceptedRecords.WithLabelValues("packets")) - packetsBefore; delta != 2 {
+		t.Fatalf("accepted packet metric delta = %v, want 2", delta)
+	}
+	if delta := testutil.ToFloat64(acceptedRecords.WithLabelValues("packet_payloads")) - rawBefore; delta != 2 {
+		t.Fatalf("accepted raw metric delta = %v, want 2", delta)
+	}
+}
+
+func TestProtocolMessageBatch(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	requestSequence := uint64(1)
+	status := uint16(201)
+	key := traffic.PacketKey{SessionID: "de8b4ed3-6d28-42b0-b3eb-cb7f59b82288", Generation: 3, Sequence: 8}
+	at := time.Now().UTC()
+	messages := []traffic.ProtocolMessage{
+		{
+			Key: key, Timestamp: at, FlowID: 77, MessageSequence: 1,
+			Protocol: "HTTP/1.1", Direction: "egress", Method: "POST", Target: "/v1/orders",
+			HTTPStatus: &status, Latency: 123456789 * time.Nanosecond,
+			DetailsJSON: `{"headers":{}}`, PacketSequences: []uint64{8, 9},
+		},
+		{
+			Key: key, Timestamp: at.Add(time.Millisecond), FlowID: 77, MessageSequence: 2,
+			Protocol: "DNS", Direction: "ingress", RequestMessageSequence: &requestSequence,
+			DNSQuery: "api.example.test", DNSType: "A", DNSResponseCode: "NOERROR",
+			Latency: 42 * time.Millisecond, DetailsJSON: `{"answers":[]}`,
+			PacketSequences: []uint64{10},
+		},
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := store.WriteBatch(ctx, nil, nil, messages); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := store.conn.Query(ctx, `SELECT messageTimestamp, sessionID, generation, sequence,
+		flowID, messageSequence, protocol, direction, requestMessageSequence, method, target,
+		httpStatus, dnsQuery, dnsType, dnsResponseCode, latencyNs, detailsJSON, packetSequences
+		FROM protocol_messages FINAL ORDER BY flowID, messageSequence`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []traffic.ProtocolMessage
+	for rows.Next() {
+		var message traffic.ProtocolMessage
+		var latencyNs uint64
+		if err := rows.Scan(&message.Timestamp, &message.Key.SessionID, &message.Key.Generation,
+			&message.Key.Sequence, &message.FlowID, &message.MessageSequence, &message.Protocol,
+			&message.Direction, &message.RequestMessageSequence, &message.Method, &message.Target,
+			&message.HTTPStatus, &message.DNSQuery, &message.DNSType, &message.DNSResponseCode,
+			&latencyNs, &message.DetailsJSON, &message.PacketSequences); err != nil {
+			t.Fatal(err)
+		}
+		message.Timestamp = message.Timestamp.UTC()
+		message.Latency = time.Duration(latencyNs)
+		got = append(got, message)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, messages) {
+		t.Fatalf("messages mismatch:\n got: %#v\nwant: %#v", got, messages)
+	}
+}
+
+func TestPacketFiltersAndCursor(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	sessionID := "79c7c2bc-a20b-4f54-9b68-64c1bc13b5eb"
+	generation := uint64(2)
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second).Add(800 * time.Nanosecond)
+	srcPort := uint16(12345)
+	dstPort := uint16(443)
+	tcpFlags := uint16(2)
+	records := make([]traffic.PacketRecord, 0, 10)
+	for sequence := uint64(1); sequence <= 4; sequence++ {
+		record := traffic.PacketRecord{
+			Key: traffic.PacketKey{SessionID: sessionID, Generation: generation, Sequence: sequence},
+			Metadata: traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop",
+				WorkloadKind: "Deployment", WorkloadName: "api", PodName: "api-0",
+				PodUID: "pod-uid", NodeName: "node-a"},
+			Timestamp: base.Add(time.Duration(sequence-1) * time.Second), LinkType: 1,
+			Direction: "egress", OriginalLength: 100, CapturedLength: 60, IPVersion: 4,
+			SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: &srcPort, DstPort: &dstPort,
+			TransportProtocol: "TCP", TCPFlags: &tcpFlags, Layers: []string{"Ethernet", "IPv4", "TCP"},
+			Summary: "TCP", DetailsJSON: `{"redacted":true}`,
+		}
+		if sequence == 4 {
+			record.SrcIP, record.DstIP = record.DstIP, record.SrcIP
+			record.SrcPort, record.DstPort = record.DstPort, record.SrcPort
+		}
+		records = append(records, record)
+	}
+	other := records[0]
+	other.Key.Generation = 3
+	records = append(records, other)
+	other = records[0]
+	other.Key.Sequence = 5
+	other.Metadata.Namespace = "other"
+	records = append(records, other)
+	other = records[0]
+	other.Key.Sequence = 6
+	other.TransportProtocol = "UDP"
+	records = append(records, other)
+	other = records[0]
+	other.Key.Sequence = 7
+	other.Metadata.PodName = "another-pod"
+	records = append(records, other)
+	other = records[0]
+	other.Key.Sequence = 8
+	other.Timestamp = base.Add(5 * time.Second)
+	records = append(records, other)
+	other = records[0]
+	other.Key.Sequence = 9
+	other.Timestamp = base.Add(4 * time.Second)
+	records = append(records, other)
+
+	if err := store.WriteBatch(ctx, records, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	filter := PacketFilter{
+		Namespace: "shop", SessionID: sessionID, Generation: &generation,
+		WorkloadKind: "Deployment", WorkloadName: "api", PodName: "api-0",
+		Protocol: "TCP", IP: "10.0.0.2", Port: &dstPort,
+		From: base, To: base.Add(4 * time.Second), Limit: 2,
+	}
+	first, err := store.QueryPackets(ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 2 || first[0].Key.Sequence != 1 || first[1].Key.Sequence != 2 {
+		t.Fatalf("first page = %#v", first)
+	}
+	if !reflect.DeepEqual(first[0], records[0]) {
+		t.Fatalf("round trip mismatch:\n got: %#v\nwant: %#v", first[0], records[0])
+	}
+	filter.Cursor = &PacketCursor{EventTime: first[1].Timestamp, SessionID: first[1].Key.SessionID,
+		Generation: first[1].Key.Generation, Sequence: first[1].Key.Sequence}
+	second, err := store.QueryPackets(ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 2 || second[0].Key.Sequence != 3 || second[1].Key.Sequence != 4 {
+		t.Fatalf("second page = %#v", second)
+	}
+
+	directionalBase := filter
+	directionalBase.Cursor = nil
+	directionalBase.Limit = 100
+	directional := []struct {
+		name string
+		edit func(*PacketFilter)
+	}{
+		{"source IP", func(f *PacketFilter) { f.SrcIP = "10.0.0.1" }},
+		{"destination IP", func(f *PacketFilter) { f.DstIP = "10.0.0.2" }},
+		{"source port", func(f *PacketFilter) { f.SrcPort = &srcPort }},
+		{"destination port", func(f *PacketFilter) { f.DstPort = &dstPort }},
+	}
+	for _, test := range directional {
+		t.Run(test.name, func(t *testing.T) {
+			directionalFilter := directionalBase
+			test.edit(&directionalFilter)
+			got, err := store.QueryPackets(ctx, directionalFilter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 3 {
+				t.Fatalf("got %d packets, want 3: %#v", len(got), got)
+			}
+			for _, packet := range got {
+				if packet.Key.Sequence == 4 || packet.Key.Sequence > 4 {
+					t.Fatalf("unexpected directional packet: %#v", packet.Key)
+				}
+			}
+		})
+	}
+
+	injected, err := store.QueryPackets(ctx, PacketFilter{Namespace: "shop' OR 1=1 --", Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(injected) != 0 {
+		t.Fatalf("unsafe namespace returned packets: %#v", injected)
+	}
+}
+
+func TestExportCoverageAndRawStream(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	sessionID := "43a73dc0-5e2b-45e6-a81e-e44a70c47404"
+	generation := uint64(7)
+	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second).Add(900 * time.Nanosecond)
+	metadata := func(gen, sequence uint64, at time.Time, original, captured uint32) traffic.PacketRecord {
+		return traffic.PacketRecord{
+			Key:       traffic.PacketKey{SessionID: sessionID, Generation: gen, Sequence: sequence},
+			Metadata:  traffic.SessionMetadata{SessionID: sessionID, Namespace: "shop"},
+			Timestamp: at, LinkType: 1, OriginalLength: original, CapturedLength: captured,
+		}
+	}
+	packets := []traffic.PacketRecord{
+		metadata(7, 1, base, 2, 2),
+		metadata(7, 2, base.Add(time.Second), 100, 100),
+		metadata(7, 3, base.Add(2*time.Second), 100, 60),
+		metadata(8, 1, base.Add(3*time.Second), 4, 4),
+	}
+	raw := []traffic.RawPacket{
+		{Key: packets[2].Key, Timestamp: packets[2].Timestamp, LinkType: 1, Data: []byte{3, 2}},
+		{Key: packets[0].Key, Timestamp: packets[0].Timestamp, LinkType: 1, Data: []byte{0, 1, 0xff}},
+		{Key: packets[3].Key, Timestamp: packets[3].Timestamp, LinkType: 113, Data: []byte{8, 8}},
+	}
+	otherSession := traffic.RawPacket{
+		Key:       traffic.PacketKey{SessionID: "4dc03730-6161-4816-b08a-91f5a3fae62a", Generation: 7, Sequence: 1},
+		Timestamp: base, LinkType: 1, Data: []byte{99},
+	}
+	raw = append(raw, otherSession)
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := store.WriteBatch(ctx, packets, raw, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	filter := PacketFilter{Namespace: "shop", SessionID: sessionID, Generation: &generation,
+		From: base, To: base.Add(4 * time.Second)}
+	coverage, err := store.ExportCoverage(ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.Total != 3 || coverage.Missing != 1 || !coverage.Truncated ||
+		!reflect.DeepEqual(coverage.LinkTypes, []uint16{1}) ||
+		!coverage.MinTime.Equal(base) || !coverage.MaxTime.Equal(base.Add(2*time.Second)) {
+		t.Fatalf("generation coverage = %#v", coverage)
+	}
+
+	allGenerations := filter
+	allGenerations.Generation = nil
+	coverage, err = store.ExportCoverage(ctx, allGenerations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.Total != 4 || coverage.Missing != 1 || !coverage.Truncated ||
+		!reflect.DeepEqual(coverage.LinkTypes, []uint16{1, 113}) ||
+		!coverage.MinTime.Equal(base) || !coverage.MaxTime.Equal(base.Add(3*time.Second)) {
+		t.Fatalf("all-generation coverage = %#v", coverage)
+	}
+
+	var streamed []traffic.RawPacket
+	if err := store.StreamRaw(ctx, filter, func(packet traffic.RawPacket) error {
+		streamed = append(streamed, packet)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(streamed) != 2 || streamed[0].Key.Sequence != 1 || streamed[1].Key.Sequence != 3 ||
+		!reflect.DeepEqual(streamed[0].Data, []byte{0, 1, 0xff}) || streamed[0].Timestamp.Location() != time.UTC {
+		t.Fatalf("raw stream = %#v", streamed)
+	}
+	streamed = nil
+	if err := store.StreamRaw(ctx, allGenerations, func(packet traffic.RawPacket) error {
+		streamed = append(streamed, packet)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(streamed) != 3 || streamed[0].Key.Generation != 7 || streamed[0].Key.Sequence != 1 ||
+		streamed[1].Key.Generation != 7 || streamed[1].Key.Sequence != 3 ||
+		streamed[2].Key.Generation != 8 || streamed[2].Key.Sequence != 1 {
+		t.Fatalf("all-generation raw stream = %#v", streamed)
+	}
+
+	wrongNamespace := filter
+	wrongNamespace.Namespace = "other"
+	streamed = nil
+	if err := store.StreamRaw(ctx, wrongNamespace, func(packet traffic.RawPacket) error {
+		streamed = append(streamed, packet)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(streamed) != 0 {
+		t.Fatalf("wrong namespace read raw packets: %#v", streamed)
+	}
+	coverage, err = store.ExportCoverage(ctx, wrongNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.Total != 0 || coverage.Missing != 0 || len(coverage.LinkTypes) != 0 {
+		t.Fatalf("wrong namespace coverage = %#v", coverage)
+	}
+
+	stop := errors.New("stop stream")
+	calls := 0
+	if err := store.StreamRaw(ctx, filter, func(traffic.RawPacket) error {
+		calls++
+		return stop
+	}); !errors.Is(err, stop) || calls != 1 {
+		t.Fatalf("callback error = %v, calls = %d", err, calls)
+	}
+	if _, err := store.ReadRawPacket(ctx, packets[1].Key); err == nil {
+		t.Fatal("missing raw packet returned no error")
+	}
+}
+
+func TestMigrateTTLAndOrderKeys(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	assertMigration := func(metadataHours, rawHours int) {
+		t.Helper()
+		tables := []struct {
+			name, orderKey string
+			ttlHours       int
+		}{
+			{"packets", "sessionID, generation, sequence", metadataHours},
+			{"packet_payloads", "sessionID, generation, sequence", rawHours},
+			{"protocol_messages", "sessionID, generation, flowID, messageSequence", metadataHours},
+		}
+		for _, table := range tables {
+			var createQuery, orderKey string
+			if err := store.conn.QueryRow(ctx, `SELECT create_table_query, sorting_key FROM system.tables
+				WHERE database = currentDatabase() AND name = ?`, table.name).Scan(&createQuery, &orderKey); err != nil {
+				t.Fatal(err)
+			}
+			normalized := strings.Join(strings.Fields(createQuery), " ")
+			normalized = strings.ReplaceAll(normalized,
+				fmt.Sprintf("toIntervalHour(%d)", table.ttlHours), fmt.Sprintf("INTERVAL %d HOUR", table.ttlHours))
+			for _, fragment := range []string{
+				"ENGINE = ReplacingMergeTree", "PARTITION BY eventDate",
+				fmt.Sprintf("TTL eventDate + INTERVAL %d HOUR", table.ttlHours),
+			} {
+				if !strings.Contains(normalized, fragment) {
+					t.Errorf("%s schema %q does not contain %q", table.name, normalized, fragment)
+				}
+			}
+			if orderKey != table.orderKey {
+				t.Errorf("%s order key = %q, want %q", table.name, orderKey, table.orderKey)
+			}
+		}
+	}
+	assertMigration(168, 24)
+	if err := store.Migrate(ctx, 72*time.Hour, 3*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	assertMigration(72, 3)
+}
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "clickhouse/clickhouse-server:25.8",
+			ExposedPorts: []string{"9000/tcp"},
+			Env:          map[string]string{"CLICKHOUSE_SKIP_USER_SETUP": "1"},
+			WaitingFor:   wait.ForListeningPort("9000/tcp").WithStartupTimeout(60 * time.Second),
+		},
+		Started: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	host, err := container.Host(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := container.MappedPort(ctx, "9000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(Config{Address: net.JoinHostPort(host, port.Port()), Database: "default", Username: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, 7*24*time.Hour, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
