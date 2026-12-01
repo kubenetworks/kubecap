@@ -66,6 +66,61 @@ func (w *recordingWriter) snapshot() []writtenBatch {
 	return append([]writtenBatch(nil), w.batches...)
 }
 
+type recordingIngestMetrics struct {
+	mu       sync.Mutex
+	received uint64
+	written  uint64
+	dropped  map[string]uint64
+	depth    int
+	maxDepth int
+}
+
+func (m *recordingIngestMetrics) IngestReceived(count uint64) {
+	m.mu.Lock()
+	m.received += count
+	m.mu.Unlock()
+}
+func (m *recordingIngestMetrics) IngestWritten(count uint64) {
+	m.mu.Lock()
+	m.written += count
+	m.mu.Unlock()
+}
+func (m *recordingIngestMetrics) IngestDropped(reason string, count uint64) {
+	m.mu.Lock()
+	if m.dropped == nil {
+		m.dropped = map[string]uint64{}
+	}
+	m.dropped[reason] += count
+	m.mu.Unlock()
+}
+func (m *recordingIngestMetrics) SetIngestQueueDepth(_ string, depth int) {
+	m.mu.Lock()
+	m.depth = depth
+	if depth > m.maxDepth {
+		m.maxDepth = depth
+	}
+	m.mu.Unlock()
+}
+
+func TestIngesterReportsIndependentCountersAndActualQueueDepth(t *testing.T) {
+	metrics := &recordingIngestMetrics{}
+	writer := &recordingWriter{}
+	i := NewIngester(writer, nil, Config{QueueSize: 2, BatchSize: 1, BatchInterval: timeMillisecond, Metrics: metrics})
+	input := make(chan capture.Packet, 2)
+	for sequence := uint64(1); sequence <= 2; sequence++ {
+		input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: sequence, LinkType: 1, Data: minimalEthernetFrame()}
+	}
+	close(input)
+	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
+		t.Fatal(err)
+	}
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.received != 2 || metrics.written != 2 || metrics.depth != 0 || metrics.maxDepth < 1 || metrics.maxDepth > 2 || len(metrics.dropped) != 0 {
+		t.Fatalf("ingestion metrics received=%d written=%d depth=%d max=%d drops=%v", metrics.received, metrics.written, metrics.depth, metrics.maxDepth, metrics.dropped)
+	}
+}
+
 func TestPublishAfterWrite(t *testing.T) {
 	h := NewHub(1)
 	packets, cancel := h.Subscribe("s", 1)
@@ -290,6 +345,28 @@ func TestContextCancellationReturnsWithOpenInput(t *testing.T) {
 	}
 }
 
+func TestCoordinatedCancellationAccountsBufferedAgentInput(t *testing.T) {
+	i := NewIngester(&recordingWriter{}, NewHub(1), Config{QueueSize: 5, BatchSize: 2, BatchInterval: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	input := make(chan capture.Packet, 100)
+	for sequence := uint64(1); sequence <= 100; sequence++ {
+		input <- capture.Packet{SessionID: "s", Generation: 9, Sequence: sequence, LinkType: 1, Data: minimalEthernetFrame()}
+	}
+	stats := NewSessionStats("s", 9)
+	var closeOnce sync.Once
+	err := i.RunSessionWithOptions(ctx, traffic.SessionMetadata{SessionID: "s"}, input, Options{Stats: stats, StoreRaw: true, CancelCapture: func() {
+		closeOnce.Do(func() { close(input) })
+	}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSession error=%v, want cancellation", err)
+	}
+	want := SessionStats{SessionID: "s", Generation: 9, Received: 100, Abandoned: 100, Dropped: 100}
+	if got := stats.Snapshot(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("coordinated cancellation stats=%#v, want %#v", got, want)
+	}
+}
+
 type contextBlockingWriter struct {
 	started chan struct{}
 	once    sync.Once
@@ -303,7 +380,9 @@ func (w *contextBlockingWriter) WriteBatch(ctx context.Context, _ []traffic.Pack
 
 func TestCancellationAccountsCurrentBatchAndAcceptedQueue(t *testing.T) {
 	w := &contextBlockingWriter{started: make(chan struct{})}
-	i := NewIngester(w, NewHub(1), Config{QueueSize: 5, BatchSize: 2, BatchInterval: time.Hour})
+	// All six inputs fit regardless of pump/consumer scheduling; the writer
+	// handshake still proves that the current batch is included in the loss.
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 6, BatchSize: 2, BatchInterval: time.Hour})
 	sessionStats := NewSessionStats("s", 7)
 	ctx, cancel := context.WithCancel(context.Background())
 	input := make(chan capture.Packet, 6)
@@ -341,7 +420,7 @@ func TestCancellationAccountsCurrentBatchAndAcceptedQueue(t *testing.T) {
 func TestWriterErrorAccountsCurrentBatchAndAcceptedQueue(t *testing.T) {
 	writeError := errors.New("write failed")
 	w := &recordingWriter{err: writeError, started: make(chan struct{}), release: make(chan struct{})}
-	i := NewIngester(w, NewHub(1), Config{QueueSize: 5, BatchSize: 2, BatchInterval: time.Hour})
+	i := NewIngester(w, NewHub(1), Config{QueueSize: 6, BatchSize: 2, BatchInterval: time.Hour})
 	sessionStats := NewSessionStats("s", 8)
 	input := make(chan capture.Packet, 6)
 	for sequence := uint64(1); sequence <= 6; sequence++ {

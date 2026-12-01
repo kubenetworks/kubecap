@@ -50,6 +50,23 @@ it('recovers packets after the last acknowledged sequence over authorized HTTP',
   expect(await screen.findByText('GET /live HTTP/1.1')).toBeInTheDocument();
 });
 
+it('renders the selected Session received, written and dropped counters', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listSessions: vi.fn().mockResolvedValue([{
+      metadata: { name: 'web-pod', namespace: 'shop' },
+      status: { sessionID: 's', generation: 7, phase: 'Running', captureMode: 'ebpf', received: 1200, written: 1198, dropped: 2 },
+    }]),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'valid-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-received')).toHaveTextContent('1200');
+  expect(screen.getByTestId('session-written')).toHaveTextContent('1198');
+  expect(screen.getByTestId('session-dropped')).toHaveTextContent('2');
+  expect(screen.getByTestId('session-generation')).toHaveTextContent('7');
+});
+
 it('authenticates a Token and loads the analyzer identity', async () => {
   const user = userEvent.setup();
   const client = makeClient();

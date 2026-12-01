@@ -182,14 +182,20 @@ func newManagerWithDependencies(reader ringReader, sessions sessionMap, tc tcBac
 }
 
 func readClockConverter() (ClockConverter, error) {
-	var monotonic, realtime unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &monotonic); err != nil {
-		return ClockConverter{}, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
+	read := func() (uint64, time.Time, error) {
+		var monotonic, realtime unix.Timespec
+		if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &monotonic); err != nil {
+			return 0, time.Time{}, fmt.Errorf("read CLOCK_MONOTONIC: %w", err)
+		}
+		if err := unix.ClockGettime(unix.CLOCK_REALTIME, &realtime); err != nil {
+			return 0, time.Time{}, fmt.Errorf("read CLOCK_REALTIME: %w", err)
+		}
+		return uint64(monotonic.Nano()), time.Unix(realtime.Unix()), nil
 	}
-	if err := unix.ClockGettime(unix.CLOCK_REALTIME, &realtime); err != nil {
-		return ClockConverter{}, fmt.Errorf("read CLOCK_REALTIME: %w", err)
+	if _, _, err := read(); err != nil {
+		return ClockConverter{}, err
 	}
-	return NewClockConverter(uint64(monotonic.Nano()), time.Unix(realtime.Unix())), nil
+	return newClockConverter(read), nil
 }
 
 // RunCapture registers a session before attaching its TC filters. Ordinary
@@ -507,9 +513,13 @@ func (m *Manager) dispatch(sample []byte) error {
 		direction = capture.DirectionEgress
 	}
 	data := append([]byte(nil), sample[ringDataOffset:ringDataOffset+int(captured)]...)
+	timestamp, err := m.clock.WallTime(binary.NativeEndian.Uint64(sample[24:32]))
+	if err != nil {
+		return fmt.Errorf("convert packet capture clock: %w", err)
+	}
 	packet := capture.Packet{
 		SessionID: subscriber.sessionID, Generation: generation, Sequence: subscriber.sequence.Add(1),
-		Timestamp: m.clock.WallTime(binary.NativeEndian.Uint64(sample[24:32])), LinkType: 1,
+		Timestamp: timestamp, LinkType: 1,
 		Direction: direction, OriginalLength: binary.NativeEndian.Uint32(sample[36:40]), Data: data,
 	}
 	subscriber.received.Add(1)

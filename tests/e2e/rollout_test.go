@@ -271,25 +271,57 @@ func TestClickHouseOutageReportsDropsAndRecovers(t *testing.T) {
 		_, _ = env.kubectl(context.Background(), nil, "-n", "shop", "set", "env", "deployment/traffic", "UDP_ONLY=0", "UDP_ONE_WAY=0", "UDP_TARGET=web.shop.svc:9091", "RATE=20")
 		_, _ = env.kubectl(context.Background(), nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=1")
 	})
+	preOutage := env.RunningSession(t, "shop", uid)
 	env.Kubectl(t, nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=0")
 	env.Kubectl(t, nil, "-n", "kubecap", "wait", "--for=delete", "pod/kubecap-clickhouse-0", "--timeout=120s")
 	var session kubecapv1.CaptureSession
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		session = env.Session(t, "shop", uid)
-		if session.Status.Dropped > 0 {
+		if session.Status.Dropped > preOutage.Status.Dropped {
 			break
 		}
 		time.Sleep(2 * time.Second)
 	}
-	if session.Status.Dropped == 0 {
-		t.Fatalf("ClickHouse outage produced no reported drops: received=%d written=%d dropped=%d", session.Status.Received, session.Status.Written, session.Status.Dropped)
+	if session.Status.Dropped <= preOutage.Status.Dropped {
+		t.Fatalf("ClickHouse outage produced no new drop delta: preOutage=%d received=%d written=%d dropped=%d", preOutage.Status.Dropped, session.Status.Received, session.Status.Written, session.Status.Dropped)
 	}
+	duringOutage := session
 	env.Kubectl(t, nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=1")
 	env.Kubectl(t, nil, "-n", "kubecap", "rollout", "status", "statefulset/kubecap-clickhouse", "--timeout=300s")
 	env.Kubectl(t, nil, "-n", "kubecap", "rollout", "status", "deployment/kubecap-server", "--timeout=300s")
 	client := env.Login(t, "viewpayload", env.baseURL)
-	env.WaitForAPIDrops(t, client, session.Status.SessionID, session.Status.Dropped)
+	deadline = time.Now().Add(2 * time.Minute)
+	var recovered kubecapv1.CaptureSession
+	var visible []packetDTO
+	for time.Now().Before(deadline) {
+		session = env.Session(t, "shop", uid)
+		if session.Status.Phase == "Running" && session.Status.Written > duringOutage.Status.Written {
+			recovered = session
+			visible = client.PacketQueryAllowUnavailable(t, session.Status.SessionID, "UDP", session.Status.Generation)
+			if len(visible) > 0 {
+				break
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	snapshots := []counterSnapshot{
+		{SessionID: preOutage.Status.SessionID, Received: preOutage.Status.Received, Written: preOutage.Status.Written, Dropped: preOutage.Status.Dropped},
+		{SessionID: duringOutage.Status.SessionID, Received: duringOutage.Status.Received, Written: duringOutage.Status.Written, Dropped: duringOutage.Status.Dropped},
+		{SessionID: recovered.Status.SessionID, Received: recovered.Status.Received, Written: recovered.Status.Written, Dropped: recovered.Status.Dropped},
+	}
+	if err := validateOutageRecovery(snapshots[0:1], snapshots[1:2], snapshots[2:3], visibleSessionCount(visible)); err != nil {
+		t.Fatalf("ClickHouse recovery evidence failed: %v", err)
+	}
+	env.WaitForAPIDrops(t, client, recovered.Status.SessionID, recovered.Status.Dropped)
+	t.Logf("ClickHouse outage drop delta=%d; post-recovery Written delta=%d; query-visible packets=%d generation=%d", recovered.Status.Dropped-preOutage.Status.Dropped, recovered.Status.Written-duringOutage.Status.Written, len(visible), recovered.Status.Generation)
+}
+
+func visibleSessionCount(packets []packetDTO) int {
+	if len(packets) > 0 {
+		return 1
+	}
+	return 0
 }
 
 func TestPCAPExportOpensWithTcpdump(t *testing.T) {

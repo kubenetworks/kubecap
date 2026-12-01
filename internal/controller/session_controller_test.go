@@ -622,8 +622,9 @@ func TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors(t *tes
 		return errors.New("engine exploded")
 	})
 	port := startControllerAgent(t, pki, agentrpc.AgentURI, engine)
+	metrics := &recordingAgentMetrics{}
 	client, err := NewAgentClient(AgentClientConfig{
-		CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port,
+		CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port, Metrics: metrics,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -667,6 +668,34 @@ func TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors(t *tes
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for stream error")
 	}
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.packets != 1 || metrics.mode != string(capture.ModeLibpcap) || !reflect.DeepEqual(metrics.dropped, map[string]uint64{"rate": 1, "ring_buffer": 2, "queue": 3}) {
+		t.Fatalf("independent Agent metrics packets=%d mode=%q dropped=%v", metrics.packets, metrics.mode, metrics.dropped)
+	}
+}
+
+type recordingAgentMetrics struct {
+	mu      sync.Mutex
+	packets uint64
+	mode    string
+	dropped map[string]uint64
+}
+
+func (m *recordingAgentMetrics) AgentPackets(mode string, count uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.packets += count
+	m.mode = mode
+}
+
+func (m *recordingAgentMetrics) AgentDropped(reason string, count uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dropped == nil {
+		m.dropped = map[string]uint64{}
+	}
+	m.dropped[reason] += count
 }
 
 func TestAgentClientRejectsMismatchedSessionAndGeneration(t *testing.T) {
@@ -756,6 +785,26 @@ func TestAgentClientRejectsWrongAgentURIAndSnapLenOverflow(t *testing.T) {
 	}
 }
 
+func TestAgentPumpDoesNotCountPacketDiscardedOnCancellation(t *testing.T) {
+	connection, err := grpc.NewClient("passthrough:///unused", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request := validAgentRequest()
+	stream := &terminalCaptureStream{events: []*agentv1.CaptureEvent{{Payload: &agentv1.CaptureEvent_Batch{Batch: &agentv1.PacketBatch{Packets: []*agentv1.PacketEvent{{
+		SessionId: request.SessionID, Generation: request.Generation, Sequence: 1, LinkType: 1,
+	}}}}}}}
+	metrics := &recordingAgentMetrics{}
+	pumpAgentStream(ctx, func() {}, connection, stream, request, make(chan capture.Packet), make(chan capture.Stats, 1), make(chan error, 1), metrics)
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.packets != 0 {
+		t.Fatalf("Agent metric counted %d packets discarded during cancellation", metrics.packets)
+	}
+}
+
 func TestAgentPumpPreservesTerminalRPCErrorDuringCancellation(t *testing.T) {
 	connection, err := grpc.NewClient("passthrough:///unused", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -767,7 +816,7 @@ func TestAgentPumpPreservesTerminalRPCErrorDuringCancellation(t *testing.T) {
 	stats := make(chan capture.Stats, 1)
 	errs := make(chan error, 1)
 	terminal := status.Error(codes.Internal, "real terminal stream failure")
-	go pumpAgentStream(ctx, func() {}, connection, &terminalCaptureStream{err: terminal}, validAgentRequest(), packets, stats, errs)
+	go pumpAgentStream(ctx, func() {}, connection, &terminalCaptureStream{err: terminal}, validAgentRequest(), packets, stats, errs, nil)
 	select {
 	case err := <-errs:
 		if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "real terminal stream failure") {
@@ -779,16 +828,24 @@ func TestAgentPumpPreservesTerminalRPCErrorDuringCancellation(t *testing.T) {
 }
 
 type terminalCaptureStream struct {
-	err error
+	events []*agentv1.CaptureEvent
+	err    error
 }
 
-func (s *terminalCaptureStream) Recv() (*agentv1.CaptureEvent, error) { return nil, s.err }
-func (s *terminalCaptureStream) Header() (metadata.MD, error)         { return nil, nil }
-func (s *terminalCaptureStream) Trailer() metadata.MD                 { return nil }
-func (s *terminalCaptureStream) CloseSend() error                     { return nil }
-func (s *terminalCaptureStream) Context() context.Context             { return context.Background() }
-func (s *terminalCaptureStream) SendMsg(any) error                    { return nil }
-func (s *terminalCaptureStream) RecvMsg(any) error                    { return s.err }
+func (s *terminalCaptureStream) Recv() (*agentv1.CaptureEvent, error) {
+	if len(s.events) != 0 {
+		event := s.events[0]
+		s.events = s.events[1:]
+		return event, nil
+	}
+	return nil, s.err
+}
+func (s *terminalCaptureStream) Header() (metadata.MD, error) { return nil, nil }
+func (s *terminalCaptureStream) Trailer() metadata.MD         { return nil }
+func (s *terminalCaptureStream) CloseSend() error             { return nil }
+func (s *terminalCaptureStream) Context() context.Context     { return context.Background() }
+func (s *terminalCaptureStream) SendMsg(any) error            { return nil }
+func (s *terminalCaptureStream) RecvMsg(any) error            { return s.err }
 
 type agentEngineFunc func(context.Context, capture.Request, chan<- capture.Event) error
 

@@ -24,6 +24,8 @@ type Metrics struct {
 	packetsReceived    *prometheus.CounterVec
 	packetsWritten     prometheus.Counter
 	packetsDropped     *prometheus.CounterVec
+	ingestReceived     prometheus.Counter
+	ingestDropped      *prometheus.CounterVec
 	queueDepth         *prometheus.GaugeVec
 	clickHouseBatch    prometheus.Histogram
 	clickHouseLatency  prometheus.Histogram
@@ -43,7 +45,7 @@ func NewMetrics(registerer prometheus.Registerer) *Metrics {
 		registerer = prometheus.NewRegistry()
 	}
 	factory := promauto.With(registerer)
-	return &Metrics{
+	metrics := &Metrics{
 		activeCaptures: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "kubecap", Name: "active_captures", Help: "Active captures by workload kind and capture mode.",
 		}, []string{"kind", "mode"}),
@@ -55,6 +57,12 @@ func NewMetrics(registerer prometheus.Registerer) *Metrics {
 		}),
 		packetsDropped: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "kubecap", Name: "packets_dropped_total", Help: "Packets dropped by loss category.",
+		}, []string{"reason"}),
+		ingestReceived: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: "kubecap", Name: "ingest_received_total", Help: "Packets independently observed entering ingestion.",
+		}),
+		ingestDropped: factory.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "kubecap", Name: "ingest_dropped_total", Help: "Packets dropped within ingestion by loss category.",
 		}, []string{"reason"}),
 		queueDepth: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "kubecap", Name: "ingest_queue_depth", Help: "Current ingestion queue depth by Session UUID.",
@@ -93,6 +101,11 @@ func NewMetrics(registerer prometheus.Registerer) *Metrics {
 			Namespace: "kubecap", Name: "sar_denials_total", Help: "Denied or failed SubjectAccessReviews.",
 		}),
 	}
+	metrics.packetsReceived.WithLabelValues("ebpf")
+	for _, reason := range []string{"rate", "ring_buffer", "queue"} {
+		metrics.packetsDropped.WithLabelValues(reason)
+	}
+	return metrics
 }
 
 func (m *Metrics) SetActiveCaptures(kind, mode string, value float64) {
@@ -103,10 +116,30 @@ func (m *Metrics) PacketsReceived(mode string, count float64) {
 	m.packetsReceived.WithLabelValues(oneOf(mode, "other", "ebpf", "libpcap", "auto")).Add(count)
 }
 
+func (m *Metrics) AgentPackets(mode string, count uint64) {
+	m.PacketsReceived(mode, float64(count))
+}
+
+func (m *Metrics) AgentDropped(reason string, count uint64) {
+	m.PacketsDropped(reason, float64(count))
+}
+
 func (m *Metrics) PacketsWritten(count float64) { m.packetsWritten.Add(count) }
+
+func (m *Metrics) IngestReceived(count uint64) { m.ingestReceived.Add(float64(count)) }
+
+func (m *Metrics) IngestWritten(count uint64) { m.PacketsWritten(float64(count)) }
 
 func (m *Metrics) PacketsDropped(reason string, count float64) {
 	m.packetsDropped.WithLabelValues(oneOf(reason, "other", "rate", "ring_buffer", "queue", "write", "abandoned")).Add(count)
+}
+
+func (m *Metrics) IngestDropped(reason string, count uint64) {
+	m.ingestDropped.WithLabelValues(oneOf(reason, "other", "queue", "write", "abandoned")).Add(float64(count))
+}
+
+func (m *Metrics) SetIngestQueueDepth(session string, depth int) {
+	m.SetQueueDepth(session, float64(depth))
 }
 
 func (m *Metrics) SetQueueDepth(session string, depth float64) {

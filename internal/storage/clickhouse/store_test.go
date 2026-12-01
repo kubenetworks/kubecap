@@ -11,6 +11,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/kubenetworks/kubecap/internal/traffic"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestRetryWriteRetriesTransientWithBoundedBackoff(t *testing.T) {
@@ -63,6 +65,57 @@ func TestRetryWriteDoesNotRetryPermanentOrCancelledErrors(t *testing.T) {
 	}, []time.Duration{time.Hour})
 	if !errors.Is(err, context.Canceled) || attempts != 1 {
 		t.Fatalf("cancelled retry error = %v, attempts = %d", err, attempts)
+	}
+}
+
+func TestRegisteredStorageMetricsExposeZeroBaseline(t *testing.T) {
+	registry := prometheus.NewPedanticRegistry()
+	if err := RegisterMetrics(registry); err != nil {
+		t.Fatal(err)
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"kubecap_clickhouse_accepted_records_total", "kubecap_clickhouse_write_calls_total", "kubecap_clickhouse_write_attempts_total"} {
+		found := false
+		for _, family := range families {
+			if family.GetName() == name && len(family.Metric) > 0 {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("zero-valued metric %s is absent before writes", name)
+		}
+	}
+}
+
+func TestWritePartRecordsEveryRealAttemptAndRetry(t *testing.T) {
+	oldBackoff := writeRetryBackoff
+	writeRetryBackoff = [...]time.Duration{0, 0, 0, 0}
+	defer func() { writeRetryBackoff = oldBackoff }()
+	callsBefore := testutil.ToFloat64(writeCalls.WithLabelValues("packets"))
+	attemptsBefore := testutil.ToFloat64(writeAttempts.WithLabelValues("packets", "success"))
+	failuresBefore := testutil.ToFloat64(writeAttempts.WithLabelValues("packets", "failure"))
+	store := &Store{}
+	attempt := 0
+	if err := store.writePart(context.Background(), "packets", 2, func() error {
+		attempt++
+		if attempt < 3 {
+			return io.EOF
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(writeCalls.WithLabelValues("packets")) - callsBefore; got != 1 {
+		t.Fatalf("write calls delta=%f, want 1", got)
+	}
+	if got := testutil.ToFloat64(writeAttempts.WithLabelValues("packets", "success")) - attemptsBefore; got != 1 {
+		t.Fatalf("successful attempts delta=%f, want 1", got)
+	}
+	if got := testutil.ToFloat64(writeAttempts.WithLabelValues("packets", "failure")) - failuresBefore; got != 2 {
+		t.Fatalf("failed attempts delta=%f, want 2 real retries", got)
 	}
 }
 

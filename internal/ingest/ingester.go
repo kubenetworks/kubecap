@@ -24,9 +24,17 @@ type BatchWriter interface {
 	WriteBatch(context.Context, []traffic.PacketRecord, []traffic.RawPacket, []traffic.ProtocolMessage) error
 }
 
+type Metrics interface {
+	IngestReceived(count uint64)
+	IngestWritten(count uint64)
+	IngestDropped(reason string, count uint64)
+	SetIngestQueueDepth(session string, depth int)
+}
+
 type Config struct {
 	QueueSize, BatchSize int
 	BatchInterval        time.Duration
+	Metrics              Metrics
 }
 
 // Options controls one capture incarnation. Stats remains caller-owned; StoreRaw
@@ -34,6 +42,9 @@ type Config struct {
 type Options struct {
 	StoreRaw bool
 	Stats    *SessionStatsHandle
+	// CancelCapture stops the producer and closes input before coordinated
+	// cancellation drains packets already buffered by the Agent stream.
+	CancelCapture context.CancelFunc
 }
 
 type Stats struct {
@@ -114,24 +125,28 @@ func (i *Ingester) Stats() Stats {
 }
 
 func (i *Ingester) RunSession(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet) error {
-	return i.runSession(ctx, meta, input, nil, true)
+	return i.runSession(ctx, meta, input, nil, true, nil)
 }
 
 // RunSessionWithStats retains raw storage for compatibility while attributing
 // counters to the caller-owned capture incarnation.
 func (i *Ingester) RunSessionWithStats(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
-	return i.runSession(ctx, meta, input, stats, true)
+	return i.runSession(ctx, meta, input, stats, true, nil)
 }
 
 // RunSessionWithOptions applies per-incarnation persistence options. Callers
 // migrating from RunSession must explicitly set StoreRaw to retain raw bytes.
 func (i *Ingester) RunSessionWithOptions(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, options Options) error {
-	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw)
+	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw, options.CancelCapture)
 }
 
-func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool) error {
+func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc) error {
 	ctx, cancel := context.WithCancel(parent)
 	queue := make(chan capture.Packet, i.config.QueueSize)
+	if i.config.Metrics != nil {
+		i.config.Metrics.SetIngestQueueDepth(meta.SessionID, 0)
+		defer i.config.Metrics.SetIngestQueueDepth(meta.SessionID, 0)
+	}
 	pumpDone := make(chan struct{})
 	go func() {
 		defer close(pumpDone)
@@ -139,12 +154,22 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 		for {
 			select {
 			case <-ctx.Done():
+				if cancelCapture == nil {
+					return
+				}
+				cancelled := parent.Err() != nil
+				for range input {
+					i.recordInputLoss(stats, cancelled)
+				}
 				return
 			case packet, ok := <-input:
 				if !ok {
 					return
 				}
 				i.received.Add(1)
+				if i.config.Metrics != nil {
+					i.config.Metrics.IngestReceived(1)
+				}
 				if stats != nil {
 					stats.received.Add(1)
 				}
@@ -153,23 +178,35 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 				default:
 					i.recordQueueDrop(stats)
 				}
+				if i.config.Metrics != nil {
+					i.config.Metrics.SetIngestQueueDepth(meta.SessionID, len(queue))
+				}
 			}
 		}
 	}()
 
 	pending, err := i.consumeBatches(ctx, meta, queue, stats, storeRaw)
 	cancelled := parent.Err() != nil
+	if cancelCapture != nil {
+		cancelCapture()
+	}
 	cancel()
 	<-pumpDone
 	if err != nil {
 		loss := uint64(pending + len(queue))
 		if cancelled {
 			i.abandoned.Add(loss)
+			if i.config.Metrics != nil {
+				i.config.Metrics.IngestDropped("abandoned", loss)
+			}
 			if stats != nil {
 				stats.abandoned.Add(loss)
 			}
 		} else {
 			i.writeDropped.Add(loss)
+			if i.config.Metrics != nil {
+				i.config.Metrics.IngestDropped("write", loss)
+			}
 			if stats != nil {
 				stats.writeDropped.Add(loss)
 			}
@@ -178,8 +215,37 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 	return err
 }
 
+func (i *Ingester) recordInputLoss(stats *SessionStatsHandle, cancelled bool) {
+	i.received.Add(1)
+	if i.config.Metrics != nil {
+		i.config.Metrics.IngestReceived(1)
+	}
+	if stats != nil {
+		stats.received.Add(1)
+	}
+	reason := "write"
+	if cancelled {
+		reason = "abandoned"
+		i.abandoned.Add(1)
+		if stats != nil {
+			stats.abandoned.Add(1)
+		}
+	} else {
+		i.writeDropped.Add(1)
+		if stats != nil {
+			stats.writeDropped.Add(1)
+		}
+	}
+	if i.config.Metrics != nil {
+		i.config.Metrics.IngestDropped(reason, 1)
+	}
+}
+
 func (i *Ingester) recordQueueDrop(stats *SessionStatsHandle) {
 	i.queueDropped.Add(1)
+	if i.config.Metrics != nil {
+		i.config.Metrics.IngestDropped("queue", 1)
+	}
 	if stats != nil {
 		stats.queueDropped.Add(1)
 	}
@@ -212,6 +278,9 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 		}
 		count := uint64(len(packets))
 		i.persisted.Add(count)
+		if i.config.Metrics != nil {
+			i.config.Metrics.IngestWritten(count)
+		}
 		if stats != nil {
 			stats.persisted.Add(count)
 		}
@@ -240,6 +309,9 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 					return len(packets), err
 				}
 				return 0, nil
+			}
+			if i.config.Metrics != nil {
+				i.config.Metrics.SetIngestQueueDepth(meta.SessionID, len(queue))
 			}
 			record := protocol.DecodePacket(packet, meta)
 			applicationMessages := processor.parse(record)

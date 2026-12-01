@@ -19,6 +19,8 @@ func TestMetricsCoverPlatformSignalsWithoutSensitiveLabels(t *testing.T) {
 	metrics.PacketsReceived("ebpf", 10)
 	metrics.PacketsWritten(9)
 	metrics.PacketsDropped("queue", 1)
+	metrics.IngestReceived(10)
+	metrics.IngestDropped("write", 1)
 	metrics.SetQueueDepth("session-a", 4)
 	metrics.ObserveClickHouseBatch(20, 150*time.Millisecond)
 	metrics.AgentReconnect("stream-error")
@@ -40,7 +42,7 @@ func TestMetricsCoverPlatformSignalsWithoutSensitiveLabels(t *testing.T) {
 	body := rr.Body.String()
 	for _, name := range []string{
 		"kubecap_active_captures", "kubecap_packets_received_total", "kubecap_packets_written_total",
-		"kubecap_packets_dropped_total", "kubecap_ingest_queue_depth", "kubecap_clickhouse_batch_size",
+		"kubecap_packets_dropped_total", "kubecap_ingest_received_total", "kubecap_ingest_dropped_total", "kubecap_ingest_queue_depth", "kubecap_clickhouse_batch_size",
 		"kubecap_clickhouse_write_latency_seconds", "kubecap_agent_reconnects_total", "kubecap_agent_fallback_total",
 		"kubecap_tcpdump_exits_total", "kubecap_reassembly_memory_bytes", "kubecap_reassembly_limits_total",
 		"kubecap_websocket_client_queue", "kubecap_websocket_gaps_total", "kubecap_tokenreview_denials_total",
@@ -52,6 +54,26 @@ func TestMetricsCoverPlatformSignalsWithoutSensitiveLabels(t *testing.T) {
 	}
 	if strings.Contains(body, "raw-payload-secret") || strings.Contains(body, "Bearer ") || strings.Contains(body, "token=") {
 		t.Fatalf("sensitive metric label exposed: %s", body)
+	}
+}
+
+func TestMetricsExposeZeroValuedAgentCountersBeforeTraffic(t *testing.T) {
+	registry := prometheus.NewPedanticRegistry()
+	NewMetrics(registry)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"kubecap_packets_received_total", "kubecap_packets_dropped_total"} {
+		found := false
+		for _, family := range families {
+			if family.GetName() == name && len(family.Metric) > 0 {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("zero-valued metric %s is absent before traffic", name)
+		}
 	}
 }
 

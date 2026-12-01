@@ -37,14 +37,21 @@ type AgentClient interface {
 	Capture(context.Context, string, capture.Request) (AgentStream, error)
 }
 
+type AgentStreamMetrics interface {
+	AgentPackets(mode string, count uint64)
+	AgentDropped(reason string, count uint64)
+}
+
 type AgentClientConfig struct {
 	CAPath, CertPath, KeyPath string
 	Port                      int
+	Metrics                   AgentStreamMetrics
 }
 
 type grpcAgentClient struct {
 	tlsConfig *tls.Config
 	port      int
+	metrics   AgentStreamMetrics
 }
 
 func NewAgentClient(config AgentClientConfig) (AgentClient, error) {
@@ -101,7 +108,7 @@ func NewAgentClient(config AgentClientConfig) (AgentClient, error) {
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid Agent port %d", port)
 	}
-	return &grpcAgentClient{tlsConfig: tlsConfig, port: port}, nil
+	return &grpcAgentClient{tlsConfig: tlsConfig, port: port, metrics: config.Metrics}, nil
 }
 
 func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request capture.Request) (AgentStream, error) {
@@ -145,7 +152,7 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 	packets := make(chan capture.Packet, 256)
 	stats := make(chan capture.Stats, 16)
 	errorsChannel := make(chan error, 1)
-	go pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel)
+	go pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel, c.metrics)
 	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel}, nil
 }
 
@@ -153,8 +160,11 @@ func pumpAgentStream(
 	ctx context.Context, cancel context.CancelFunc, connection *grpc.ClientConn,
 	stream grpc.ServerStreamingClient[agentv1.CaptureEvent], request capture.Request,
 	packets chan<- capture.Packet, stats chan<- capture.Stats, errorsChannel chan<- error,
+	metrics AgentStreamMetrics,
 ) {
 	var terminalErr error
+	var previousStats capture.Stats
+	havePreviousStats := false
 	defer func() {
 		cancel()
 		closeErr := connection.Close()
@@ -219,6 +229,9 @@ func pumpAgentStream(
 				}
 				select {
 				case packets <- packet:
+					if metrics != nil {
+						metrics.AgentPackets(string(request.Mode), 1)
+					}
 				case <-ctx.Done():
 					terminalErr = ctx.Err()
 					return
@@ -234,6 +247,21 @@ func pumpAgentStream(
 				RateDropped: payload.Stats.RateDropped, RingBufferDropped: payload.Stats.RingBufferDropped,
 				QueueDropped: payload.Stats.QueueDropped,
 			}
+			if metrics != nil {
+				previous := capture.Stats{}
+				if havePreviousStats {
+					previous = previousStats
+				}
+				for reason, delta := range map[string]uint64{
+					"rate":        counterDelta(previous.RateDropped, converted.RateDropped),
+					"ring_buffer": counterDelta(previous.RingBufferDropped, converted.RingBufferDropped),
+					"queue":       counterDelta(previous.QueueDropped, converted.QueueDropped),
+				} {
+					metrics.AgentDropped(reason, delta)
+				}
+			}
+			previousStats = converted
+			havePreviousStats = true
 			select {
 			case stats <- converted:
 			case <-ctx.Done():
@@ -245,6 +273,13 @@ func pumpAgentStream(
 			return
 		}
 	}
+}
+
+func counterDelta(previous, current uint64) uint64 {
+	if current < previous {
+		return 0
+	}
+	return current - previous
 }
 
 func requestToProto(request capture.Request) *agentv1.CaptureRequest {

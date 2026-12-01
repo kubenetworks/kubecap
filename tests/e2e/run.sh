@@ -27,9 +27,13 @@ elif [[ $# -ne 0 ]]; then
   exit 2
 fi
 
-for tool in go docker kind kubectl helm openssl curl; do
+for tool in go docker kind kubectl helm openssl curl tcpdump; do
   command -v "$tool" >/dev/null || { printf 'missing required tool: %s\n' "$tool" >&2; exit 1; }
 done
+if [[ $PERFORMANCE == 1 ]]; then
+  command -v node >/dev/null || { printf 'missing required tool for UI evidence: node\n' >&2; exit 1; }
+  PLAYWRIGHT_MODULE="$ROOT/web/node_modules/playwright/index.mjs" node --input-type=module -e 'const { chromium } = await import(process.env.PLAYWRIGHT_MODULE); const browser = await chromium.launch({headless: true}); await browser.close();' || { printf 'Playwright Chromium is required: run npm --prefix web ci && npx --prefix web playwright install chromium\n' >&2; exit 1; }
+fi
 docker info >/dev/null
 
 collect_diagnostics() {
@@ -181,13 +185,27 @@ func generateTCP(payload []byte) {
 
 func generateUDP(payload []byte, rate int) {
 	ticker := time.NewTicker(time.Second / time.Duration(rate)); defer ticker.Stop()
+	oneWay := env("UDP_ONE_WAY", "0") == "1"
+	var persistent net.Conn
+	defer func() { if persistent != nil { _ = persistent.Close() } }()
 	for range ticker.C {
+		if oneWay && persistent != nil {
+			_, err := persistent.Write(payload)
+			operation(err)
+			if err != nil { _ = persistent.Close(); persistent = nil }
+			continue
+		}
 		conn, err := net.DialTimeout("udp", env("UDP_TARGET", "web.shop.svc:9091"), 3*time.Second)
 		if err == nil {
-			_ = conn.SetDeadline(time.Now().Add(3*time.Second))
-			_, err = conn.Write(payload)
-			if err == nil && env("UDP_ONE_WAY", "0") != "1" { _, err = conn.Read(make([]byte, 65535)) }
-			_ = conn.Close()
+			if oneWay {
+				persistent = conn
+				_, err = persistent.Write(payload)
+			} else {
+				_ = conn.SetDeadline(time.Now().Add(3*time.Second))
+				_, err = conn.Write(payload)
+				if err == nil { _, err = conn.Read(make([]byte, 65535)) }
+				_ = conn.Close()
+			}
 		}
 		operation(err)
 	}
@@ -251,26 +269,59 @@ func generate() {
 	}
 }
 
+type latencyExample struct {
+	SessionID string `json:"sessionID"`
+	CaptureTimestamp time.Time `json:"captureTimestamp"`
+	ReceiptTimestamp time.Time `json:"receiptTimestamp"`
+	LatencyNs int64 `json:"latencyNs"`
+}
+
+type liveSessionResult struct {
+	Samples int `json:"samples"`
+	FutureDated uint64 `json:"futureDated"`
+	MinNs int64 `json:"minNs"`
+	MaxNs int64 `json:"maxNs"`
+	FirstSample time.Time `json:"firstSample"`
+	LastSample time.Time `json:"lastSample"`
+}
+
 type liveResult struct {
-	ClockDomain     string  `json:"clockDomain"`
-	Sessions        int     `json:"sessions"`
-	Samples         int     `json:"samples"`
-	Negative        uint64  `json:"negative"`
-	MinNs           int64   `json:"minNs"`
-	P95Ns           int64   `json:"p95Ns"`
-	MaxNs           int64   `json:"maxNs"`
+	ClockDomain string `json:"clockDomain"`
+	Sessions int `json:"sessions"`
+	Samples int `json:"samples"`
+	FutureDated uint64 `json:"futureDated"`
+	MinNs int64 `json:"minNs"`
+	P95Ns int64 `json:"p95Ns"`
+	MaxNs int64 `json:"maxNs"`
 	MeanPacketBytes float64 `json:"meanPacketBytes"`
-	ReadErrors      uint64  `json:"readErrors"`
+	ReadErrors uint64 `json:"readErrors"`
+	CollectionStart time.Time `json:"collectionStart"`
+	CollectionEnd time.Time `json:"collectionEnd"`
+	CollectionDurationNs int64 `json:"collectionDurationNs"`
+	PerSession map[string]liveSessionResult `json:"perSession"`
+	FutureDatedExamples []latencyExample `json:"futureDatedExamples,omitempty"`
 }
 
 type liveCollector struct {
-	mu         sync.Mutex
-	latencies  []time.Duration
+	mu sync.Mutex
+	latencies []time.Duration
 	totalBytes uint64
-	negative   uint64
+	futureDated uint64
 	readErrors uint64
-	minimum    time.Duration
-	maximum    time.Duration
+	minimum time.Duration
+	maximum time.Duration
+	start time.Time
+	end time.Time
+	duration time.Duration
+	started chan struct{}
+	perSession map[string]*liveSessionResult
+	examples []latencyExample
+}
+
+func newLiveCollector(sessions []string, duration time.Duration) *liveCollector {
+	collector := &liveCollector{duration: duration, started: make(chan struct{}), perSession: map[string]*liveSessionResult{}}
+	for _, session := range sessions { collector.perSession[session] = &liveSessionResult{} }
+	return collector
 }
 
 func durationSetting(key, fallback string) time.Duration {
@@ -279,12 +330,35 @@ func durationSetting(key, fallback string) time.Duration {
 	return value
 }
 
-func (c *liveCollector) add(latency time.Duration, length uint32) {
+func (c *liveCollector) startCollection() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.start.IsZero() { return false }
+	c.start = time.Now()
+	c.end = c.start.Add(c.duration)
+	close(c.started)
+	return true
+}
+
+func (c *liveCollector) add(session string, captureTime, received time.Time, length uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.start.IsZero() || received.Before(c.start) || received.After(c.end) { return }
+	latency := received.Sub(captureTime)
+	coverage := c.perSession[session]
+	if coverage == nil { return }
+	if coverage.Samples == 0 || latency.Nanoseconds() < coverage.MinNs { coverage.MinNs = latency.Nanoseconds() }
+	if coverage.Samples == 0 || latency.Nanoseconds() > coverage.MaxNs { coverage.MaxNs = latency.Nanoseconds() }
+	if coverage.Samples == 0 { coverage.FirstSample = received }
+	coverage.LastSample = received
+	coverage.Samples++
 	if len(c.latencies) == 0 || latency < c.minimum { c.minimum = latency }
 	if len(c.latencies) == 0 || latency > c.maximum { c.maximum = latency }
-	if latency < 0 { c.negative++ }
+	if latency < 0 {
+		c.futureDated++
+		coverage.FutureDated++
+		if len(c.examples) < 5 { c.examples = append(c.examples, latencyExample{SessionID: session, CaptureTimestamp: captureTime, ReceiptTimestamp: received, LatencyNs: latency.Nanoseconds()}) }
+	}
 	c.latencies = append(c.latencies, latency)
 	c.totalBytes += uint64(length)
 }
@@ -295,10 +369,12 @@ func (c *liveCollector) readError() {
 	c.mu.Unlock()
 }
 
-func (c *liveCollector) result(sessions int) liveResult {
+func (c *liveCollector) result(sessions int, collectionEnd time.Time) liveResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	result := liveResult{ClockDomain: "kind-linux-vm", Sessions: sessions, Samples: len(c.latencies), Negative: c.negative, ReadErrors: c.readErrors, MinNs: c.minimum.Nanoseconds(), MaxNs: c.maximum.Nanoseconds()}
+	perSession := map[string]liveSessionResult{}
+	for session, coverage := range c.perSession { perSession[session] = *coverage }
+	result := liveResult{ClockDomain: "kind-linux-vm", Sessions: sessions, Samples: len(c.latencies), FutureDated: c.futureDated, ReadErrors: c.readErrors, MinNs: c.minimum.Nanoseconds(), MaxNs: c.maximum.Nanoseconds(), CollectionStart: c.start, CollectionEnd: collectionEnd, CollectionDurationNs: collectionEnd.Sub(c.start).Nanoseconds(), PerSession: perSession, FutureDatedExamples: append([]latencyExample(nil), c.examples...)}
 	if len(c.latencies) != 0 {
 		sort.Slice(c.latencies, func(i, j int) bool { return c.latencies[i] < c.latencies[j] })
 		result.P95Ns = c.latencies[int(float64(len(c.latencies)-1)*0.95)].Nanoseconds()
@@ -328,14 +404,14 @@ func liveLogin(server string) string {
 	return strings.Join(cookies, "; ")
 }
 
-// live records real WebSocket receipt latency inside the Kind Linux VM. No
-// host timestamp, clamping, offset subtraction, or negative-sample filtering is used.
+// live subscribes before exposing readiness and starts only on an explicit HTTP
+// control request. Every raw latency is retained without clamping, filtering,
+// host timestamps, or offset subtraction.
 func live() {
 	server := strings.TrimRight(env("LIVE_SERVER", "http://kubecap-server.kubecap.svc:8080"), "/")
 	namespace := env("LIVE_NAMESPACE", "shop")
 	sessionValues := strings.Split(env("LIVE_SESSIONS", ""), ",")
 	if len(sessionValues) == 0 || sessionValues[0] == "" { log.Fatal("LIVE_SESSIONS is required") }
-	warmup := durationSetting("LIVE_WARMUP", "2m")
 	duration := durationSetting("LIVE_DURATION", "30m")
 	if duration <= 0 { log.Fatal("LIVE_DURATION must be positive") }
 	cookie := liveLogin(server)
@@ -356,13 +432,11 @@ func live() {
 		}
 		connections = append(connections, connection)
 	}
-	collector := &liveCollector{}
-	collectFrom := time.Now().Add(warmup)
-	deadline := collectFrom.Add(duration)
+	collector := newLiveCollector(sessionValues, duration)
 	var wait sync.WaitGroup
-	for _, connection := range connections {
+	for index, connection := range connections {
 		wait.Add(1)
-		go func(connection *websocket.Conn) {
+		go func(session string, connection *websocket.Conn) {
 			defer wait.Done()
 			for {
 				var event struct {
@@ -373,30 +447,59 @@ func live() {
 					} `json:"packet"`
 				}
 				if err := connection.ReadJSON(&event); err != nil {
-					if time.Now().Before(deadline) { collector.readError() }
+					collector.mu.Lock()
+					active := !collector.start.IsZero() && time.Now().Before(collector.end)
+					collector.mu.Unlock()
+					if active { collector.readError() }
 					return
 				}
 				if event.Type != "packet" || event.Packet == nil { continue }
 				received := time.Now()
-				if received.Before(collectFrom) || received.After(deadline) { continue }
-				collector.add(received.Sub(event.Packet.Timestamp), event.Packet.Length)
+				collector.add(session, event.Packet.Timestamp, received, event.Packet.Length)
 			}
-		}(connection)
+		}(sessionValues[index], connection)
 	}
-	time.Sleep(time.Until(deadline))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "all subscriptions ready\n") })
+	mux.HandleFunc("POST /start", func(w http.ResponseWriter, _ *http.Request) {
+		if !collector.startCollection() { http.Error(w, "collection already started", http.StatusConflict); return }
+		_ = json.NewEncoder(w).Encode(map[string]string{"start": collector.start.Format(time.RFC3339Nano), "end": collector.end.Format(time.RFC3339Nano)})
+	})
+	control := &http.Server{Addr: env("LIVE_CONTROL", ":18080"), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { if err := control.ListenAndServe(); err != nil { log.Fatal(err) } }()
+	<-collector.started
+	time.Sleep(duration)
+	collectionEnd := time.Now()
 	for _, connection := range connections { _ = connection.Close() }
 	wait.Wait()
-	_ = json.NewEncoder(os.Stdout).Encode(collector.result(len(connections)))
+	_ = json.NewEncoder(os.Stdout).Encode(collector.result(len(connections), collectionEnd))
+}
+
+func metricsProxy() {
+	target := strings.TrimRight(env("METRICS_TARGET", ""), "/")
+	if target == "" { log.Fatal("METRICS_TARGET is required") }
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "metrics relay ready\n") })
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		response, err := client.Get(target + "/metrics")
+		if err != nil { http.Error(w, err.Error(), http.StatusBadGateway); return }
+		defer response.Body.Close()
+		w.WriteHeader(response.StatusCode)
+		_, _ = io.Copy(w, response.Body)
+	})
+	log.Fatal(http.ListenAndServe(env("METRICS_CONTROL", ":18080"), mux))
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	if len(os.Args) != 2 { log.Fatal("usage: workload serve|generate|live") }
+	if len(os.Args) != 2 { log.Fatal("usage: workload serve|generate|live|metrics-proxy") }
 	switch os.Args[1] {
 	case "serve": serve()
 	case "generate": generate()
 	case "live": live()
-	default: log.Fatal("usage: workload serve|generate|live")
+	case "metrics-proxy": metricsProxy()
+	default: log.Fatal("usage: workload serve|generate|live|metrics-proxy")
 	}
 }
 GO
