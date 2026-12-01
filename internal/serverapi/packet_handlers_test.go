@@ -349,6 +349,70 @@ func TestWebSocketSendsRedactedPacketsAndJSONGaps(t *testing.T) {
 	}
 }
 
+func TestWebSocketBatchesQueuedPacketsWithoutHidingGapOrSecrets(t *testing.T) {
+	at := newAPITest(t)
+	for sequence := uint64(1); sequence <= 3; sequence++ {
+		at.hub.events <- traffic.LiveEvent{Packet: &traffic.PacketRecord{
+			Key:         traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: sequence},
+			DetailsJSON: `{"body":"batch-secret"}`,
+		}}
+	}
+	at.hub.events <- traffic.LiveEvent{Gap: &traffic.Gap{SessionID: "s", LastSequence: 3}}
+	server := httptest.NewServer(at.handler)
+	defer server.Close()
+	target := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/live?namespace=shop&session=s"
+	header := http.Header{"Origin": []string{testOrigin}, "Cookie": []string{at.cookie(t, "alice").String()}}
+	conn, _, err := websocket.DefaultDialer.Dial(target, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	_, batchJSON, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch struct {
+		Type    string `json:"type"`
+		Packets []struct {
+			Sequence uint64 `json:"sequence"`
+		} `json:"packets"`
+	}
+	if err := json.Unmarshal(batchJSON, &batch); err != nil {
+		t.Fatal(err)
+	}
+	if batch.Type != "batch" || len(batch.Packets) != 3 || strings.Contains(string(batchJSON), "batch-secret") {
+		t.Fatalf("bounded redacted batch=%s", batchJSON)
+	}
+	for index, packet := range batch.Packets {
+		if packet.Sequence != uint64(index+1) {
+			t.Fatalf("batch sequence order=%s", batchJSON)
+		}
+	}
+	_, gapJSON, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gapJSON), `"type":"gap"`) || !strings.Contains(string(gapJSON), `"lastSequence":3`) {
+		t.Fatalf("gap did not follow complete batch: %s", gapJSON)
+	}
+}
+
+func TestCollectLivePacketBatchIsBounded(t *testing.T) {
+	events := make(chan traffic.LiveEvent, 128)
+	for sequence := uint64(1); sequence <= 100; sequence++ {
+		events <- traffic.LiveEvent{Packet: &traffic.PacketRecord{Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: sequence}}}
+	}
+	first := <-events
+	packets, gap, closed := collectLivePacketBatch(events, first)
+	if len(packets) != webSocketBatchSize || gap != nil || closed {
+		t.Fatalf("batch len=%d gap=%v closed=%t", len(packets), gap, closed)
+	}
+	if packets[0].Key.Sequence != 1 || packets[len(packets)-1].Key.Sequence != webSocketBatchSize || len(events) != 36 {
+		t.Fatalf("batch order/bounds first=%d last=%d remaining=%d", packets[0].Key.Sequence, packets[len(packets)-1].Key.Sequence, len(events))
+	}
+}
+
 func TestQueryParametersRejectMalformedValues(t *testing.T) {
 	at := newAPITest(t)
 	for _, target := range []string{

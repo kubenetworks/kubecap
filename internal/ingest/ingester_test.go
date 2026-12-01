@@ -260,9 +260,18 @@ func TestInputCloseDrainsCompleteAndPartialBatches(t *testing.T) {
 			t.Errorf("batch %d raw packets = %d, want %d", index, got, want)
 		}
 	}
-	for sequence := uint64(1); sequence <= 5; sequence++ {
-		if event := receiveLiveEvent(t, events); event.Packet == nil || event.Packet.Key.Sequence != sequence {
-			t.Fatalf("event %d = %#v", sequence, event)
+	sequence := uint64(1)
+	for sequence <= 5 {
+		event := receiveLiveEvent(t, events)
+		packets := liveEventPackets(event)
+		if len(packets) == 0 {
+			t.Fatalf("event at sequence %d = %#v", sequence, event)
+		}
+		for _, packet := range packets {
+			if packet.Key.Sequence != sequence {
+				t.Fatalf("event at sequence %d = %#v", sequence, event)
+			}
+			sequence++
 		}
 	}
 	stats := i.Stats()
@@ -669,11 +678,20 @@ func TestIngesterConcurrentSessions(t *testing.T) {
 		go func() {
 			defer wait.Done()
 			defer cancel()
-			for sequence := 1; sequence <= packetsPerSession; sequence++ {
+			sequence := 1
+			for sequence <= packetsPerSession {
 				event := receiveLiveEvent(t, events)
-				if event.Gap != nil || event.Packet == nil || event.Packet.Key.Sequence != uint64(sequence) {
-					t.Errorf("session %s event %d = %#v", sessionID, sequence, event)
+				packets := liveEventPackets(event)
+				if len(packets) == 0 {
+					t.Errorf("session %s event at %d = %#v", sessionID, sequence, event)
 					return
+				}
+				for _, packet := range packets {
+					if packet.Key.Sequence != uint64(sequence) {
+						t.Errorf("session %s event at %d = %#v", sessionID, sequence, event)
+						return
+					}
+					sequence++
 				}
 			}
 		}()
@@ -683,6 +701,19 @@ func TestIngesterConcurrentSessions(t *testing.T) {
 	if stats.Received != sessions*packetsPerSession || stats.Persisted != sessions*packetsPerSession || stats.Published != sessions*packetsPerSession || stats.QueueDropped != 0 {
 		t.Fatalf("concurrent stats = %#v", stats)
 	}
+}
+
+func liveEventPackets(event traffic.LiveEvent) []traffic.PacketRecord {
+	if event.Gap != nil {
+		return nil
+	}
+	if len(event.Batch) != 0 {
+		return event.Batch
+	}
+	if event.Packet != nil {
+		return []traffic.PacketRecord{*event.Packet}
+	}
+	return nil
 }
 
 func testTransportRecord(srcIP, dstIP string, srcPort, dstPort uint16, transport string) traffic.PacketRecord {

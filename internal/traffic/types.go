@@ -50,9 +50,14 @@ type Gap struct {
 	LastSequence uint64
 }
 
+const LiveBatchSize = 64
+
 type LiveEvent struct {
 	Packet *PacketRecord
-	Gap    *Gap
+	// Batch contains at most one bounded WebSocket chunk. Producers must not
+	// mutate it after publication.
+	Batch []PacketRecord
+	Gap   *Gap
 }
 
 type ProtocolMessage struct {

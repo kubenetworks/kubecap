@@ -19,7 +19,22 @@ usage() {
   printf 'Environment: KUBECAP_E2E_KEEP=1 preserves a successful cluster; KUBECAP_E2E_PERFORMANCE=1 runs 30-minute performance acceptance.\n'
 }
 
-if [[ ${1:-} == --cleanup ]]; then
+performance_disposition() {
+  if [[ $PERFORMANCE != 1 ]]; then
+    printf 'PASS\n'
+  elif [[ -f $ARTIFACTS/performance-acceptance.json && -f $ARTIFACTS/performance-overload.json ]] &&
+    grep -Eq '"acceptancePass"[[:space:]]*:[[:space:]]*true' "$ARTIFACTS/performance-acceptance.json" &&
+    grep -Eq '"overloadPass"[[:space:]]*:[[:space:]]*true' "$ARTIFACTS/performance-overload.json"; then
+    printf 'PASS\n'
+  else
+    printf 'NOT VERIFIED\n'
+  fi
+}
+
+if [[ ${1:-} == --performance-disposition ]]; then
+  performance_disposition
+  exit 0
+elif [[ ${1:-} == --cleanup ]]; then
   kind delete cluster --name "$CLUSTER_NAME"
   exit 0
 elif [[ $# -ne 0 ]]; then
@@ -60,11 +75,15 @@ finish() {
   local status=$?
   trap - EXIT
   collect_diagnostics || true
+  local disposition=FAIL
+  if [[ $status -eq 0 ]]; then
+    disposition=$(performance_disposition)
+  fi
   if [[ $status -eq 0 && $KEEP != 1 ]]; then
     kind delete cluster --name "$CLUSTER_NAME"
-    printf 'PASS: functional e2e evidence: %s\n' "$ARTIFACTS"
+    printf '%s: e2e evidence: %s\n' "$disposition" "$ARTIFACTS"
   elif [[ $status -eq 0 ]]; then
-    printf 'PASS: cluster and evidence preserved: %s\n' "$ARTIFACTS"
+    printf '%s: cluster and evidence preserved: %s\n' "$disposition" "$ARTIFACTS"
   else
     printf 'FAIL: cluster %s and namespaces preserved; logs: %s\n' "$CLUSTER_NAME" "$ARTIFACTS" >&2
   fi
@@ -75,6 +94,9 @@ trap finish EXIT
 if kind get clusters | grep -Fxq "$CLUSTER_NAME"; then
   printf 'Kind cluster %s already exists; remove it with bash tests/e2e/run.sh --cleanup\n' "$CLUSTER_NAME" >&2
   exit 1
+fi
+if [[ $PERFORMANCE == 1 ]]; then
+  rm -f "$ARTIFACTS/performance-acceptance.json" "$ARTIFACTS/performance-overload.json" "$ARTIFACTS/performance-smoke.json"
 fi
 
 if [[ $SKIP_BUILD != 1 ]]; then
@@ -276,8 +298,14 @@ type latencyExample struct {
 	LatencyNs int64 `json:"latencyNs"`
 }
 
+type livePacket struct {
+	Timestamp time.Time `json:"timestamp"`
+	Length uint32 `json:"length"`
+}
+
 type liveSessionResult struct {
 	Samples int `json:"samples"`
+	Gaps uint64 `json:"gapEvents"`
 	FutureDated uint64 `json:"futureDated"`
 	MinNs int64 `json:"minNs"`
 	MaxNs int64 `json:"maxNs"`
@@ -289,6 +317,7 @@ type liveResult struct {
 	ClockDomain string `json:"clockDomain"`
 	Sessions int `json:"sessions"`
 	Samples int `json:"samples"`
+	Gaps uint64 `json:"gapEvents"`
 	FutureDated uint64 `json:"futureDated"`
 	MinNs int64 `json:"minNs"`
 	P95Ns int64 `json:"p95Ns"`
@@ -307,6 +336,7 @@ type liveCollector struct {
 	latencies []time.Duration
 	totalBytes uint64
 	futureDated uint64
+	gaps uint64
 	readErrors uint64
 	minimum time.Duration
 	maximum time.Duration
@@ -363,6 +393,14 @@ func (c *liveCollector) add(session string, captureTime, received time.Time, len
 	c.totalBytes += uint64(length)
 }
 
+func (c *liveCollector) recordGap(session string, received time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.start.IsZero() || received.Before(c.start) || received.After(c.end) { return }
+	c.gaps++
+	if coverage := c.perSession[session]; coverage != nil { coverage.Gaps++ }
+}
+
 func (c *liveCollector) readError() {
 	c.mu.Lock()
 	c.readErrors++
@@ -374,7 +412,7 @@ func (c *liveCollector) result(sessions int, collectionEnd time.Time) liveResult
 	defer c.mu.Unlock()
 	perSession := map[string]liveSessionResult{}
 	for session, coverage := range c.perSession { perSession[session] = *coverage }
-	result := liveResult{ClockDomain: "kind-linux-vm", Sessions: sessions, Samples: len(c.latencies), FutureDated: c.futureDated, ReadErrors: c.readErrors, MinNs: c.minimum.Nanoseconds(), MaxNs: c.maximum.Nanoseconds(), CollectionStart: c.start, CollectionEnd: collectionEnd, CollectionDurationNs: collectionEnd.Sub(c.start).Nanoseconds(), PerSession: perSession, FutureDatedExamples: append([]latencyExample(nil), c.examples...)}
+	result := liveResult{ClockDomain: "kind-linux-vm", Sessions: sessions, Samples: len(c.latencies), Gaps: c.gaps, FutureDated: c.futureDated, ReadErrors: c.readErrors, MinNs: c.minimum.Nanoseconds(), MaxNs: c.maximum.Nanoseconds(), CollectionStart: c.start, CollectionEnd: collectionEnd, CollectionDurationNs: collectionEnd.Sub(c.start).Nanoseconds(), PerSession: perSession, FutureDatedExamples: append([]latencyExample(nil), c.examples...)}
 	if len(c.latencies) != 0 {
 		sort.Slice(c.latencies, func(i, j int) bool { return c.latencies[i] < c.latencies[j] })
 		result.P95Ns = c.latencies[int(float64(len(c.latencies)-1)*0.95)].Nanoseconds()
@@ -441,10 +479,8 @@ func live() {
 			for {
 				var event struct {
 					Type string `json:"type"`
-					Packet *struct {
-						Timestamp time.Time `json:"timestamp"`
-						Length uint32 `json:"length"`
-					} `json:"packet"`
+					Packet *livePacket `json:"packet"`
+					Packets []livePacket `json:"packets"`
 				}
 				if err := connection.ReadJSON(&event); err != nil {
 					collector.mu.Lock()
@@ -453,9 +489,21 @@ func live() {
 					if active { collector.readError() }
 					return
 				}
-				if event.Type != "packet" || event.Packet == nil { continue }
 				received := time.Now()
-				collector.add(session, event.Packet.Timestamp, received, event.Packet.Length)
+				if event.Type == "gap" {
+					collector.recordGap(session, received)
+					continue
+				}
+				if event.Type == "packet" && event.Packet != nil {
+					collector.add(session, event.Packet.Timestamp, received, event.Packet.Length)
+					continue
+				}
+				if event.Type == "batch" {
+					for index := range event.Packets {
+						packet := &event.Packets[index]
+						collector.add(session, packet.Timestamp, received, packet.Length)
+					}
+				}
 			}
 		}(sessionValues[index], connection)
 	}

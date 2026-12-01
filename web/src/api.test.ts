@@ -1,5 +1,6 @@
 import { vi } from 'vitest';
-import { ApiError, createPolicy, getPacket, listPackets, login } from './api';
+import { ApiError, connectLive, createPolicy, getPacket, listPackets, login } from './api';
+import type { LiveEvent } from './types';
 
 it('uses cookie authentication and parses structured packet filters', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ packets: [], nextCursor: 'next' }), { status: 200 }));
@@ -37,4 +38,29 @@ it('exposes HTTP status for permission-specific messaging', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'denied' } }), { status: 403 }));
   await expect(getPacket('shop', 'id', fetcher)).rejects.toMatchObject({ status: 403, message: 'denied' });
   await expect(getPacket('shop', 'id', fetcher)).rejects.toBeInstanceOf(ApiError);
+});
+
+it('expands bounded live batches in order and preserves gap events', () => {
+  class FakeWebSocket {
+    static latest: FakeWebSocket;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(public url: string) { FakeWebSocket.latest = this; }
+    emit(event: unknown) { this.onmessage?.({ data: JSON.stringify(event) }); }
+    close() { this.onclose?.(); }
+  }
+  vi.stubGlobal('WebSocket', FakeWebSocket);
+  try {
+    const received: LiveEvent[] = [];
+    const close = connectLive('shop', 's', (event) => received.push(event), () => {});
+    FakeWebSocket.latest.emit({ type: 'batch', packets: [{ sequence: 1 }, { sequence: 2 }] });
+    FakeWebSocket.latest.emit({ type: 'gap', sessionID: 's', lastSequence: 2 });
+    expect(received.map((event) => event.type)).toEqual(['packet', 'packet', 'gap']);
+    expect(received.slice(0, 2).map((event) => event.type === 'packet' ? event.packet.sequence : 0)).toEqual([1, 2]);
+    close();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
