@@ -72,7 +72,15 @@ export interface Workload {
 
 export interface CaptureSession {
   metadata: { name: string; namespace: string };
-  status: { sessionID?: string; generation?: number; phase?: string; captureMode?: string };
+  status: {
+    sessionID?: string;
+    generation?: number;
+    phase?: string;
+    captureMode?: string;
+    received?: number;
+    written?: number;
+    dropped?: number;
+  };
 }
 
 export interface CapturePolicySpec {

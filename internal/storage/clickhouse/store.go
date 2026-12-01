@@ -31,7 +31,29 @@ var (
 		Name:      "accepted_records_total",
 		Help:      "Records successfully accepted by ClickHouse, by table.",
 	}, []string{"table"})
+	writeCalls = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "kubecap", Subsystem: "clickhouse", Name: "write_calls_total",
+		Help: "Logical non-empty ClickHouse batch write calls, by table.",
+	}, []string{"table"})
+	writeAttempts = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "kubecap", Subsystem: "clickhouse", Name: "write_attempts_total",
+		Help: "Actual ClickHouse attempts including retries, by table and result.",
+	}, []string{"table", "result"})
 )
+
+func RegisterMetrics(registerer prometheus.Registerer) error {
+	acceptedRecords.WithLabelValues("packets")
+	writeCalls.WithLabelValues("packets")
+	for _, result := range []string{"success", "failure"} {
+		writeAttempts.WithLabelValues("packets", result)
+	}
+	for _, collector := range []prometheus.Collector{acceptedRecords, writeCalls, writeAttempts} {
+		if err := registerer.Register(collector); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type Config struct {
 	Address, Database, Username, Password string
@@ -142,7 +164,17 @@ func (s *Store) writePart(ctx context.Context, table string, count int, write fu
 	if count == 0 {
 		return nil
 	}
-	if err := retryWrite(ctx, write, writeRetryBackoff[:]); err != nil {
+	writeCalls.WithLabelValues(table).Inc()
+	attempt := func() error {
+		err := write()
+		result := "success"
+		if err != nil {
+			result = "failure"
+		}
+		writeAttempts.WithLabelValues(table, result).Inc()
+		return err
+	}
+	if err := retryWrite(ctx, attempt, writeRetryBackoff[:]); err != nil {
 		return err
 	}
 	acceptedRecords.WithLabelValues(table).Add(float64(count))

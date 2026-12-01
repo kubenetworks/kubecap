@@ -449,7 +449,7 @@ func (r *SessionReconciler) consumeGeneration(
 	defer cancel()
 	ingestDone := make(chan error, 1)
 	go func() {
-		ingestDone <- r.Ingester.RunSessionWithOptions(ctx, metadata, stream.Packets, ingest.Options{StoreRaw: storeRaw, Stats: stats})
+		ingestDone <- r.Ingester.RunSessionWithOptions(ctx, metadata, stream.Packets, ingest.Options{StoreRaw: storeRaw, Stats: stats, CancelCapture: cancel})
 	}()
 	statsChannel := stream.Stats
 	errorChannel := stream.Err

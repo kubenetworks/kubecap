@@ -5,7 +5,8 @@ The harness creates a disposable three-node Kind cluster (one control plane and 
 ## Prerequisites
 
 - Linux-capable Docker with sufficient CPU, memory, and disk for three Kubernetes nodes and ClickHouse
-- Go 1.24 or newer, Kind, kubectl, Helm 3, OpenSSL, curl, and tcpdump on the host
+- Go 1.24 or newer, Kind, kubectl, Helm 3, OpenSSL, curl, and tcpdump on the host; run.sh fails before provisioning if tcpdump is absent
+- Performance/UI evidence additionally requires Node.js, locked web dependencies (`npm --prefix web ci`), and Playwright Chromium (`npx --prefix web playwright install chromium`); run.sh launches Chromium before provisioning
 - Network access to pull the pinned Kind node, ingress-nginx, ClickHouse, and Go base images
 - eBPF requires a Linux host kernel with BTF and the capabilities documented in the main README. Docker Desktop runs the tests in its Linux VM; that is not a substitute for the kernel matrix.
 
@@ -54,9 +55,11 @@ The performance tests are excluded from the normal functional run. The opt-in co
 KUBECAP_E2E_PERFORMANCE=1 KUBECAP_E2E_KEEP=1 bash tests/e2e/run.sh
 ```
 
-The measured scenario uses approximately 1 KiB UDP payloads. The WebSocket recorder runs as a static-Go no-shell Pod inside the Kind Linux VM, so packet and receipt timestamps use the same kernel clock; raw negative values are counted, never clamped, discarded, or offset-adjusted. The test writes node, kernel, CNI, ClickHouse, architecture, traffic, queue/drop, latency, and RSS samples to the evidence directory. Acceptance requires zero internal queue drops, live p95 latency at most two seconds, Server maximum RSS at most 2 GiB, no monotonic post-warmup memory growth, and agreement between kernel/reader and Session/UI counters. Overload must remain bounded, report accurate drops, and stop retries when canceled. A skipped, interrupted, or failed run is NOT VERIFIED; there is no inferred pass.
+The measured scenario uses approximately 1 KiB UDP payloads. The WebSocket recorder runs as a static-Go no-shell Pod inside the Kind Linux VM, so packet and receipt timestamps use the same kernel clock. Every production WebSocket is connected before readiness; an explicit control request provides a shared start, and the result records the actual full collection interval and per-Session coverage. Capture timestamps later than receipt are counted and accompanied by bounded diagnostic examples; they are never clamped, discarded, or offset-adjusted.
 
-For local diagnostics only, the duration, warmup, and rate can be overridden with `KUBECAP_E2E_PERF_DURATION`, `KUBECAP_E2E_PERF_WARMUP`, and `KUBECAP_E2E_PERF_PPS`. Any overridden run is a smoke measurement, not the 30-minute acceptance criterion. `KUBECAP_E2E_PERF_OVERLOAD_DURATION` and `KUBECAP_E2E_PERF_OVERLOAD_PPS` similarly control only the separate overload scenario.
+The same ten Session IDs must remain Running at unchanged generations at warmup, start, throughout measurement, and end. Settled traffic-free counter boundaries reconcile independent Agent RPC and ingestion metric deltas with Session/API values and real Playwright-rendered UI counters. The report includes offered and captured rates, actual queue capacity and sampled occupancy, per-component drops, ClickHouse accepted records, and real write calls/attempts/retries. Overload takes a pre-outage baseline, requires a new outage drop delta and failed storage attempts, then requires increased `Written` and query-visible post-recovery traffic for every Session; generation changes are not used as retry evidence. Acceptance also requires zero drops, live p95 at most two seconds, Server maximum RSS at most 2 GiB, and no monotonic post-warmup memory growth. A skipped, interrupted, or failed run is NOT VERIFIED; there is no inferred pass.
+
+For local diagnostics only, the duration, warmup, and rate can be overridden with `KUBECAP_E2E_PERF_DURATION`, `KUBECAP_E2E_PERF_WARMUP`, and `KUBECAP_E2E_PERF_PPS`. Any overridden run writes `performance-smoke.json` with `verificationStatus: NOT VERIFIED`, separate from `performance-acceptance.json`; smoke measurements cannot pass acceptance. `KUBECAP_E2E_PERF_OVERLOAD_DURATION` and `KUBECAP_E2E_PERF_OVERLOAD_PPS` similarly control only the separate overload scenario.
 
 ## Kernel matrix
 

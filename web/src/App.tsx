@@ -243,6 +243,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   }, [clearPackets, client, upsertPackets]);
 
   const visiblePackets = paused ? pausedView : packets;
+  const selectedSession = sessions.find((item) => item.status.sessionID === session);
   const pausedCount = useMemo(() => {
     if (!paused) return 0;
     const visible = new Set(pausedView.map(packetKey));
@@ -551,7 +552,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         <form className="filter-panel" onSubmit={applyFilters}>
           <div className="filter-primary">
             <label>Namespace<input value={namespace} onChange={(event) => setNamespace(event.target.value)} required /></label>
-            <label>Capture session<select value={session} onChange={(event) => { setSession(event.target.value); setSelected(null); }}>
+            <label>Capture session<select data-testid="capture-session" value={session} onChange={(event) => { setSession(event.target.value); setSelected(null); }}>
               <option value="">All sessions (live off)</option>
               {session && !sessions.some((item) => item.status.sessionID === session) && <option value={session}>{session}</option>}
               {sessions.filter((item) => item.status.sessionID).map((item) => <option key={item.metadata.name} value={item.status.sessionID}>{item.metadata.name} · {item.status.sessionID}</option>)}
@@ -559,6 +560,13 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
             <button type="submit">Apply filters</button>
           </div>
           <div className="live-controls"><span className={`live-indicator ${liveStatus}`}>{paused ? 'Live paused' : `Live ${liveStatus}`}</span><button type="button" className="secondary" disabled={!session} onClick={togglePause}>{paused ? 'Resume live' : 'Pause live'}</button></div>
+          {selectedSession && <div className="session-counters" aria-label="Session counters">
+            <span>Phase <output data-testid="session-phase">{selectedSession.status.phase ?? ''}</output></span>
+            <span>Generation <output data-testid="session-generation">{selectedSession.status.generation ?? 0}</output></span>
+            <span>Received <output data-testid="session-received">{selectedSession.status.received ?? 0}</output></span>
+            <span>Written <output data-testid="session-written">{selectedSession.status.written ?? 0}</output></span>
+            <span>Dropped <output data-testid="session-dropped">{selectedSession.status.dropped ?? 0}</output></span>
+          </div>}
           <div className="filter-grid">
             <label>Protocol<input value={draft.protocol} onChange={(event) => setDraft({ ...draft, protocol: event.target.value })} placeholder="TCP" /></label>
             <label>Summary contains<input value={draft.q} onChange={(event) => setDraft({ ...draft, q: event.target.value })} placeholder="GET /health" /></label>

@@ -122,6 +122,9 @@ func run(parent context.Context, listen string) (result error) {
 	}
 	registry := prometheus.NewRegistry()
 	metrics := observability.NewMetrics(registry)
+	if err := clickhouse.RegisterMetrics(registry); err != nil {
+		return fmt.Errorf("register ClickHouse metrics: %w", err)
+	}
 	hub := ingest.NewHub(10000)
 	queueSize, err := environmentInt("INGEST_QUEUE_SIZE", 10000)
 	if err != nil {
@@ -135,14 +138,14 @@ func run(parent context.Context, listen string) (result error) {
 	if err != nil {
 		return fmt.Errorf("CLICKHOUSE_BATCH_INTERVAL: %w", err)
 	}
-	ingester := ingest.NewIngester(store, hub, ingest.Config{QueueSize: queueSize, BatchSize: batchSize, BatchInterval: batchInterval})
+	ingester := ingest.NewIngester(store, hub, ingest.Config{QueueSize: queueSize, BatchSize: batchSize, BatchInterval: batchInterval, Metrics: metrics})
 	agentPort, err := environmentInt("AGENT_PORT", controller.DefaultAgentPort)
 	if err != nil {
 		return err
 	}
 	agentClient, err := controller.NewAgentClient(controller.AgentClientConfig{
 		CAPath: filepath.Join(tlsDir, "ca.crt"), CertPath: filepath.Join(tlsDir, "client.crt"), KeyPath: filepath.Join(tlsDir, "client.key"),
-		Port: agentPort,
+		Port: agentPort, Metrics: metrics,
 	})
 	if err != nil {
 		return err
