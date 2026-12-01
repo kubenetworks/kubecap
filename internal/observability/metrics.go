@@ -170,7 +170,11 @@ func (m *Metrics) ReassemblyLimit(resource string) {
 }
 
 func (m *Metrics) SetWebSocketQueue(session string, depth float64) {
-	m.webSocketQueue.WithLabelValues(safeSessionLabel(session)).Set(depth)
+	label := safeSessionLabel(session)
+	m.webSocketQueue.WithLabelValues(label).Set(depth)
+	// Initialize a real zero baseline so absence of gaps is observable rather
+	// than indistinguishable from a missing per-Session collector.
+	m.webSocketGaps.WithLabelValues(label)
 }
 
 func (m *Metrics) WebSocketGap(session string) {

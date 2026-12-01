@@ -285,9 +285,7 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 			stats.persisted.Add(count)
 		}
 		if i.hub != nil {
-			for _, packet := range packets {
-				i.hub.Publish(packet)
-			}
+			i.hub.PublishBatch(packets)
 		}
 		i.published.Add(count)
 		if stats != nil {

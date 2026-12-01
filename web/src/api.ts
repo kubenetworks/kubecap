@@ -3,6 +3,7 @@ import type {
   CaptureSession,
   LiveEvent,
   LiveStatus,
+  LiveWireEvent,
   Packet,
   PacketFilter,
   PacketPage,
@@ -135,8 +136,12 @@ export function connectLive(
   socket.onopen = () => onStatus('connected');
   socket.onmessage = (message) => {
     try {
-      const event = JSON.parse(String(message.data)) as LiveEvent;
-      if (event.type === 'packet' || event.type === 'gap') onEvent(event);
+      const event = JSON.parse(String(message.data)) as LiveWireEvent;
+      if (event.type === 'batch') {
+        for (const packet of event.packets) onEvent({ type: 'packet', packet });
+      } else if (event.type === 'packet' || event.type === 'gap') {
+        onEvent(event);
+      }
     } catch {
       onStatus('error');
     }

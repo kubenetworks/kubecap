@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,7 @@ type metricEvidence struct {
 	WriteCalls         uint64            `json:"writeCalls"`
 	WriteAttempts      uint64            `json:"writeAttempts"`
 	WriteFailures      uint64            `json:"writeFailures"`
+	WebSocketGaps      map[string]uint64 `json:"webSocketGaps"`
 }
 
 type evidenceBoundary struct {
@@ -480,8 +482,8 @@ func (e *clusterEnv) Metrics(t *testing.T, address, artifactName string) metricE
 	if err != nil {
 		t.Fatalf("parse Server metrics: %v", err)
 	}
-	result := metricEvidence{AgentDropped: map[string]uint64{}, IngestDropped: map[string]uint64{}, QueueDepth: map[string]int{}}
-	required := []string{"kubecap_packets_received_total", "kubecap_packets_written_total", "kubecap_ingest_received_total", "kubecap_clickhouse_accepted_records_total", "kubecap_clickhouse_write_calls_total", "kubecap_clickhouse_write_attempts_total"}
+	result := metricEvidence{AgentDropped: map[string]uint64{}, IngestDropped: map[string]uint64{}, QueueDepth: map[string]int{}, WebSocketGaps: map[string]uint64{}}
+	required := []string{"kubecap_packets_received_total", "kubecap_packets_written_total", "kubecap_ingest_received_total", "kubecap_clickhouse_accepted_records_total", "kubecap_clickhouse_write_calls_total", "kubecap_clickhouse_write_attempts_total", "kubecap_websocket_gaps_total"}
 	for _, name := range required {
 		if families[name] == nil {
 			t.Fatalf("required independent metric %s is missing", name)
@@ -503,6 +505,8 @@ func (e *clusterEnv) Metrics(t *testing.T, address, artifactName string) metricE
 				result.IngestDropped[labelValue(metric, "reason")] += uint64(value)
 			case "kubecap_ingest_queue_depth":
 				result.QueueDepth[labelValue(metric, "session")] = int(value)
+			case "kubecap_websocket_gaps_total":
+				result.WebSocketGaps[labelValue(metric, "session")] += uint64(value)
 			case "kubecap_clickhouse_accepted_records_total":
 				if labelValue(metric, "table") == "packets" {
 					result.ClickHouseAccepted += uint64(value)
@@ -696,4 +700,40 @@ func (e *clusterEnv) IngestQueueCapacity(t *testing.T) int {
 		}
 	}
 	return 10000
+}
+
+func TestPerformanceWrapperDispositionRequiresEligibleAcceptanceAndOverload(t *testing.T) {
+	_, filename, _, _ := runtime.Caller(0)
+	script := filepath.Join(filepath.Dir(filename), "run.sh")
+	for _, test := range []struct {
+		name       string
+		acceptance string
+		overload   string
+		want       string
+	}{
+		{name: "smoke", want: "NOT VERIFIED"},
+		{name: "failed acceptance", acceptance: `{"acceptancePass":false}`, overload: `{"overloadPass":true}`, want: "NOT VERIFIED"},
+		{name: "failed overload", acceptance: `{"acceptancePass":true}`, overload: `{"overloadPass":false}`, want: "NOT VERIFIED"},
+		{name: "eligible pass", acceptance: `{"acceptancePass":true}`, overload: `{"overloadPass":true}`, want: "PASS"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			artifacts := t.TempDir()
+			if test.acceptance != "" {
+				if err := os.WriteFile(filepath.Join(artifacts, "performance-acceptance.json"), []byte(test.acceptance), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.overload != "" {
+				if err := os.WriteFile(filepath.Join(artifacts, "performance-overload.json"), []byte(test.overload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := exec.Command("bash", script, "--performance-disposition")
+			command.Env = append(os.Environ(), "KUBECAP_E2E_PERFORMANCE=1", "KUBECAP_E2E_ARTIFACTS="+artifacts)
+			output, err := command.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(output)) != test.want {
+				t.Fatalf("disposition=%q error=%v, want %q", output, err, test.want)
+			}
+		})
+	}
 }

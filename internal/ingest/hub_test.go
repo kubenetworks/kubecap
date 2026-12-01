@@ -115,6 +115,69 @@ func TestHubQueueDepthTracksBacklogAcrossSubscribers(t *testing.T) {
 	}
 }
 
+func TestHubQueueDepthCallbackInitializesAndPreservesOtherSubscribers(t *testing.T) {
+	h := NewHub(2)
+	first, cancelFirst := h.Subscribe("s", 2)
+	second, cancelSecond := h.Subscribe("s", 2)
+	_, _ = first, second
+	defer cancelSecond()
+	h.Publish(testLivePacket("s", 1))
+	var depths []int
+	h.SetQueueDepthCallback(func(session string, depth int) {
+		if session == "s" {
+			depths = append(depths, depth)
+		}
+	})
+	if len(depths) != 1 || depths[0] != 2 {
+		t.Fatalf("callback did not initialize aggregate queued depth: %v", depths)
+	}
+	cancelFirst()
+	if got := depths[len(depths)-1]; got != 1 {
+		t.Fatalf("unsubscribe hid remaining subscriber queue: %v", depths)
+	}
+	cancelSecond()
+	if got := depths[len(depths)-1]; got != 0 {
+		t.Fatalf("final unsubscribe depth=%d, want 0", got)
+	}
+}
+
+func TestHubPublishBatchBoundsBurstsWithoutGap(t *testing.T) {
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 2)
+	defer cancel()
+	packets := make([]traffic.PacketRecord, traffic.LiveBatchSize)
+	for index := range packets {
+		packets[index] = testLivePacket("s", uint64(index+1))
+	}
+	h.PublishBatch(packets)
+	event := receiveLiveEvent(t, events)
+	if event.Gap != nil || len(event.Batch) != traffic.LiveBatchSize || event.Batch[0].Key.Sequence != 1 || event.Batch[len(event.Batch)-1].Key.Sequence != traffic.LiveBatchSize {
+		t.Fatalf("batched burst produced loss or wrong bounds: %#v", event)
+	}
+	if depth := h.QueueDepth("s"); depth != 0 {
+		t.Fatalf("queue depth after read=%d", depth)
+	}
+}
+
+func TestHubPublishBatchRetainsFullQueueGapAndLaterPackets(t *testing.T) {
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 2)
+	defer cancel()
+	packets := make([]traffic.PacketRecord, 3*traffic.LiveBatchSize+2)
+	for index := range packets {
+		packets[index] = testLivePacket("s", uint64(index+1))
+	}
+	h.PublishBatch(packets)
+	gap := receiveLiveEvent(t, events)
+	if gap.Gap == nil || gap.Gap.LastSequence != 3*traffic.LiveBatchSize {
+		t.Fatalf("full batch queue did not retain exact gap: %#v", gap)
+	}
+	last := receiveLiveEvent(t, events)
+	if len(last.Batch) != 2 || last.Batch[0].Key.Sequence != 3*traffic.LiveBatchSize+1 || last.Batch[1].Key.Sequence != 3*traffic.LiveBatchSize+2 {
+		t.Fatalf("packets after gap=%#v", last)
+	}
+}
+
 func TestHubConcurrentPublishSubscribeAndUnsubscribe(t *testing.T) {
 	h := NewHub(32)
 	var wait sync.WaitGroup

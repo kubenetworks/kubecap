@@ -31,6 +31,8 @@ export type LiveEvent =
   | { type: 'packet'; packet: Packet }
   | { type: 'gap'; sessionID: string; lastSequence: number };
 
+export type LiveWireEvent = LiveEvent | { type: 'batch'; packets: Packet[] };
+
 export interface PacketFilter {
   namespace: string;
   session?: string;

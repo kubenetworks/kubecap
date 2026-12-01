@@ -30,7 +30,16 @@ func NewHub(maxClients int) *Hub {
 func (h *Hub) SetQueueDepthCallback(callback func(string, int)) {
 	h.mu.Lock()
 	h.depthCallback = callback
+	depths := make(map[string]int)
+	if callback != nil {
+		for client := range h.clients {
+			depths[client.sessionID] = h.queueDepthLocked(client.sessionID)
+		}
+	}
 	h.mu.Unlock()
+	for sessionID, depth := range depths {
+		callback(sessionID, depth)
+	}
 }
 
 func (h *Hub) QueueDepth(sessionID string) int {
@@ -64,7 +73,11 @@ func (h *Hub) Subscribe(sessionID string, size int) (<-chan traffic.LiveEvent, f
 		return client.events, func() {}
 	}
 	h.clients[client] = struct{}{}
+	callback, depth := h.depthCallback, h.queueDepthLocked(sessionID)
 	h.mu.Unlock()
+	if callback != nil {
+		callback(sessionID, depth)
+	}
 
 	var once sync.Once
 	return client.events, func() {
@@ -86,37 +99,60 @@ func (h *Hub) Subscribe(sessionID string, size int) (<-chan traffic.LiveEvent, f
 // Publish never waits for a client. A full stream is compacted into one gap
 // covering every event through the packet that could not be delivered.
 func (h *Hub) Publish(packet traffic.PacketRecord) {
+	h.PublishBatch([]traffic.PacketRecord{packet})
+}
+
+// PublishBatch converts persisted bursts into bounded packet batches before
+// enqueueing them. Queue capacity remains bounded in events, and every batch is
+// at most LiveBatchSize packets. Full queues retain the existing gap semantics.
+func (h *Hub) PublishBatch(packets []traffic.PacketRecord) {
+	bySession := make(map[string][]traffic.PacketRecord)
+	for _, packet := range packets {
+		bySession[packet.Key.SessionID] = append(bySession[packet.Key.SessionID], packet)
+	}
+
 	h.mu.Lock()
+	for sessionID, records := range bySession {
+		for start := 0; start < len(records); start += traffic.LiveBatchSize {
+			end := min(start+traffic.LiveBatchSize, len(records))
+			chunk := append([]traffic.PacketRecord(nil), records[start:end]...)
+			event := traffic.LiveEvent{Batch: chunk}
+			if len(chunk) == 1 {
+				event = traffic.LiveEvent{Packet: &chunk[0]}
+			}
+			for client := range h.clients {
+				if client.sessionID != sessionID {
+					continue
+				}
+				select {
+				case client.events <- event:
+					continue
+				default:
+				}
 
-	for client := range h.clients {
-		if client.sessionID != packet.Key.SessionID {
-			continue
-		}
-		select {
-		case client.events <- traffic.LiveEvent{Packet: &packet}:
-			continue
-		default:
-		}
-
-	drain:
-		for {
-			select {
-			case <-client.events:
-			default:
-				break drain
+			drain:
+				for {
+					select {
+					case <-client.events:
+					default:
+						break drain
+					}
+				}
+				gap := traffic.LiveEvent{Gap: &traffic.Gap{
+					SessionID: sessionID, LastSequence: records[end-1].Key.Sequence,
+				}}
+				select {
+				case client.events <- gap:
+				default:
+				}
 			}
 		}
-		gap := traffic.LiveEvent{Gap: &traffic.Gap{
-			SessionID: packet.Key.SessionID, LastSequence: packet.Key.Sequence,
-		}}
-		select {
-		case client.events <- gap:
-		default:
+		callback, depth := h.depthCallback, h.queueDepthLocked(sessionID)
+		h.mu.Unlock()
+		if callback != nil {
+			callback(sessionID, depth)
 		}
+		h.mu.Lock()
 	}
-	callback, depth := h.depthCallback, h.queueDepthLocked(packet.Key.SessionID)
 	h.mu.Unlock()
-	if callback != nil {
-		callback(packet.Key.SessionID, depth)
-	}
 }

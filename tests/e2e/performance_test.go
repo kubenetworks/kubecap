@@ -53,6 +53,9 @@ func TestLiveLatencyClockDomainProbe(t *testing.T) {
 	if statistics.FutureDated != 0 {
 		t.Fatalf("capture timestamp later than receipt for %d samples out of %d", statistics.FutureDated, statistics.Samples)
 	}
+	if statistics.Gaps != 0 {
+		t.Fatalf("live recorder observed %d WebSocket gaps", statistics.Gaps)
+	}
 }
 
 func TestPerformanceAcceptance(t *testing.T) {
@@ -88,8 +91,12 @@ func TestPerformanceAcceptance(t *testing.T) {
 	if remaining <= 0 {
 		t.Fatalf("shared collection start consumed the requested %s interval", duration)
 	}
-	samples := env.SamplePerformance(t, remaining, minDuration(30*time.Second, maxDuration(time.Second, duration/20)), expected, "performance-acceptance", metricsAddress)
+	// Quiesce the offer just before the recorder endpoint so the settled persisted
+	// delta and live samples describe exactly the same packet interval.
+	quiescence := minDuration(3*time.Second, remaining/20)
+	samples := env.SamplePerformance(t, remaining-quiescence, minDuration(30*time.Second, maxDuration(time.Second, duration/20)), expected, "performance-acceptance", metricsAddress)
 	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=0")
+	env.Kubectl(t, nil, "-n", "shop", "wait", "--for=delete", "pods", "-l", "app=performance-traffic", "--timeout=60s")
 	statistics := recorder.Statistics(t)
 	endBoundary := env.SettledBoundary(t, "performance-acceptance", expected, metricsAddress, "acceptance-end")
 	actualDuration := time.Duration(statistics.CollectionDurationNs)
@@ -110,6 +117,7 @@ func TestPerformanceAcceptance(t *testing.T) {
 	report.LiveMinLatency = time.Duration(statistics.MinNs).String()
 	report.LiveMaxLatency = time.Duration(statistics.MaxNs).String()
 	report.LiveReadErrors = statistics.ReadErrors
+	report.LiveGapEvents = statistics.Gaps
 	report.LivePerSession = statistics.PerSession
 	report.FutureDatedExamples = statistics.FutureDatedExamples
 	report.CollectionStart = statistics.CollectionStart
@@ -124,6 +132,7 @@ func TestPerformanceAcceptance(t *testing.T) {
 	report.APIDropsMatch = compareCounterViews("API", endBoundary.Sessions, endBoundary.API) == nil
 	report.UICountersMatch = compareCounterViews("UI", endBoundary.Sessions, endBoundary.UI) == nil
 	report.CounterEvidenceMatch = reconcileCounterEvidence(startBoundary.Sessions, endBoundary.Sessions, startBoundary.Metrics, endBoundary.Metrics) == nil
+	report.TotalWebSocketGaps, report.WebSocketGapDeltas, _ = mapDeltaSum(startBoundary.Metrics.WebSocketGaps, endBoundary.Metrics.WebSocketGaps, "WebSocket gaps")
 	report.ClickHouseAcceptedDelta = deltaOrZero(startBoundary.Metrics.ClickHouseAccepted, endBoundary.Metrics.ClickHouseAccepted)
 	report.ClickHouseWriteCallsDelta = deltaOrZero(startBoundary.Metrics.WriteCalls, endBoundary.Metrics.WriteCalls)
 	report.ClickHouseWriteAttemptsDelta = deltaOrZero(startBoundary.Metrics.WriteAttempts, endBoundary.Metrics.WriteAttempts)
@@ -173,6 +182,9 @@ func TestPerformanceAcceptance(t *testing.T) {
 	writtenDelta, writtenErr := uint64Delta(startBoundary.Metrics.IngestWritten, endBoundary.Metrics.IngestWritten, "ingest written")
 	if err != nil || writtenErr != nil || acceptedDelta != writtenDelta {
 		report.Errors = append(report.Errors, fmt.Sprintf("ClickHouse accepted packet delta=%d, ingest Written delta=%d (errors=%v/%v)", acceptedDelta, writtenDelta, err, writtenErr))
+	}
+	if gapErr := validateLiveGapEvidence(statistics, expected, startBoundary.Metrics, endBoundary.Metrics, writtenDelta); gapErr != nil {
+		report.Errors = append(report.Errors, "live no-loss evidence: "+gapErr.Error())
 	}
 	offeredRate, rateErr := counterRate(startBoundary.Sessions, endBoundary.Sessions, actualDuration)
 	report.ObservedOfferedPPS = offeredRate
@@ -321,6 +333,7 @@ func TestPerformanceOverload(t *testing.T) {
 	report.QueueCapacityPerSession = queueCapacity
 	report.MaxObservedQueueDepth = maximumQueueDepth(expected, metricSamples, initialBoundary.Metrics, preOutage.Metrics, outageMetrics, preRecovery.Metrics, endBoundary.Metrics)
 	report.PerComponentDrops = perComponentDropDeltas(initialBoundary.Metrics, endBoundary.Metrics)
+	report.TotalWebSocketGaps, report.WebSocketGapDeltas, _ = mapDeltaSum(initialBoundary.Metrics.WebSocketGaps, endBoundary.Metrics.WebSocketGaps, "WebSocket gaps")
 	report.ClickHouseAcceptedDelta = deltaOrZero(initialBoundary.Metrics.ClickHouseAccepted, endBoundary.Metrics.ClickHouseAccepted)
 	report.ClickHouseWriteCallsDelta = deltaOrZero(initialBoundary.Metrics.WriteCalls, endBoundary.Metrics.WriteCalls)
 	report.ClickHouseWriteAttemptsDelta = deltaOrZero(initialBoundary.Metrics.WriteAttempts, endBoundary.Metrics.WriteAttempts)
@@ -537,6 +550,7 @@ type latencyExample struct {
 
 type liveSessionStatistics struct {
 	Samples     int       `json:"samples"`
+	Gaps        uint64    `json:"gapEvents"`
 	FutureDated uint64    `json:"futureDated"`
 	MinNs       int64     `json:"minNs"`
 	MaxNs       int64     `json:"maxNs"`
@@ -548,6 +562,7 @@ type liveStatistics struct {
 	ClockDomain          string                           `json:"clockDomain"`
 	Sessions             int                              `json:"sessions"`
 	Samples              int                              `json:"samples"`
+	Gaps                 uint64                           `json:"gapEvents"`
 	FutureDated          uint64                           `json:"futureDated"`
 	MinNs                int64                            `json:"minNs"`
 	P95Ns                int64                            `json:"p95Ns"`
@@ -586,6 +601,34 @@ func validateLiveWindow(statistics liveStatistics, expected []counterSnapshot, r
 	}
 	if total != statistics.Samples {
 		return fmt.Errorf("per-Session sample sum=%d, aggregate=%d", total, statistics.Samples)
+	}
+	return nil
+}
+
+func validateLiveGapEvidence(statistics liveStatistics, expected []counterSnapshot, start, end metricEvidence, persisted uint64) error {
+	total, deltas, err := mapDeltaSum(start.WebSocketGaps, end.WebSocketGaps, "WebSocket gaps")
+	if err != nil {
+		return err
+	}
+	for _, session := range expected {
+		if _, ok := start.WebSocketGaps[session.SessionID]; !ok {
+			return fmt.Errorf("Session %s has no start WebSocket gap baseline", session.SessionID)
+		}
+		if _, ok := end.WebSocketGaps[session.SessionID]; !ok {
+			return fmt.Errorf("Session %s has no end WebSocket gap value", session.SessionID)
+		}
+		if got := statistics.PerSession[session.SessionID].Gaps; got != deltas[session.SessionID] {
+			return fmt.Errorf("Session %s recorder gaps=%d, metric delta=%d", session.SessionID, got, deltas[session.SessionID])
+		}
+	}
+	if statistics.Gaps != total {
+		return fmt.Errorf("recorder gap events=%d, per-Session metric delta=%d", statistics.Gaps, total)
+	}
+	if total != 0 {
+		return fmt.Errorf("WebSocket live-delivery gaps=%d", total)
+	}
+	if statistics.Samples < 0 || uint64(statistics.Samples) != persisted {
+		return fmt.Errorf("live packet samples=%d, persisted packet delta=%d", statistics.Samples, persisted)
 	}
 	return nil
 }
@@ -938,6 +981,9 @@ type performanceReport struct {
 	LiveP95Latency               string                           `json:"liveP95Latency"`
 	MeanPacketBytes              float64                          `json:"meanPacketBytes"`
 	NegativeLatencySamples       uint64                           `json:"futureDatedCaptureTimestampSamples"`
+	LiveGapEvents                uint64                           `json:"liveGapEvents"`
+	WebSocketGapDeltas           map[string]uint64                `json:"webSocketGapDeltas"`
+	TotalWebSocketGaps           uint64                           `json:"totalWebSocketGaps"`
 	LiveClockDomain              string                           `json:"liveClockDomain"`
 	LiveMinLatency               string                           `json:"liveMinLatency"`
 	LiveMaxLatency               string                           `json:"liveMaxLatency"`
@@ -1104,6 +1150,26 @@ func TestSmokeAndAcceptanceOutputsAreSeparate(t *testing.T) {
 	}
 	if _, status := performanceDisposition(true, []string{"failed"}); status != "FAIL" {
 		t.Fatalf("failed acceptance status=%q", status)
+	}
+}
+
+func TestLiveAcceptanceRequiresZeroGapsAndEveryPersistedPacket(t *testing.T) {
+	expected := []counterSnapshot{{SessionID: "a"}}
+	start := metricEvidence{WebSocketGaps: map[string]uint64{"a": 10}}
+	end := metricEvidence{WebSocketGaps: map[string]uint64{"a": 10}}
+	statistics := liveStatistics{Samples: 100, Gaps: 0}
+	if err := validateLiveGapEvidence(statistics, expected, start, end, 100); err != nil {
+		t.Fatalf("zero-gap complete live evidence rejected: %v", err)
+	}
+	end.WebSocketGaps["a"] = 11
+	statistics.Gaps = 1
+	if err := validateLiveGapEvidence(statistics, expected, start, end, 100); err == nil {
+		t.Fatal("WebSocket gap was accepted")
+	}
+	end.WebSocketGaps["a"] = 10
+	statistics.Gaps = 0
+	if err := validateLiveGapEvidence(statistics, expected, start, end, 101); err == nil {
+		t.Fatal("missing live packet without a gap was accepted")
 	}
 }
 

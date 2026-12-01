@@ -15,6 +15,7 @@ const (
 	webSocketWriteWait  = 10 * time.Second
 	webSocketPongWait   = 60 * time.Second
 	webSocketPingPeriod = 50 * time.Second
+	webSocketBatchSize  = traffic.LiveBatchSize
 )
 
 func (r *Router) live(w http.ResponseWriter, req *http.Request) {
@@ -62,8 +63,6 @@ func (r *Router) live(w http.ResponseWriter, req *http.Request) {
 	defer connection.Close()
 	events, unsubscribe := r.deps.Hub.Subscribe(sessionID, r.deps.LiveQueueSize)
 	defer unsubscribe()
-	r.deps.Metrics.SetWebSocketQueue(sessionID, 0)
-	defer r.deps.Metrics.SetWebSocketQueue(sessionID, 0)
 
 	connection.SetReadLimit(1024)
 	_ = connection.SetReadDeadline(time.Now().Add(webSocketPongWait))
@@ -92,16 +91,27 @@ func (r *Router) live(w http.ResponseWriter, req *http.Request) {
 			if !ok {
 				return
 			}
-			if err := writeLiveEvent(connection, event); err != nil {
-				return
+			packets, pending, closed := collectLivePacketBatch(events, event)
+			if len(packets) != 0 {
+				if err := writeLivePackets(connection, packets); err != nil {
+					return
+				}
+			}
+			if pending != nil {
+				if err := writeLiveEvent(connection, *pending); err != nil {
+					return
+				}
+				if pending.Gap != nil {
+					r.deps.Metrics.WebSocketGap(pending.Gap.SessionID)
+				}
 			}
 			if hub, ok := r.deps.Hub.(interface{ QueueDepth(string) int }); ok {
 				r.deps.Metrics.SetWebSocketQueue(sessionID, float64(hub.QueueDepth(sessionID)))
 			} else {
 				r.deps.Metrics.SetWebSocketQueue(sessionID, float64(len(events)))
 			}
-			if event.Gap != nil {
-				r.deps.Metrics.WebSocketGap(event.Gap.SessionID)
+			if closed {
+				return
 			}
 		case <-pings.C:
 			_ = connection.SetWriteDeadline(time.Now().Add(webSocketWriteWait))
@@ -112,6 +122,50 @@ func (r *Router) live(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// collectLivePacketBatch drains only already-queued single-packet events and
+// never waits for more traffic. A gap or pre-batched event is written afterward,
+// preserving its exact position in the ordered stream.
+func collectLivePacketBatch(events <-chan traffic.LiveEvent, first traffic.LiveEvent) (packets []traffic.PacketRecord, pending *traffic.LiveEvent, closed bool) {
+	if first.Gap != nil || len(first.Batch) != 0 {
+		return nil, &first, false
+	}
+	if first.Packet == nil {
+		return nil, nil, false
+	}
+	packets = append(packets, *first.Packet)
+	for len(packets) < webSocketBatchSize {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				return packets, nil, true
+			}
+			if event.Gap != nil || len(event.Batch) != 0 {
+				return packets, &event, false
+			}
+			if event.Packet != nil {
+				packets = append(packets, *event.Packet)
+			}
+		default:
+			return packets, nil, false
+		}
+	}
+	return packets, nil, false
+}
+
+func writeLivePackets(connection *websocket.Conn, packets []traffic.PacketRecord) error {
+	_ = connection.SetWriteDeadline(time.Now().Add(webSocketWriteWait))
+	if len(packets) == 1 {
+		return connection.WriteJSON(map[string]any{
+			"type": "packet", "packet": makePacketDTO(packets[0], false),
+		})
+	}
+	dtos := make([]packetDTO, 0, len(packets))
+	for _, packet := range packets {
+		dtos = append(dtos, makePacketDTO(packet, false))
+	}
+	return connection.WriteJSON(map[string]any{"type": "batch", "packets": dtos})
+}
+
 func writeLiveEvent(connection *websocket.Conn, event traffic.LiveEvent) error {
 	_ = connection.SetWriteDeadline(time.Now().Add(webSocketWriteWait))
 	if event.Gap != nil {
@@ -119,10 +173,11 @@ func writeLiveEvent(connection *websocket.Conn, event traffic.LiveEvent) error {
 			"type": "gap", "sessionID": event.Gap.SessionID, "lastSequence": event.Gap.LastSequence,
 		})
 	}
+	if len(event.Batch) != 0 {
+		return writeLivePackets(connection, event.Batch)
+	}
 	if event.Packet != nil {
-		return connection.WriteJSON(map[string]any{
-			"type": "packet", "packet": makePacketDTO(*event.Packet, false),
-		})
+		return writeLivePackets(connection, []traffic.PacketRecord{*event.Packet})
 	}
 	return nil
 }
