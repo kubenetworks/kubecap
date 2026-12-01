@@ -6,9 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -29,6 +26,41 @@ const (
 	performanceQueueCapacity  = 10000
 )
 
+func TestLiveLatencyClockDomainProbe(t *testing.T) {
+	env := requireCluster(t)
+	sessions := env.StartPerformanceTraffic(t, "clock-domain-probe", 2, 100, false)
+	recorder, err := env.StartLiveRecorder(t, sessions, 0, 60*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recorder.Close()
+	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=1")
+	time.Sleep(60 * time.Second)
+	statistics := recorder.Statistics(t)
+	data, err := json.MarshalIndent(statistics, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(env.artifacts, "clock-domain-probe.json"), append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("in-VM probe domain=%s samples=%d negative=%d p95=%s min=%s max=%s meanBytes=%.1f readErrors=%d", statistics.ClockDomain, statistics.Samples, statistics.Negative, time.Duration(statistics.P95Ns), time.Duration(statistics.MinNs), time.Duration(statistics.MaxNs), statistics.MeanPacketBytes, statistics.ReadErrors)
+	count := statistics.Samples
+	negative := statistics.Negative
+	if statistics.ClockDomain != "kind-linux-vm" {
+		t.Fatalf("live recorder clock domain=%q, want kind-linux-vm", statistics.ClockDomain)
+	}
+	if statistics.ReadErrors != 0 {
+		t.Fatalf("live recorder WebSocket read errors=%d", statistics.ReadErrors)
+	}
+	if count == 0 {
+		t.Fatal("clock-domain probe received no live packets")
+	}
+	if negative != 0 {
+		t.Fatalf("mixed capture/receipt clock domains produced %d negative samples out of %d", negative, count)
+	}
+}
+
 func TestPerformanceAcceptance(t *testing.T) {
 	env := requirePerformanceCluster(t)
 	duration := durationEnvironment(t, "KUBECAP_E2E_PERF_DURATION", 30*time.Minute)
@@ -36,13 +68,11 @@ func TestPerformanceAcceptance(t *testing.T) {
 	pps := intEnvironment(t, "KUBECAP_E2E_PERF_PPS", 5000)
 	acceptanceEligible := duration == 30*time.Minute && warmup >= 2*time.Minute && pps == 5000
 	sessions := env.StartPerformanceTraffic(t, "performance-acceptance", 10, pps/2, false)
+	recorder, err := env.StartLiveRecorder(t, sessions, warmup, duration)
 	if len(sessions) != 10 {
 		t.Fatalf("Session count=%d, want 10", len(sessions))
 	}
 	client := env.Login(t, "viewpayload", env.baseURL)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	recorder, err := env.StartLiveRecorder(ctx, client, sessions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,15 +80,17 @@ func TestPerformanceAcceptance(t *testing.T) {
 	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=1")
 	t.Logf("performance warmup=%s measurement=%s targetCapturedPPS=%d", warmup, duration, pps)
 	time.Sleep(warmup)
-	recorder.Reset()
 	startCounters := env.PolicyCounters(t, "shop", "performance-acceptance")
 	start := time.Now()
 	memory := env.SampleServerRSS(t, duration, minDuration(30*time.Second, maxDuration(time.Second, duration/20)))
 	elapsed := time.Since(start)
 	endCounters := env.PolicyCounters(t, "shop", "performance-acceptance")
 	env.Kubectl(t, nil, "-n", "shop", "scale", "deployment/performance-traffic", "--replicas=0")
-	latencies, meanBytes, livePackets, negativeLatency := recorder.Statistics()
-	p95 := percentile95(latencies)
+	statistics := recorder.Statistics(t)
+	meanBytes := statistics.MeanPacketBytes
+	livePackets := statistics.Samples
+	negativeLatency := statistics.Negative
+	p95 := time.Duration(statistics.P95Ns)
 	maxRSS, monotonic := memoryStatistics(memory)
 	report := env.PerformanceReport(t, "performance-acceptance", acceptanceEligible, pps, elapsed, memory)
 	report.Warmup = warmup.String()
@@ -66,6 +98,10 @@ func TestPerformanceAcceptance(t *testing.T) {
 	report.LiveP95Latency = p95.String()
 	report.MeanPacketBytes = meanBytes
 	report.NegativeLatencySamples = negativeLatency
+	report.LiveClockDomain = statistics.ClockDomain
+	report.LiveMinLatency = time.Duration(statistics.MinNs).String()
+	report.LiveMaxLatency = time.Duration(statistics.MaxNs).String()
+	report.LiveReadErrors = statistics.ReadErrors
 	report.MaxServerRSSBytes = maxRSS
 	report.PostWarmupMonotonicGrowth = monotonic
 	report.StartCounters = startCounters
@@ -88,6 +124,9 @@ func TestPerformanceAcceptance(t *testing.T) {
 	}
 	if negativeLatency != 0 {
 		report.Errors = append(report.Errors, fmt.Sprintf("negative capture-to-live latency samples=%d", negativeLatency))
+	}
+	if statistics.ClockDomain != "kind-linux-vm" || statistics.ReadErrors != 0 {
+		report.Errors = append(report.Errors, fmt.Sprintf("live recorder domain=%q readErrors=%d", statistics.ClockDomain, statistics.ReadErrors))
 	}
 	if maxRSS == 0 || maxRSS > performanceServerRSSLimit {
 		report.Errors = append(report.Errors, fmt.Sprintf("Server maximum RSS=%d bytes, limit=%d", maxRSS, performanceServerRSSLimit))
@@ -303,121 +342,92 @@ spec:
 	return nil
 }
 
-type liveSample struct {
-	latency time.Duration
-	length  uint32
+type liveStatistics struct {
+	ClockDomain     string  `json:"clockDomain"`
+	Sessions        int     `json:"sessions"`
+	Samples         int     `json:"samples"`
+	Negative        uint64  `json:"negative"`
+	MinNs           int64   `json:"minNs"`
+	P95Ns           int64   `json:"p95Ns"`
+	MaxNs           int64   `json:"maxNs"`
+	MeanPacketBytes float64 `json:"meanPacketBytes"`
+	ReadErrors      uint64  `json:"readErrors"`
 }
 
 type liveRecorder struct {
-	mu              sync.Mutex
-	samples         []liveSample
-	negativeLatency uint64
-	connections     []*websocket.Conn
-	wait            sync.WaitGroup
-	cancel          context.CancelFunc
-	closeOnce       sync.Once
+	env       *clusterEnv
+	podName   string
+	closeOnce sync.Once
 }
 
-func (e *clusterEnv) StartLiveRecorder(parent context.Context, client *apiClient, sessions []kubecapv1.CaptureSession) (*liveRecorder, error) {
-	ctx, cancel := context.WithCancel(parent)
-	recorder := &liveRecorder{cancel: cancel}
-	base, _ := url.Parse(e.baseURL)
-	scheme := "ws"
-	if base.Scheme == "https" {
-		scheme = "wss"
-	}
-	tlsConfig := e.transport.TLSClientConfig.Clone()
-	tlsConfig.NextProtos = []string{"http/1.1"}
-	dialer := websocket.Dialer{TLSClientConfig: tlsConfig, NetDialContext: e.transport.DialContext, HandshakeTimeout: 15 * time.Second}
+// StartLiveRecorder runs the WebSocket client in the Kind Linux VM. Capture
+// timestamps and receipt timestamps therefore use the same kernel clock.
+func (e *clusterEnv) StartLiveRecorder(t *testing.T, sessions []kubecapv1.CaptureSession, warmup, duration time.Duration) (*liveRecorder, error) {
+	t.Helper()
+	token := strings.TrimSpace(string(e.Kubectl(t, nil, "-n", "shop", "create", "token", "viewpayload", "--duration=2h")))
+	ids := make([]string, 0, len(sessions))
 	for _, session := range sessions {
-		endpoint := &url.URL{Scheme: scheme, Host: base.Host, Path: "/api/v1/live", RawQuery: "namespace=shop&session=" + url.QueryEscape(session.Status.SessionID)}
-		header := http.Header{}
-		header.Set("Origin", e.baseURL)
-		for _, cookie := range client.http.Jar.Cookies(base) {
-			header.Add("Cookie", cookie.Name+"="+cookie.Value)
-		}
-		connection, response, err := dialer.DialContext(ctx, endpoint.String(), header)
-		if err != nil {
-			cancel()
-			for _, open := range recorder.connections {
-				_ = open.Close()
-			}
-			if response != nil {
-				body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-				_ = response.Body.Close()
-				return nil, fmt.Errorf("live WebSocket %s: %w: %s", session.Status.SessionID, err, body)
-			}
-			return nil, fmt.Errorf("live WebSocket %s: %w", session.Status.SessionID, err)
-		}
-		recorder.connections = append(recorder.connections, connection)
-		recorder.wait.Add(1)
-		go func() {
-			defer recorder.wait.Done()
-			for {
-				var event struct {
-					Type   string `json:"type"`
-					Packet *struct {
-						Timestamp time.Time `json:"timestamp"`
-						Length    uint32    `json:"length"`
-					} `json:"packet"`
-				}
-				if err := connection.ReadJSON(&event); err != nil {
-					return
-				}
-				if event.Type == "packet" && event.Packet != nil {
-					latency := time.Since(event.Packet.Timestamp)
-					recorder.mu.Lock()
-					recorder.samples = append(recorder.samples, liveSample{latency: latency, length: event.Packet.Length})
-					if latency < 0 {
-						recorder.negativeLatency++
-					}
-					recorder.mu.Unlock()
-				}
-			}
-		}()
+		ids = append(ids, session.Status.SessionID)
 	}
-	return recorder, nil
-}
-
-func (r *liveRecorder) Reset() {
-	r.mu.Lock()
-	r.samples = nil
-	r.negativeLatency = 0
-	r.mu.Unlock()
+	name := fmt.Sprintf("live-latency-%d", time.Now().UnixNano())
+	manifest := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: ingress-nginx
+  labels:
+    app.kubernetes.io/name: ingress-nginx
+    kubecap.io/e2e: live-latency
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: live-latency
+      image: kubecap-e2e-workload:test
+      imagePullPolicy: Never
+      command: ["/workload"]
+      args: ["live"]
+      env:
+        - {name: LIVE_SERVER, value: "http://kubecap-server.kubecap.svc:8080"}
+        - {name: LIVE_NAMESPACE, value: "shop"}
+        - {name: LIVE_SESSIONS, value: %q}
+        - {name: LIVE_WARMUP, value: %q}
+        - {name: LIVE_DURATION, value: %q}
+        - {name: KUBECAP_TOKEN, value: %q}
+      resources:
+        requests: {cpu: 100m, memory: 64Mi}
+`, name, strings.Join(ids, ","), warmup.String(), duration.String(), token)
+	e.Kubectl(t, []byte(manifest), "apply", "-f", "-")
+	return &liveRecorder{env: e, podName: name}, nil
 }
 
 func (r *liveRecorder) Close() {
 	r.closeOnce.Do(func() {
-		r.cancel()
-		for _, connection := range r.connections {
-			_ = connection.Close()
-		}
-		r.wait.Wait()
+		_, _ = r.env.kubectl(context.Background(), nil, "-n", "ingress-nginx", "delete", "pod", r.podName, "--ignore-not-found", "--wait=false")
 	})
 }
 
-func (r *liveRecorder) Statistics() ([]time.Duration, float64, int, uint64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	latencies := make([]time.Duration, 0, len(r.samples))
-	var totalBytes uint64
-	for _, sample := range r.samples {
-		latencies = append(latencies, sample.latency)
-		totalBytes += uint64(sample.length)
+func (r *liveRecorder) Statistics(t *testing.T) liveStatistics {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		output := r.env.Kubectl(t, nil, "-n", "ingress-nginx", "get", "pod", r.podName, "-o", "json")
+		var pod corev1.Pod
+		if err := json.Unmarshal(output, &pod); err != nil {
+			t.Fatal(err)
+		}
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			logs := r.env.Kubectl(t, nil, "-n", "ingress-nginx", "logs", r.podName)
+			var statistics liveStatistics
+			if err := json.Unmarshal(logs, &statistics); err != nil {
+				t.Fatalf("decode in-VM live statistics: %v; output=%s", err, logs)
+			}
+			return statistics
+		}
+		time.Sleep(time.Second)
 	}
-	mean := float64(0)
-	if len(r.samples) != 0 {
-		mean = float64(totalBytes) / float64(len(r.samples))
-	}
-	return latencies, mean, len(r.samples), r.negativeLatency
-}
-
-func percentile95(values []time.Duration) time.Duration {
-	if len(values) == 0 {
-		return 0
-	}
-	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
-	return values[int(float64(len(values)-1)*0.95)]
+	t.Fatalf("in-VM live recorder %s did not finish", r.podName)
+	return liveStatistics{}
 }
 
 type memorySample struct {
@@ -606,6 +616,10 @@ type performanceReport struct {
 	LiveP95Latency                 string            `json:"liveP95Latency"`
 	MeanPacketBytes                float64           `json:"meanPacketBytes"`
 	NegativeLatencySamples         uint64            `json:"negativeLatencySamples"`
+	LiveClockDomain                string            `json:"liveClockDomain"`
+	LiveMinLatency                 string            `json:"liveMinLatency"`
+	LiveMaxLatency                 string            `json:"liveMaxLatency"`
+	LiveReadErrors                 uint64            `json:"liveReadErrors"`
 	MaxServerRSSBytes              uint64            `json:"maxServerRSSBytes"`
 	PostWarmupMonotonicGrowth      bool              `json:"postWarmupMonotonicGrowth"`
 	MemorySamples                  []memorySample    `json:"memorySamples"`

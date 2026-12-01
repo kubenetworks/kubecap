@@ -86,16 +86,22 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 var sent atomic.Uint64
@@ -245,13 +251,152 @@ func generate() {
 	}
 }
 
+type liveResult struct {
+	ClockDomain     string  `json:"clockDomain"`
+	Sessions        int     `json:"sessions"`
+	Samples         int     `json:"samples"`
+	Negative        uint64  `json:"negative"`
+	MinNs           int64   `json:"minNs"`
+	P95Ns           int64   `json:"p95Ns"`
+	MaxNs           int64   `json:"maxNs"`
+	MeanPacketBytes float64 `json:"meanPacketBytes"`
+	ReadErrors      uint64  `json:"readErrors"`
+}
+
+type liveCollector struct {
+	mu         sync.Mutex
+	latencies  []time.Duration
+	totalBytes uint64
+	negative   uint64
+	readErrors uint64
+	minimum    time.Duration
+	maximum    time.Duration
+}
+
+func durationSetting(key, fallback string) time.Duration {
+	value, err := time.ParseDuration(env(key, fallback))
+	if err != nil || value < 0 { log.Fatalf("invalid %s", key) }
+	return value
+}
+
+func (c *liveCollector) add(latency time.Duration, length uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.latencies) == 0 || latency < c.minimum { c.minimum = latency }
+	if len(c.latencies) == 0 || latency > c.maximum { c.maximum = latency }
+	if latency < 0 { c.negative++ }
+	c.latencies = append(c.latencies, latency)
+	c.totalBytes += uint64(length)
+}
+
+func (c *liveCollector) readError() {
+	c.mu.Lock()
+	c.readErrors++
+	c.mu.Unlock()
+}
+
+func (c *liveCollector) result(sessions int) liveResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	result := liveResult{ClockDomain: "kind-linux-vm", Sessions: sessions, Samples: len(c.latencies), Negative: c.negative, ReadErrors: c.readErrors, MinNs: c.minimum.Nanoseconds(), MaxNs: c.maximum.Nanoseconds()}
+	if len(c.latencies) != 0 {
+		sort.Slice(c.latencies, func(i, j int) bool { return c.latencies[i] < c.latencies[j] })
+		result.P95Ns = c.latencies[int(float64(len(c.latencies)-1)*0.95)].Nanoseconds()
+		result.MeanPacketBytes = float64(c.totalBytes) / float64(len(c.latencies))
+	}
+	return result
+}
+
+func liveLogin(server string) string {
+	body, _ := json.Marshal(map[string]string{"token": env("KUBECAP_TOKEN", "")})
+	request, err := http.NewRequest(http.MethodPost, server+"/api/v1/auth/token", bytes.NewReader(body))
+	if err != nil { log.Fatal(err) }
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Origin", server)
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	if err != nil { log.Fatal(err) }
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		log.Fatalf("live Token login returned %d: %s", response.StatusCode, message)
+	}
+	var cookies []string
+	for _, cookie := range response.Cookies() {
+		if cookie.Name == "kubecap_session" || cookie.Name == "kubecap_csrf" { cookies = append(cookies, cookie.Name+"="+cookie.Value) }
+	}
+	if len(cookies) != 2 { log.Fatal("live Token login did not return both cookies") }
+	return strings.Join(cookies, "; ")
+}
+
+// live records real WebSocket receipt latency inside the Kind Linux VM. No
+// host timestamp, clamping, offset subtraction, or negative-sample filtering is used.
+func live() {
+	server := strings.TrimRight(env("LIVE_SERVER", "http://kubecap-server.kubecap.svc:8080"), "/")
+	namespace := env("LIVE_NAMESPACE", "shop")
+	sessionValues := strings.Split(env("LIVE_SESSIONS", ""), ",")
+	if len(sessionValues) == 0 || sessionValues[0] == "" { log.Fatal("LIVE_SESSIONS is required") }
+	warmup := durationSetting("LIVE_WARMUP", "2m")
+	duration := durationSetting("LIVE_DURATION", "30m")
+	if duration <= 0 { log.Fatal("LIVE_DURATION must be positive") }
+	cookie := liveLogin(server)
+	scheme := "ws"
+	if strings.HasPrefix(server, "https://") { scheme = "wss" }
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	var connections []*websocket.Conn
+	for _, session := range sessionValues {
+		endpoint := fmt.Sprintf("%s://%s/api/v1/live?namespace=%s&session=%s", scheme, strings.TrimPrefix(strings.TrimPrefix(server, "http://"), "https://"), url.QueryEscape(namespace), url.QueryEscape(session))
+		header := http.Header{}
+		header.Set("Origin", server)
+		header.Set("Cookie", cookie)
+		connection, response, err := dialer.Dial(endpoint, header)
+		if err != nil {
+			for _, open := range connections { _ = open.Close() }
+			if response != nil { _ = response.Body.Close() }
+			log.Fatalf("live WebSocket %s: %v", session, err)
+		}
+		connections = append(connections, connection)
+	}
+	collector := &liveCollector{}
+	collectFrom := time.Now().Add(warmup)
+	deadline := collectFrom.Add(duration)
+	var wait sync.WaitGroup
+	for _, connection := range connections {
+		wait.Add(1)
+		go func(connection *websocket.Conn) {
+			defer wait.Done()
+			for {
+				var event struct {
+					Type string `json:"type"`
+					Packet *struct {
+						Timestamp time.Time `json:"timestamp"`
+						Length uint32 `json:"length"`
+					} `json:"packet"`
+				}
+				if err := connection.ReadJSON(&event); err != nil {
+					if time.Now().Before(deadline) { collector.readError() }
+					return
+				}
+				if event.Type != "packet" || event.Packet == nil { continue }
+				received := time.Now()
+				if received.Before(collectFrom) || received.After(deadline) { continue }
+				collector.add(received.Sub(event.Packet.Timestamp), event.Packet.Length)
+			}
+		}(connection)
+	}
+	time.Sleep(time.Until(deadline))
+	for _, connection := range connections { _ = connection.Close() }
+	wait.Wait()
+	_ = json.NewEncoder(os.Stdout).Encode(collector.result(len(connections)))
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	if len(os.Args) != 2 { log.Fatal("usage: workload serve|generate") }
+	if len(os.Args) != 2 { log.Fatal("usage: workload serve|generate|live") }
 	switch os.Args[1] {
 	case "serve": serve()
 	case "generate": generate()
-	default: log.Fatal("usage: workload serve|generate")
+	case "live": live()
+	default: log.Fatal("usage: workload serve|generate|live")
 	}
 }
 GO
@@ -260,7 +405,7 @@ FROM scratch
 COPY workload /workload
 ENTRYPOINT ["/workload"]
 DOCKERFILE
-CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags='-s -w' -o "$WORKLOAD_SRC/workload" "$WORKLOAD_SRC/main.go"
+CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go -C "$ROOT" build -trimpath -ldflags='-s -w' -o "$WORKLOAD_SRC/workload" "$WORKLOAD_SRC/main.go"
 docker build --platform "linux/$(go env GOARCH)" -t kubecap-e2e-workload:test "$WORKLOAD_SRC"
 mkdir -p "$WORKLOAD_SRC/invalid-bpf"
 printf 'invalid eBPF object for fallback testing\n' >"$WORKLOAD_SRC/invalid-bpf/bpf_amd64.o"
