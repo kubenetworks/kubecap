@@ -44,7 +44,17 @@ RED: the focused Finding 5 run failed on missing `FinalFlushTimeout`, `flushInte
 
 GREEN: `go test ./internal/ingest ./internal/controller ./internal/agent/rpc ./internal/agent/libpcap ./cmd/kubecap-server` and `go test -race` for the same packages passed. `go test -race ./cmd/kubecap-server -run TestShutdownServerFlushesPendingIngestionWithLiveContextBeforeClose -count=20` passed. Linux container `go test ./internal/agent/ebpf` passed in full. Tests exercise the real RPC finish, ingester, controller stop ordering, and `shutdownServer`; the pending-batch Store is a test double, not a live ClickHouse integration run.
 
-## Findings 6–10 and must-fix minors
+## Finding 6 — Server-wide memory and auth bounds: FIXED
+
+A concurrency-safe `protocol.ReservationBudget` now backs every Session reassembler owned by the Server's single Ingester. Production defaults to one 512 MiB aggregate ledger while each reassembler retains its own Session-qualified connection/flow maps. Reservations are atomic under concurrent pressure, per-flow and connection limits remain enforced, and `Close` releases exactly the ending Session's charges. Production pressure gauges and memory/flow/connection limit counters are called by the actual ingestion factory.
+
+Auth sessions have full expiry sweeps on both reads and writes, 4,096 global and 128 per-user fresh-session caps, and reject capacity without evicting another user's session. SAR entries have full expiry sweeps, 4,096 global and 512 per-user caps; cache pressure skips caching but still returns a fresh fail-closed SAR result, and API failures remain uncached. CSRF records are swept on login and validation and capped at 4,096. Login uses bounded one-minute fixed windows (10 per actual peer IP, 100 process-global, at most 1,024 peer records), returns 429 with `Retry-After` before TokenReview, and does not trust forwarded headers. Existing Origin, CSRF, redaction, and export defenses are unchanged.
+
+RED: the Finding 6 focused run failed on missing shared-budget APIs/configuration, auth capacity fields/errors, and Router throttle/clock/CSRF controls.
+
+GREEN: `go test ./internal/protocol ./internal/ingest ./internal/auth ./internal/serverapi` passed, including cross-Session pressure/reclamation, production metrics, never-revisited fake-clock expiry, capacity, and pre-TokenReview throttle tests. `go test -race ./internal/protocol ./internal/ingest ./internal/auth ./internal/serverapi` passed. The complete existing API security suite passed after the Router changes.
+
+## Findings 7–10 and must-fix minors
 
 In progress. No completion claim yet.
 

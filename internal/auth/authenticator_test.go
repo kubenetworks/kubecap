@@ -123,6 +123,38 @@ func TestSessionStoreExpiresEntries(t *testing.T) {
 	}
 }
 
+func TestSessionStoreSweepsNeverRevisitedEntriesAndBoundsCapacity(t *testing.T) {
+	now := time.Unix(1000, 0)
+	store := NewSessionStore(timeHour)
+	store.now = func() time.Time { return now }
+	store.maxEntries = 2
+	store.maxPerUser = 1
+	alice, err := store.Put(Identity{Username: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(Identity{Username: "alice"}); !errors.Is(err, ErrSessionCapacity) {
+		t.Fatalf("second fresh alice session error=%v, want per-user capacity", err)
+	}
+	now = now.Add(2 * time.Hour)
+	if _, err := store.Put(Identity{Username: "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	_, retained := store.sessions[alice]
+	count := len(store.sessions)
+	store.mu.Unlock()
+	if retained || count != 1 {
+		t.Fatalf("never-revisited expired session retained=%v total=%d", retained, count)
+	}
+	if _, err := store.Put(Identity{Username: "carol"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(Identity{Username: "dave"}); !errors.Is(err, ErrSessionCapacity) {
+		t.Fatalf("global capacity error=%v, want ErrSessionCapacity", err)
+	}
+}
+
 func TestSessionStoreCopiesIdentitiesAndDeletesSessions(t *testing.T) {
 	store := NewSessionStore(timeHour)
 	groups := []string{"developers"}

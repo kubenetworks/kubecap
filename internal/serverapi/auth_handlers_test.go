@@ -172,6 +172,7 @@ func (c *countingListClient) List(ctx context.Context, list ctrlclient.ObjectLis
 
 type apiTest struct {
 	handler       http.Handler
+	router        *Router
 	authenticator *auth.Authenticator
 	authorizer    *auth.Authorizer
 	sessions      *auth.SessionStore
@@ -182,6 +183,7 @@ type apiTest struct {
 	metrics       *prometheus.Registry
 	audit         *syncBuffer
 	allowed       map[string]bool
+	tokenReviews  atomic.Int64
 	kubeReady     func(context.Context) error
 	clickReady    func(context.Context) error
 }
@@ -205,6 +207,7 @@ func newAPITest(t *testing.T, secureCookies ...bool) *apiTest {
 
 	tokenClient := kubernetesfake.NewSimpleClientset()
 	tokenClient.Fake.PrependReactor("create", "tokenreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		at.tokenReviews.Add(1)
 		review := action.(k8stesting.CreateAction).GetObject().(*authenticationv1.TokenReview)
 		review.Status.Authenticated = review.Spec.Token == "valid-token"
 		if review.Status.Authenticated {
@@ -258,7 +261,7 @@ func newAPITest(t *testing.T, secureCookies ...bool) *apiTest {
 		recorder: at.policyWrites,
 	}
 
-	at.handler = NewRouter(Dependencies{
+	at.router = newRouter(Dependencies{
 		Authenticator:       at.authenticator,
 		Authorizer:          at.authorizer,
 		Store:               at.store,
@@ -272,6 +275,7 @@ func newAPITest(t *testing.T, secureCookies ...bool) *apiTest {
 		SecureCookies:       len(secureCookies) != 0 && secureCookies[0],
 		LiveQueueSize:       16,
 	})
+	at.handler = withStatic(at.router)
 	return at
 }
 
@@ -339,6 +343,65 @@ func (at *apiTest) serve(req *http.Request) *httptest.ResponseRecorder {
 	rr := httptest.NewRecorder()
 	at.handler.ServeHTTP(rr, req)
 	return rr
+}
+
+func TestLoginThrottlesPeerBeforeTokenReview(t *testing.T) {
+	at := newAPITest(t)
+	at.router.loginPerPeer = 2
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, rr := at.login(t, "valid-token", false); rr.Code != http.StatusOK {
+			t.Fatalf("login %d status=%d", attempt, rr.Code)
+		}
+	}
+	_, rr := at.login(t, "valid-token", false)
+	if rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("throttled login status=%d headers=%v", rr.Code, rr.Header())
+	}
+	if got := at.tokenReviews.Load(); got != 2 {
+		t.Fatalf("TokenReviews=%d, want throttled request rejected before API call", got)
+	}
+}
+
+func TestLoginReclaimsNeverRevisitedCSRFAndBoundsCapacity(t *testing.T) {
+	at := newAPITest(t)
+	now := time.Now()
+	at.router.now = func() time.Time { return now }
+	first, rr := at.login(t, "valid-token", false)
+	if rr.Code != http.StatusOK {
+		t.Fatal(rr.Code)
+	}
+	now = now.Add(9 * time.Hour)
+	_, rr = at.login(t, "valid-token", false)
+	if rr.Code != http.StatusOK {
+		t.Fatal(rr.Code)
+	}
+	at.router.csrfMu.Lock()
+	_, retained := at.router.csrf[first.session.Value]
+	count := len(at.router.csrf)
+	at.router.csrfMu.Unlock()
+	if retained || count != 1 {
+		t.Fatalf("expired CSRF retained=%v count=%d", retained, count)
+	}
+
+	at.router.maxCSRF = 1
+	now = time.Now()
+	at.router.csrfMu.Lock()
+	at.router.csrf = make(map[string]csrfRecord)
+	at.router.csrfMu.Unlock()
+	first, _ = at.login(t, "valid-token", false)
+	_, rr = at.login(t, "valid-token", false)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("CSRF-cap login status=%d, want 429", rr.Code)
+	}
+	if _, ok := at.sessions.Get(first.session.Value); !ok {
+		t.Fatal("capacity rejection evicted the existing session")
+	}
+	at.router.csrfMu.Lock()
+	count = len(at.router.csrf)
+	at.router.csrfMu.Unlock()
+	if count != 1 {
+		t.Fatalf("CSRF capacity count=%d, want 1", count)
+	}
 }
 
 func TestLoginSetsSecureOpaqueCookiesAndDoesNotEchoToken(t *testing.T) {

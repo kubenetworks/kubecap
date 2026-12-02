@@ -161,13 +161,22 @@ type Reassembler struct {
 	maxHTTPRequests       int
 	maxDNSQueries         int
 	expiry                expiryHeap
+	budget                *ReservationBudget
 }
 
 func NewReassembler(perFlow, global int) *Reassembler {
+	return NewReassemblerWithBudget(perFlow, NewReservationBudget(global, nil))
+}
+
+func NewReassemblerWithBudget(perFlow int, budget *ReservationBudget) *Reassembler {
+	if budget == nil {
+		budget = NewReservationBudget(DefaultGlobalLimit, nil)
+	}
 	return &Reassembler{
-		perFlow: perFlow, global: global, flows: make(map[uint64]*flowState),
+		perFlow: perFlow, global: budget.Limit(), flows: make(map[uint64]*flowState),
 		now: time.Now, maxConnections: DefaultConnectionLimit,
 		maxHTTPRequests: defaultMaxHTTPRequests, maxDNSQueries: defaultMaxDNSQueries,
+		budget: budget,
 	}
 }
 
@@ -218,6 +227,16 @@ func (r *Reassembler) HasConnection(connectionID uint64) bool {
 	r.expireIdle(r.now())
 	_, exists := r.flows[connectionID]
 	return exists
+}
+
+// Close releases all reservations owned by this Session without touching other
+// Sessions that happen to use the same numeric connection IDs.
+func (r *Reassembler) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range r.flows {
+		r.removeConnectionLocked(id)
+	}
 }
 
 func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []ApplicationMessage {
@@ -303,6 +322,7 @@ func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []Appl
 
 func (r *Reassembler) createConnectionLocked(id uint64, now time.Time, legacy bool) *flowState {
 	if r.maxConnections <= 0 || len(r.flows) >= r.maxConnections {
+		r.budget.ReportLimit("connections")
 		return nil
 	}
 	flow := &flowState{
@@ -337,7 +357,18 @@ func (r *Reassembler) expireIdle(now time.Time) {
 }
 
 func (r *Reassembler) reserve(flow *flowState, count int) bool {
-	if count < 0 || r.perFlow < 0 || r.global < 0 || count > r.perFlow-flow.buffered || count > r.global-r.used {
+	if count < 0 || r.perFlow < 0 || r.global < 0 {
+		return false
+	}
+	if count > r.perFlow-flow.buffered {
+		r.budget.ReportLimit("flow")
+		return false
+	}
+	if count > r.global-r.used {
+		r.budget.ReportLimit("memory")
+		return false
+	}
+	if !r.budget.Reserve(count) {
 		return false
 	}
 	flow.buffered += count
@@ -346,8 +377,12 @@ func (r *Reassembler) reserve(flow *flowState, count int) bool {
 }
 
 func (r *Reassembler) release(flow *flowState, count int) {
+	if count < 0 {
+		return
+	}
 	flow.buffered -= count
 	r.used -= count
+	r.budget.Release(count)
 }
 
 func (r *Reassembler) reserveMetadata(flow *flowState, count int) bool {
@@ -973,20 +1008,17 @@ func (r *Reassembler) httpHint(flow *flowState) *httpRequestContext {
 func (r *Reassembler) enqueueHTTP(flow *flowState, request *httpRequestContext) {
 	cost := correlationEntryBytes + len(request.method) + len(request.target) + len(request.redactedTarget)
 	request.chargedBytes = cost
-	if r.maxHTTPRequests <= 0 || len(flow.httpRequests) >= r.maxHTTPRequests ||
-		(!flow.legacy && !r.canReserveCorrelation(flow, cost)) {
+	if r.maxHTTPRequests <= 0 || len(flow.httpRequests) >= r.maxHTTPRequests {
+		r.budget.ReportLimit("flow")
 		r.disableConnection(flow)
 		return
 	}
 	request.charged = !flow.legacy
-	if request.charged {
-		r.reserve(flow, cost)
+	if request.charged && !r.reserve(flow, cost) {
+		r.disableConnection(flow)
+		return
 	}
 	flow.httpRequests = append(flow.httpRequests, request)
-}
-
-func (r *Reassembler) canReserveCorrelation(flow *flowState, cost int) bool {
-	return cost <= r.perFlow-flow.buffered && cost <= r.global-r.used
 }
 
 func (r *Reassembler) finishHTTPResponse(flow *flowState, previous *httpRequestContext) {
@@ -1141,13 +1173,14 @@ func (r *Reassembler) enqueueDNS(flow *flowState, request dnsRequestContext) {
 		return
 	}
 	request.chargedBytes = correlationEntryBytes + len(request.question)
-	if r.maxDNSQueries <= 0 || r.dnsQueryCount(flow) >= r.maxDNSQueries ||
-		(request.charged && !r.canReserveCorrelation(flow, request.chargedBytes)) {
+	if r.maxDNSQueries <= 0 || r.dnsQueryCount(flow) >= r.maxDNSQueries {
+		r.budget.ReportLimit("flow")
 		r.disableConnection(flow)
 		return
 	}
-	if request.charged {
-		r.reserve(flow, request.chargedBytes)
+	if request.charged && !r.reserve(flow, request.chargedBytes) {
+		r.disableConnection(flow)
+		return
 	}
 	flow.dnsQueries[request.id] = append(flow.dnsQueries[request.id], request)
 }
