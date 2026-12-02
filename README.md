@@ -188,7 +188,7 @@ Without Ingress, use `kubectl -n shop get capturepolicies` and `kubectl -n shop 
 | `storeRaw` | Default true. False stores metadata/messages without raw packet bytes. |
 | `maxPacketsPerSecond`, `maxBytesPerSecond` | Per-Session agent rate limits; excess traffic is counted as dropped. |
 
-Defaults also include an ingestion queue of 10000 packets, ClickHouse batches of up to 5000 packets every 500 ms, a live client queue of 256 events, one Server-global 512 MiB reassembly reservation budget, metadata TTL of 168 hours, and raw TTL of 24 hours. Auth sessions, CSRF state, SAR cache entries, login windows, and browser recovery are bounded and expiry-swept. Tune resources and retention for the actual workload; these defaults are not a capacity guarantee.
+Defaults also include an ingestion queue of 10000 packets, ClickHouse batches of up to 5000 packets every 500 ms, a live client queue of 256 events, one Server-global 512 MiB reassembly reservation budget, metadata TTL of 168 hours, and raw TTL of 24 hours. Auth sessions, CSRF state, SAR cache entries, login windows, and browser recovery are bounded and expiry-swept. Login defaults to 10 attempts/minute per peer and 100/minute process-wide; `server.loginPerPeerPerMinute` and `server.loginGlobalPerMinute` are explicit positive overrides for controlled environments, not a default disable switch. Tune resources and retention for the actual workload; these defaults are not a capacity guarantee.
 
 CaptureSession status reports phase, capture mode, fallback reason, immutable Pod identity, generation, and received/written/dropped counters. Drops include agent rate/ring-buffer/queue loss and ingestion/write/abandonment loss. An outage is visible in status rather than being presented as lossless capture.
 

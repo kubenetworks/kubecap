@@ -67,6 +67,10 @@ spec:
               value: {{ .Values.ingress.enabled | quote }}
             - name: ADMIN_PORT
               value: {{ .Values.server.adminPort | quote }}
+            - name: LOGIN_PER_PEER_PER_MINUTE
+              value: {{ .Values.server.loginPerPeerPerMinute | quote }}
+            - name: LOGIN_GLOBAL_PER_MINUTE
+              value: {{ .Values.server.loginGlobalPerMinute | quote }}
             - name: INGEST_QUEUE_SIZE
               value: {{ .Values.server.ingest.queueSize | quote }}
             - name: CLICKHOUSE_BATCH_SIZE
