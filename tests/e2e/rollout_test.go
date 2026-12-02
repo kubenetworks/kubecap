@@ -25,6 +25,7 @@ import (
 	"time"
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	"github.com/kubenetworks/kubecap/internal/controller"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -354,16 +355,17 @@ func TestPCAPExportOpensWithTcpdump(t *testing.T) {
 }
 
 type clusterEnv struct {
-	kubeconfig  string
-	root        string
-	artifacts   string
-	baseURL     string
-	ingressCA   string
-	cli         string
-	kubectlCLI  string
-	transport   *http.Transport
-	clients     map[string]*apiClient
-	rolloutUIDs map[string]map[string]bool
+	kubeconfig   string
+	root         string
+	artifacts    string
+	baseURL      string
+	ingressCA    string
+	cli          string
+	kubectlCLI   string
+	transport    *http.Transport
+	clients      map[string]*apiClient
+	rolloutUIDs  map[string]map[string]bool
+	policyHashes map[string]string
 }
 
 func requireCluster(t *testing.T) *clusterEnv {
@@ -417,6 +419,7 @@ func requireCluster(t *testing.T) *clusterEnv {
 		kubeconfig: kubeconfig, root: filepath.Clean(filepath.Join(filepath.Dir(filename), "../..")), artifacts: artifacts,
 		baseURL: strings.TrimRight(baseURL, "/"), ingressCA: caPath, cli: os.Getenv("KUBECAP_E2E_CLI"), kubectlCLI: os.Getenv("KUBECAP_E2E_KUBECTL_CLI"),
 		transport: transport, clients: map[string]*apiClient{}, rolloutUIDs: map[string]map[string]bool{},
+		policyHashes: map[string]string{},
 	}
 	if env.cli == "" || env.kubectlCLI == "" {
 		t.Fatal("e2e setup is missing: set KUBECAP_E2E_CLI and KUBECAP_E2E_KUBECTL_CLI to locally built production binaries")
@@ -472,6 +475,7 @@ func (e *clusterEnv) ApplyPolicy(t *testing.T, policy *kubecapv1.CapturePolicy) 
 		t.Fatal(err)
 	}
 	e.Kubectl(t, data, "apply", "-f", "-")
+	e.policyHashes[policy.Name] = controller.ConfigurationHash(policy.Spec)
 	t.Cleanup(func() {
 		_, _ = e.kubectl(context.Background(), nil, "-n", policy.Namespace, "delete", "capturepolicy", policy.Name, "--ignore-not-found", "--wait=false")
 	})
@@ -579,7 +583,7 @@ func (e *clusterEnv) WaitForPolicySession(t *testing.T, namespace, workload, pol
 				continue
 			}
 			for _, session := range e.Sessions(t, namespace) {
-				if session.Spec.PolicyRef == policy && session.Spec.PodUID == string(pod.UID) && session.Status.Phase == "Running" && session.Status.SessionID != "" && (mode == "" || session.Status.CaptureMode == mode) {
+				if session.Spec.PolicyRef == policy && session.Spec.PodUID == string(pod.UID) && session.Status.Phase == "Running" && session.Status.SessionID != "" && session.Annotations["kubecap.io/config-hash"] == e.policyHashes[policy] && (mode == "" || session.Status.CaptureMode == mode) {
 					return string(pod.UID)
 				}
 			}
@@ -608,7 +612,7 @@ func (e *clusterEnv) WaitForNewSession(t *testing.T, namespace, workload, policy
 			if string(pod.UID) == oldUID || e.rolloutUIDs[namespace+"/"+workload][string(pod.UID)] || !podReady(pod) {
 				continue
 			}
-			if session := sessionForUID(e.Sessions(t, namespace), string(pod.UID), true); session != nil && session.Spec.PolicyRef == policy && session.Status.SessionID != "" {
+			if session := sessionForUID(e.Sessions(t, namespace), string(pod.UID), true); session != nil && session.Spec.PolicyRef == policy && session.Status.SessionID != "" && session.Annotations["kubecap.io/config-hash"] == e.policyHashes[policy] {
 				return string(pod.UID)
 			}
 		}
