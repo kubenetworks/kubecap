@@ -170,7 +170,9 @@ func writeLiveEvent(connection *websocket.Conn, event traffic.LiveEvent) error {
 	_ = connection.SetWriteDeadline(time.Now().Add(webSocketWriteWait))
 	if event.Gap != nil {
 		return connection.WriteJSON(map[string]any{
-			"type": "gap", "sessionID": event.Gap.SessionID, "lastSequence": event.Gap.LastSequence,
+			"type": "gap", "sessionID": event.Gap.SessionID, "generation": event.Gap.Generation,
+			"fromSequence": event.Gap.FirstSequence, "throughSequence": event.Gap.ThroughSequence,
+			"lastSequence": event.Gap.LastSequence, "ranges": event.Gap.Ranges,
 		})
 	}
 	if len(event.Batch) != 0 {

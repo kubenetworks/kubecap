@@ -9,6 +9,7 @@ import type {
   AuthSession,
   ByteRange,
   CaptureSession,
+  GapRange,
   LiveEvent,
   LiveStatus,
   Packet,
@@ -49,7 +50,33 @@ const emptyDraft: FilterDraft = {
 
 const previewSession: AuthSession = { identity: 'Preview', groups: [], expires: '', csrfToken: '' };
 const maxPackets = 5000;
+const maxQueuedGaps = 16;
 type GapEvent = Extract<LiveEvent, { type: 'gap' }>;
+
+function gapRanges(gap: GapEvent): GapRange[] {
+  if (gap.ranges?.length) return gap.ranges;
+  const through = gap.throughSequence ?? Number.MAX_SAFE_INTEGER;
+  return [{ generation: gap.generation ?? 0, fromSequence: gap.fromSequence ?? gap.lastSequence, throughSequence: through }];
+}
+
+function packetInGap(packet: Packet, gap: GapEvent): boolean {
+  if (packet.sessionID !== gap.sessionID) return false;
+  return gapRanges(gap).some((range) =>
+    (range.generation === 0 || packet.generation === range.generation) &&
+    packet.sequence >= range.fromSequence && packet.sequence <= range.throughSequence,
+  );
+}
+
+function gapIdentity(gap: GapEvent): string {
+  return `${gap.sessionID}:${JSON.stringify(gapRanges(gap))}`;
+}
+
+function fullSessionGap(gap: GapEvent): GapEvent {
+  return {
+    type: 'gap', sessionID: gap.sessionID, generation: 0, fromSequence: 0,
+    throughSequence: Number.MAX_SAFE_INTEGER, lastSequence: Number.MAX_SAFE_INTEGER,
+  };
+}
 
 function packetKey(packet: Packet): string {
   return `${packet.sessionID}:${packet.generation}:${packet.sequence}`;
@@ -261,7 +288,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     try {
       const from = '1970-01-01T00:00:00.000Z';
       const to = new Date().toISOString();
-      const collected: Packet[] = [];
+      let collected: Packet[] = [];
       let cursor: string | undefined;
       do {
         const page = await client.listPackets({
@@ -274,11 +301,10 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
           limit: 1000,
         });
         if (generation !== authGeneration.current || query !== queryGeneration.current) return;
-        for (const candidate of page.packets) {
-          if (candidate.sessionID === gap.sessionID && candidate.sequence >= gap.lastSequence && liveMatches(candidate, filtersRef.current)) {
-            collected.push(candidate);
-          }
-        }
+        const matching = page.packets.filter((candidate) => packetInGap(candidate, gap) && liveMatches(candidate, filtersRef.current));
+        // Merge one bounded page at a time. Recovery never accumulates an
+        // epoch-sized side slice, and the canonical display window stays fixed.
+        collected = mergePackets(collected, matching);
         if (page.nextCursor && page.nextCursor === cursor) throw new Error('recovery cursor did not advance');
         cursor = page.nextCursor || undefined;
       } while (cursor);
@@ -313,11 +339,23 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
 
   const receiveGap = useCallback((gap: GapEvent) => {
     if (outstandingGap.current || recovering.current) {
-      const duplicate = outstandingGap.current?.lastSequence === gap.lastSequence && outstandingGap.current.sessionID === gap.sessionID;
-      const queued = queuedGaps.current.some((item) => item.lastSequence === gap.lastSequence && item.sessionID === gap.sessionID);
+      const identity = gapIdentity(gap);
+      const duplicate = outstandingGap.current && gapIdentity(outstandingGap.current) === identity;
+      const queued = queuedGaps.current.some((item) => gapIdentity(item) === identity);
       if (!duplicate && !queued) {
-        queuedGaps.current.push(gap);
-        queuedGaps.current.sort((left, right) => left.lastSequence - right.lastSequence);
+        if (queuedGaps.current.some((item) => item.generation === 0 && item.fromSequence === 0)) return;
+        if (queuedGaps.current.length >= maxQueuedGaps) {
+          // Bound gap state without losing completeness: an overflowing queue
+          // becomes one all-generation reconciliation of the same Session.
+          queuedGaps.current = [fullSessionGap(gap)];
+        } else {
+          queuedGaps.current.push(gap);
+          queuedGaps.current.sort((left, right) => {
+            const a = gapRanges(left)[0];
+            const b = gapRanges(right)[0];
+            return left.sessionID.localeCompare(right.sessionID) || a.generation - b.generation || a.fromSequence - b.fromSequence || a.throughSequence - b.throughSequence;
+          });
+        }
       }
       return;
     }
@@ -345,8 +383,10 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         return;
       }
       if (event.packet.sessionID !== session || !liveMatches(event.packet, filtersRef.current)) return;
-      if (recovering.current) recoveryPackets.current.push(event.packet);
-      else upsertPackets([event.packet]);
+      if (recovering.current) {
+        recoveryPackets.current.push(event.packet);
+        if (recoveryPackets.current.length > maxPackets) recoveryPackets.current = recoveryPackets.current.slice(-maxPackets);
+      } else upsertPackets([event.packet]);
     }, (status) => { if (active) setLiveStatus(status); });
     return () => { active = false; close(); };
   }, [activeNamespace, auth, client, injectedClient, preview, receiveGap, session, upsertPackets]);
