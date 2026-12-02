@@ -781,7 +781,9 @@ func TestManagerCancellationStillRequestsRemoteDrainBeforeStreamCancellation(t *
 	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return agent.requestCount() == 1 })
+	waitFor(t, func() bool {
+		return agent.requestCount() == 1 && readSession(t, c, session).Status.Phase == phaseRunning
+	})
 	cancelRoot()
 	reconciler.stopAll()
 	select {
