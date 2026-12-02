@@ -4,11 +4,13 @@ import type {
   LiveEvent,
   LiveStatus,
   LiveWireEvent,
+  MessageFilter,
   Packet,
   PacketFilter,
   PacketPage,
   PolicyInput,
   PolicyResource,
+  ProtocolMessage,
   Workload,
 } from './types';
 
@@ -60,6 +62,15 @@ function packetQuery(filter: PacketFilter): string {
 
 export async function listPackets(filter: PacketFilter, fetchImpl: Fetch = globalThis.fetch): Promise<PacketPage> {
   return requestJSON(`/api/v1/packets?${packetQuery(filter)}`, {}, fetchImpl);
+}
+
+export async function listMessages(filter: MessageFilter, fetchImpl: Fetch = globalThis.fetch): Promise<ProtocolMessage[]> {
+  const query = new URLSearchParams({ namespace: filter.namespace });
+  for (const [key, value] of Object.entries(filter)) {
+    if (key !== 'namespace' && value !== undefined && value !== '') query.set(key, String(value));
+  }
+  const result = await requestJSON<{ messages: ProtocolMessage[] }>(`/api/v1/protocol-messages?${query}`, {}, fetchImpl);
+  return result.messages;
 }
 
 export function getPacket(namespace: string, id: string, fetchImpl: Fetch = globalThis.fetch): Promise<Packet> {
@@ -143,30 +154,74 @@ export function connectLive(
   const url = new URL('/api/v1/live', window.location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.search = new URLSearchParams({ namespace, session }).toString();
-  onStatus('connecting');
-  const socket = new WebSocket(url);
-  socket.onopen = () => onStatus('connected');
-  socket.onmessage = (message) => {
-    try {
-      const event = JSON.parse(String(message.data)) as LiveWireEvent;
-      if (event.type === 'batch') {
-        for (const packet of event.packets) onEvent({ type: 'packet', packet });
-      } else if (event.type === 'packet' || event.type === 'gap') {
-        onEvent(event);
-      }
-    } catch {
-      onStatus('error');
-    }
+  let cancelled = false;
+  let connectedOnce = false;
+  let failedAttempts = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let socket: WebSocket | undefined;
+
+  const scheduleReconnect = () => {
+    if (cancelled) return;
+    onStatus('disconnected');
+    const delay = Math.min(2000, 100 * 2 ** failedAttempts);
+    failedAttempts = Math.min(failedAttempts + 1, 5);
+    timer = setTimeout(connect, delay);
   };
-  socket.onerror = () => onStatus('error');
-  socket.onclose = () => onStatus('disconnected');
-  return () => socket.close();
+  const connect = () => {
+    if (cancelled) return;
+    onStatus('connecting');
+    try {
+      socket = new WebSocket(url);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    const current = socket;
+    current.onopen = () => {
+      if (cancelled) return;
+      const reconnect = connectedOnce;
+      connectedOnce = true;
+      failedAttempts = 0;
+      onStatus('connected');
+      if (reconnect) {
+        // The Hub has no replay. Reconcile every generation through the existing
+        // bounded HTTP recovery path instead of assuming a clean continuation.
+        onEvent({
+          type: 'gap', sessionID: session, generation: 0, fromSequence: 0,
+          throughSequence: Number.MAX_SAFE_INTEGER, lastSequence: Number.MAX_SAFE_INTEGER,
+        });
+      }
+    };
+    current.onmessage = (message) => {
+      if (cancelled || socket !== current) return;
+      try {
+        const event = JSON.parse(String(message.data)) as LiveWireEvent;
+        if (event.type === 'batch') {
+          for (const packet of event.packets) onEvent({ type: 'packet', packet });
+        } else if (event.type === 'packet' || event.type === 'gap') {
+          onEvent(event);
+        }
+      } catch {
+        onStatus('error');
+      }
+    };
+    current.onerror = () => { if (!cancelled) onStatus('error'); };
+    current.onclose = scheduleReconnect;
+  };
+  connect();
+  return () => {
+    cancelled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    socket?.close();
+    socket = undefined;
+  };
 }
 
 export interface AnalyzerClient {
   login(token: string): Promise<AuthSession>;
   logout(csrfToken: string): Promise<void>;
   listPackets(filter: PacketFilter): Promise<PacketPage>;
+  listMessages(filter: MessageFilter): Promise<ProtocolMessage[]>;
   getPacket(namespace: string, id: string): Promise<Packet>;
   listSessions(namespace: string): Promise<CaptureSession[]>;
   listWorkloads(namespace: string): Promise<Workload[]>;
@@ -177,5 +232,5 @@ export interface AnalyzerClient {
 }
 
 export const defaultClient: AnalyzerClient = {
-  login, logout, listPackets, getPacket, listSessions, listWorkloads, listPolicies, createPolicy, exportPCAP, connectLive,
+  login, logout, listPackets, listMessages, getPacket, listSessions, listWorkloads, listPolicies, createPolicy, exportPCAP, connectLive,
 };

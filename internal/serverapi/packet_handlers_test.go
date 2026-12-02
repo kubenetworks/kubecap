@@ -1,6 +1,7 @@
 package serverapi
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/gorilla/websocket"
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	"github.com/kubenetworks/kubecap/internal/capture"
 	"github.com/kubenetworks/kubecap/internal/ingest"
 	"github.com/kubenetworks/kubecap/internal/observability"
 	"github.com/kubenetworks/kubecap/internal/traffic"
@@ -20,6 +24,50 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestCapturedFrameIngestionProducesAuthorizedProtocolTree(t *testing.T) {
+	at := newAPITest(t)
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{8, 8, 8, 8}}
+	udp := &layers.UDP{SrcPort: 53000, DstPort: 53}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	buffer := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buffer, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+		&layers.Ethernet{SrcMAC: []byte{0, 1, 2, 3, 4, 5}, DstMAC: []byte{6, 7, 8, 9, 10, 11}, EthernetType: layers.EthernetTypeIPv4},
+		ip, udp, gopacket.Payload{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	data := append([]byte(nil), buffer.Bytes()...)
+	input := make(chan capture.Packet, 1)
+	input <- capture.Packet{SessionID: "s", Generation: 7, Sequence: 9, Timestamp: time.Now().UTC(), LinkType: 1, OriginalLength: uint32(len(data)), Data: data}
+	close(input)
+	ingester := ingest.NewIngester(at.store, nil, ingest.Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
+	if err := ingester.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s", Namespace: "shop"}, input); err != nil {
+		t.Fatal(err)
+	}
+	req := at.request(t, http.MethodGet, "/api/v1/packets?namespace=shop&session=s", nil)
+	rr := at.serve(req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var response struct {
+		Packets []struct {
+			Details map[string]any `json:"details"`
+		} `json:"packets"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Packets) != 1 || len(response.Packets[0].Details["layers"].([]any)) != 4 {
+		t.Fatalf("captured protocol tree = %s", rr.Body.String())
+	}
+	network := response.Packets[0].Details["network"].(map[string]any)
+	source := network["source"].(map[string]any)
+	if source["value"] != "10.0.0.1" || source["offset"] != 26.0 {
+		t.Fatalf("captured absolute source field = %#v", source)
+	}
+}
 
 func TestPacketsRejectUnauthorizedNamespace(t *testing.T) {
 	at := newAPITest(t)

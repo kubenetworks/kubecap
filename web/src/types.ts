@@ -73,6 +73,38 @@ export interface PacketPage {
   nextCursor?: string;
 }
 
+export interface ProtocolMessage {
+  sessionID: string;
+  generation: number;
+  sequence: number;
+  flowID: number;
+  messageSequence: number;
+  timestamp: string;
+  protocol: string;
+  direction: string;
+  requestMessageSequence?: number;
+  method?: string;
+  target?: string;
+  httpStatus?: number;
+  dnsQuery?: string;
+  dnsType?: string;
+  dnsResponseCode?: string;
+  latencyNanos?: number;
+  details: Record<string, unknown>;
+  packetSequences?: number[];
+}
+
+export interface MessageFilter {
+  namespace: string;
+  session?: string;
+  generation?: number;
+  flowID?: number;
+  protocol?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+}
+
 export interface AuthSession {
   identity: string;
   groups: string[];

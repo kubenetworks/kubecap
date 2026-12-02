@@ -525,11 +525,11 @@ func (p *sessionProcessor) parse(record traffic.PacketRecord) []protocol.Applica
 		return p.reassembler.AcceptSegment(protocol.Segment{
 			ConnectionID: connectionID, Direction: direction, TCPSequence: record.TCPSequence,
 			SYN: record.SYN, FIN: record.FIN, RST: record.RST,
-			PacketSequence: record.Key.Sequence, Data: record.ApplicationPayload,
+			PacketSequence: record.Key.Sequence, PacketTimestamp: record.Timestamp, Data: record.ApplicationPayload,
 		})
 	case "UDP":
 		if len(record.ApplicationPayload) > 0 {
-			return p.reassembler.AcceptDNSDatagram(connectionID, direction, record.Key.Sequence, record.ApplicationPayload)
+			return p.reassembler.AcceptDNSDatagramAt(connectionID, direction, record.Key.Sequence, record.ApplicationPayload, record.Timestamp)
 		}
 	}
 	return nil
@@ -552,8 +552,12 @@ type applicationDetails struct {
 func makeProtocolMessage(record traffic.PacketRecord, message protocol.ApplicationMessage) traffic.ProtocolMessage {
 	var details applicationDetails
 	_ = json.Unmarshal(message.FullDetailsJSON, &details)
+	timestamp := message.Timestamp
+	if timestamp.IsZero() {
+		timestamp = record.Timestamp
+	}
 	result := traffic.ProtocolMessage{
-		Key: record.Key, Timestamp: record.Timestamp, FlowID: details.FlowID,
+		Key: record.Key, Timestamp: timestamp, FlowID: details.FlowID, Latency: message.Latency,
 		MessageSequence: details.MessageSequence, Protocol: message.Protocol, Direction: record.Direction,
 		RequestMessageSequence: details.RequestMessageSequence, Method: details.Method, Target: details.Target,
 		HTTPStatus: details.HTTPStatus, DNSResponseCode: details.DNSResponseCode,

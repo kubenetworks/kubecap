@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"reflect"
@@ -635,8 +636,13 @@ func TestRunSessionParsesBidirectionalHTTPWithoutSYN(t *testing.T) {
 	request := []byte("GET /orders?token=secret HTTP/1.1\r\nHost: shop.example\r\n\r\n")
 	response := []byte("HTTP/1.1 204 No Content\r\n\r\n")
 	input := make(chan capture.Packet, 2)
-	input <- tcpCapturePacket(t, "s", 10, "10.0.0.2", "10.0.0.1", 50000, 80, 100, false, false, false, request, capture.DirectionEgress)
-	input <- tcpCapturePacket(t, "s", 11, "10.0.0.1", "10.0.0.2", 80, 50000, 900, false, false, false, response, capture.DirectionIngress)
+	requestTime := time.Unix(1000, 0).UTC()
+	requestPacket := tcpCapturePacket(t, "s", 10, "10.0.0.2", "10.0.0.1", 50000, 80, 100, false, false, false, request, capture.DirectionEgress)
+	requestPacket.Timestamp = requestTime
+	responsePacket := tcpCapturePacket(t, "s", 11, "10.0.0.1", "10.0.0.2", 80, 50000, 900, false, false, false, response, capture.DirectionIngress)
+	responsePacket.Timestamp = requestTime.Add(375 * time.Millisecond)
+	input <- requestPacket
+	input <- responsePacket
 	close(input)
 
 	if err := i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input); err != nil {
@@ -646,6 +652,10 @@ func TestRunSessionParsesBidirectionalHTTPWithoutSYN(t *testing.T) {
 	for _, batch := range w.snapshot() {
 		if len(batch.packets) != 1 || len(batch.packets[0].ApplicationPayload) != 0 {
 			t.Fatalf("packet persistence retained transient payload: %#v", batch.packets)
+		}
+		var details map[string]any
+		if err := json.Unmarshal([]byte(batch.packets[0].DetailsJSON), &details); err != nil || len(details["layers"].([]any)) == 0 {
+			t.Fatalf("captured frame did not persist real protocol details: %q", batch.packets[0].DetailsJSON)
 		}
 		messages = append(messages, batch.messages...)
 	}
@@ -663,6 +673,9 @@ func TestRunSessionParsesBidirectionalHTTPWithoutSYN(t *testing.T) {
 	}
 	if messages[1].RequestMessageSequence == nil || *messages[1].RequestMessageSequence != messages[0].MessageSequence {
 		t.Fatalf("response correlation = %#v, request ID %d", messages[1].RequestMessageSequence, messages[0].MessageSequence)
+	}
+	if !messages[0].Timestamp.Equal(requestTime) || !messages[1].Timestamp.Equal(responsePacket.Timestamp) || messages[1].Latency != 375*time.Millisecond {
+		t.Fatalf("message capture timestamps/latency = %s, %s/%s", messages[0].Timestamp, messages[1].Timestamp, messages[1].Latency)
 	}
 	if !reflect.DeepEqual(messages[0].PacketSequences, []uint64{10}) || !reflect.DeepEqual(messages[1].PacketSequences, []uint64{11}) {
 		t.Fatalf("packet associations = %v and %v", messages[0].PacketSequences, messages[1].PacketSequences)

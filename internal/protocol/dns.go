@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -18,6 +19,7 @@ type dnsRequestContext struct {
 	direction    Direction
 	charged      bool
 	chargedBytes int
+	timestamp    time.Time
 }
 
 type dnsEvent struct {

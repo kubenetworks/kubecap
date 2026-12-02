@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type httpRequestContext struct {
@@ -20,6 +21,7 @@ type httpRequestContext struct {
 	messageID      uint64
 	charged        bool
 	chargedBytes   int
+	timestamp      time.Time
 }
 
 type httpBodyKind uint8
@@ -55,6 +57,7 @@ type httpMessageState struct {
 	chunkState    httpChunkState
 	chunkLine     []byte
 	packets       map[uint64]struct{}
+	timestamp     time.Time
 }
 
 type httpMessageParser struct {
@@ -68,13 +71,14 @@ type httpMessageParser struct {
 }
 
 type httpEvent struct {
-	request  *http.Request
-	response *http.Response
-	previous *httpRequestContext
-	context  *httpRequestContext
-	upgraded bool
-	body     []byte
-	packets  map[uint64]struct{}
+	request   *http.Request
+	response  *http.Response
+	previous  *httpRequestContext
+	context   *httpRequestContext
+	upgraded  bool
+	body      []byte
+	packets   map[uint64]struct{}
+	timestamp time.Time
 }
 
 func newHTTPMessageParser(responses, legacy bool) *httpMessageParser {
@@ -88,7 +92,7 @@ func ParseHTTP1(data []byte) (ApplicationMessage, error) {
 		return ApplicationMessage{}, io.EOF
 	}
 	parser := newHTTPMessageParser(bytes.HasPrefix(data, []byte("HTTP/")), false)
-	events, err := parser.feed(nil, nil, data, nil, nil)
+	events, err := parser.feed(nil, nil, data, nil, nil, time.Time{})
 	if err != nil {
 		return ApplicationMessage{}, err
 	}
@@ -109,7 +113,7 @@ func ParseHTTP1(data []byte) (ApplicationMessage, error) {
 	return message, nil
 }
 
-func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, packets []uint64, hint *httpRequestContext) ([]*httpEvent, error) {
+func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, packets []uint64, hint *httpRequestContext, timestamp time.Time) ([]*httpEvent, error) {
 	var events []*httpEvent
 	for len(data) > 0 {
 		if p.stopped {
@@ -120,7 +124,7 @@ func (p *httpMessageParser) feed(r *Reassembler, flow *flowState, data []byte, p
 			if p.hint != nil {
 				messageHint = p.hint()
 			}
-			p.current = &httpMessageState{readingHeader: true, previous: messageHint, packets: make(map[uint64]struct{})}
+			p.current = &httpMessageState{readingHeader: true, previous: messageHint, packets: make(map[uint64]struct{}), timestamp: timestamp}
 		}
 		for _, packet := range packets {
 			if r == nil {
@@ -227,7 +231,7 @@ func (p *httpMessageParser) parseHeader(r *Reassembler, flow *flowState, state *
 			return err
 		}
 		state.request = request
-		state.context = &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI)}
+		state.context = &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI), timestamp: state.timestamp}
 	}
 	releaseParserBytes(r, flow, len(header))
 	state.header = nil
@@ -389,7 +393,7 @@ func (p *httpMessageParser) emit(events []*httpEvent, event *httpEvent) []*httpE
 
 func (p *httpMessageParser) finishCurrent(r *Reassembler, flow *flowState) *httpEvent {
 	state := p.current
-	event := &httpEvent{request: state.request, response: state.response, previous: state.previous, context: state.context, upgraded: state.upgraded, body: state.body, packets: state.packets}
+	event := &httpEvent{request: state.request, response: state.response, previous: state.previous, context: state.context, upgraded: state.upgraded, body: state.body, packets: state.packets, timestamp: state.timestamp}
 	releaseParserBytes(r, flow, len(state.body)+len(state.header)+len(state.chunkLine))
 	p.current = nil
 	return event
@@ -435,7 +439,7 @@ func (e *httpEvent) message() (ApplicationMessage, *httpRequestContext) {
 		request := e.request
 		context := e.context
 		if context == nil {
-			context = &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI)}
+			context = &httpRequestContext{method: request.Method, target: request.RequestURI, redactedTarget: redactedHTTPTarget(request.RequestURI), timestamp: e.timestamp}
 		}
 		full := map[string]any{
 			"kind": "request", "method": request.Method, "target": request.RequestURI,

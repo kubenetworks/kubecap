@@ -101,6 +101,15 @@ func (s *fakeStore) QueryMessages(_ context.Context, filter MessageFilter) ([]tr
 	return append([]traffic.ProtocolMessage(nil), s.messages...), nil
 }
 
+func (s *fakeStore) WriteBatch(_ context.Context, packets []traffic.PacketRecord, raw []traffic.RawPacket, messages []traffic.ProtocolMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.packets = append(s.packets, packets...)
+	s.raw = append(s.raw, raw...)
+	s.messages = append(s.messages, messages...)
+	return nil
+}
+
 func (s *fakeStore) ReadRawPacket(_ context.Context, key traffic.PacketKey) (traffic.RawPacket, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -60,6 +61,46 @@ func TestDecodePacket(t *testing.T) {
 	}
 	if got.ParseError != "" {
 		t.Errorf("ParseError = %q, want empty", got.ParseError)
+	}
+	var details struct {
+		Frame struct {
+			Offset int `json:"offset"`
+			Length int `json:"length"`
+		} `json:"frame"`
+		Layers []struct {
+			Value  string `json:"value"`
+			Offset int    `json:"offset"`
+			Length int    `json:"length"`
+		} `json:"layers"`
+		Network struct {
+			Source fieldOffset `json:"source"`
+		} `json:"network"`
+		Transport struct {
+			SourcePort fieldOffset `json:"sourcePort"`
+		} `json:"transport"`
+	}
+	if err := json.Unmarshal([]byte(got.DetailsJSON), &details); err != nil {
+		t.Fatalf("real packet details are invalid JSON: %v", err)
+	}
+	if details.Frame.Offset != 0 || details.Frame.Length != len(data) {
+		t.Fatalf("frame range = %#v, want 0/%d", details.Frame, len(data))
+	}
+	if len(details.Layers) != 3 {
+		t.Fatalf("layer details = %#v", details.Layers)
+	}
+	for index, want := range []struct {
+		name         string
+		offset, size int
+	}{{"Ethernet", 0, 14}, {"IPv4", 14, 20}, {"TCP", 34, 20}} {
+		if details.Layers[index].Value != want.name || details.Layers[index].Offset != want.offset || details.Layers[index].Length != want.size {
+			t.Errorf("layer %d = %#v, want %#v", index, details.Layers[index], want)
+		}
+	}
+	if details.Network.Source.Value != "10.0.0.1" || details.Network.Source.Offset != 26 || details.Network.Source.Length != 4 {
+		t.Errorf("IPv4 source range = %#v, want absolute 26/4", details.Network.Source)
+	}
+	if details.Transport.SourcePort.Value != float64(12345) || details.Transport.SourcePort.Offset != 34 || details.Transport.SourcePort.Length != 2 {
+		t.Errorf("TCP source range = %#v, want absolute 34/2", details.Transport.SourcePort)
 	}
 }
 
@@ -362,6 +403,9 @@ func TestDecodePacketSummaryRedactsApplicationData(t *testing.T) {
 		if strings.Contains(got.Summary, secret) {
 			t.Errorf("Summary exposes application data %q: %q", secret, got.Summary)
 		}
+		if strings.Contains(got.DetailsJSON, secret) {
+			t.Errorf("DetailsJSON exposes application data %q: %q", secret, got.DetailsJSON)
+		}
 	}
 	if got.Summary != "TCP 10.0.0.1:12345 -> 10.0.0.2:80" {
 		t.Errorf("Summary = %q", got.Summary)
@@ -384,6 +428,12 @@ func testPacket(data []byte, linkType uint16) capture.Packet {
 		LinkType: linkType, Direction: capture.DirectionEgress,
 		OriginalLength: uint32(len(data) + 20), Data: data,
 	}
+}
+
+type fieldOffset struct {
+	Value  any `json:"value"`
+	Offset int `json:"offset"`
+	Length int `json:"length"`
 }
 
 func assertUint16Pointer(t *testing.T, name string, got *uint16, want uint16) {

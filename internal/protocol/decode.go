@@ -17,8 +17,8 @@ const (
 )
 
 // DecodePacket normalizes a captured packet without discarding partial decode results.
-func DecodePacket(p capture.Packet, metadata traffic.SessionMetadata) traffic.PacketRecord {
-	record := traffic.PacketRecord{
+func DecodePacket(p capture.Packet, metadata traffic.SessionMetadata) (record traffic.PacketRecord) {
+	record = traffic.PacketRecord{
 		Key: traffic.PacketKey{
 			SessionID:  p.SessionID,
 			Generation: p.Generation,
@@ -33,6 +33,9 @@ func DecodePacket(p capture.Packet, metadata traffic.SessionMetadata) traffic.Pa
 		Summary:        "Packet",
 	}
 
+	var decoded gopacket.Packet
+	defer func() { record.DetailsJSON = encodePacketDetails(record, p.Data, decoded) }()
+
 	var decoder gopacket.Decoder
 	switch p.LinkType {
 	case linkTypeEthernet:
@@ -44,7 +47,7 @@ func DecodePacket(p capture.Packet, metadata traffic.SessionMetadata) traffic.Pa
 		return record
 	}
 
-	decoded := gopacket.NewPacket(p.Data, decoder, gopacket.Default)
+	decoded = gopacket.NewPacket(p.Data, decoder, gopacket.Default)
 	for _, layer := range decoded.Layers() {
 		record.Layers = append(record.Layers, layer.LayerType().String())
 	}

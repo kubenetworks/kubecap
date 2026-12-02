@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import { ApiError, connectLive, createPolicy, exportPCAP, getPacket, listPackets, login } from './api';
+import { ApiError, connectLive, createPolicy, exportPCAP, getPacket, listMessages, listPackets, login } from './api';
 import type { LiveEvent } from './types';
 
 it('uses cookie authentication and parses structured packet filters', async () => {
@@ -40,6 +40,16 @@ it('exposes HTTP status for permission-specific messaging', async () => {
   await expect(getPacket('shop', 'id', fetcher)).rejects.toBeInstanceOf(ApiError);
 });
 
+it('lists typed protocol messages with generation and flow filters', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ messages: [{ messageSequence: 2, requestMessageSequence: 1, latencyNanos: 375000000 }] }), { status: 200 }));
+  const messages = await listMessages({ namespace: 'shop', session: 's', generation: 7, flowID: 42, protocol: 'HTTP/1.1', limit: 200 }, fetcher);
+  expect(messages[0]).toMatchObject({ messageSequence: 2, requestMessageSequence: 1, latencyNanos: 375000000 });
+  const url = new URL(fetcher.mock.calls[0][0], 'https://kubecap.test');
+  expect(url.pathname).toBe('/api/v1/protocol-messages');
+  expect(url.searchParams.get('generation')).toBe('7');
+  expect(url.searchParams.get('flowID')).toBe('42');
+});
+
 it('returns PCAP content together with missing and truncation warnings', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('pcap', {
     status: 200,
@@ -49,6 +59,39 @@ it('returns PCAP content together with missing and truncation warnings', async (
   expect(result.missing).toBe(2);
   expect(result.truncated).toBe(true);
   expect(result.blob.size).toBe(4);
+});
+
+it('reconnects with cancellable backoff and requests bounded full-Session reconciliation', () => {
+  vi.useFakeTimers();
+  class ReconnectSocket {
+    static instances: ReconnectSocket[] = [];
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(public url: string) { ReconnectSocket.instances.push(this); }
+    close() { this.onclose?.(); }
+  }
+  vi.stubGlobal('WebSocket', ReconnectSocket);
+  try {
+    const events: LiveEvent[] = [];
+    const close = connectLive('shop', 's', (event) => events.push(event), () => {});
+    ReconnectSocket.instances[0].onopen?.();
+    ReconnectSocket.instances[0].onclose?.();
+    vi.advanceTimersByTime(100);
+    expect(ReconnectSocket.instances).toHaveLength(2);
+    ReconnectSocket.instances[1].onopen?.();
+    expect(events).toContainEqual({
+      type: 'gap', sessionID: 's', generation: 0, fromSequence: 0,
+      throughSequence: Number.MAX_SAFE_INTEGER, lastSequence: Number.MAX_SAFE_INTEGER,
+    });
+    close();
+    vi.advanceTimersByTime(10000);
+    expect(ReconnectSocket.instances).toHaveLength(2);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 it('expands bounded live batches in order and preserves gap events', () => {

@@ -1,6 +1,25 @@
 import { useState, type FormEvent } from 'react';
 import type { PolicyInput, Workload } from '../types';
 
+type PortRange = { first: number; last: number };
+
+function listValues(value: string): string[] {
+  return value.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+function portRanges(value: string): PortRange[] {
+  return listValues(value).map((item) => {
+    const parts = item.split('-');
+    if (parts.length > 2) throw new Error(`Invalid port range ${item}`);
+    const first = Number(parts[0]);
+    const last = parts.length === 1 ? first : Number(parts[1]);
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last > 65535 || first > last) {
+      throw new Error(`Invalid port range ${item}`);
+    }
+    return { first, last };
+  });
+}
+
 interface PolicyFormProps {
   namespace: string;
   workloads?: Workload[];
@@ -14,6 +33,12 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
   const [captureMode, setCaptureMode] = useState<'auto' | 'ebpf' | 'libpcap'>('auto');
   const [interfaceName, setInterfaceName] = useState('any');
   const [protocols, setProtocols] = useState('');
+  const [sourceCIDRs, setSourceCIDRs] = useState('');
+  const [destinationCIDRs, setDestinationCIDRs] = useState('');
+  const [sourcePorts, setSourcePorts] = useState('');
+  const [destinationPorts, setDestinationPorts] = useState('');
+  const [maxPackets, setMaxPackets] = useState(0);
+  const [maxBytes, setMaxBytes] = useState(0);
   const [snapLen, setSnapLen] = useState(2048);
   const [storeRaw, setStoreRaw] = useState(true);
   const [pending, setPending] = useState(false);
@@ -22,19 +47,38 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    setPending(true);
     setMessage('');
     setError('');
+    let parsedSourcePorts: PortRange[];
+    let parsedDestinationPorts: PortRange[];
+    try {
+      parsedSourcePorts = portRanges(sourcePorts);
+      parsedDestinationPorts = portRanges(destinationPorts);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Invalid port range');
+      return;
+    }
+    setPending(true);
+    const sourceCIDRList = listValues(sourceCIDRs);
+    const destinationCIDRList = listValues(destinationCIDRs);
     const policy: PolicyInput = {
       metadata: { name: name.trim(), namespace },
       spec: {
         workloadRef: { kind: workloadKind, name: workloadName.trim() },
         captureMode,
         interface: interfaceName.trim() || 'any',
-        filter: { protocols: protocols.split(',').map((value) => value.trim()).filter(Boolean) },
+        filter: {
+          protocols: listValues(protocols),
+          ...(sourceCIDRList.length > 0 ? { sourceCIDRs: sourceCIDRList } : {}),
+          ...(destinationCIDRList.length > 0 ? { destinationCIDRs: destinationCIDRList } : {}),
+          ...(parsedSourcePorts.length > 0 ? { sourcePorts: parsedSourcePorts } : {}),
+          ...(parsedDestinationPorts.length > 0 ? { destinationPorts: parsedDestinationPorts } : {}),
+        },
         bpfFilter: '',
         snapLen,
         storeRaw,
+        ...(maxPackets > 0 ? { maxPacketsPerSecond: maxPackets } : {}),
+        ...(maxBytes > 0 ? { maxBytesPerSecond: maxBytes } : {}),
       },
     };
     try {
@@ -73,6 +117,24 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
         </label>
         <label>Protocols (comma separated)
           <input value={protocols} onChange={(event) => setProtocols(event.target.value)} placeholder="TCP, UDP" />
+        </label>
+        <label>Source CIDRs
+          <input value={sourceCIDRs} onChange={(event) => setSourceCIDRs(event.target.value)} placeholder="10.0.0.0/8, 192.168.0.0/16" />
+        </label>
+        <label>Destination CIDRs
+          <input value={destinationCIDRs} onChange={(event) => setDestinationCIDRs(event.target.value)} placeholder="2001:db8::/32" />
+        </label>
+        <label>Source ports
+          <input value={sourcePorts} onChange={(event) => setSourcePorts(event.target.value)} placeholder="1000-2000, 443" />
+        </label>
+        <label>Destination ports
+          <input value={destinationPorts} onChange={(event) => setDestinationPorts(event.target.value)} placeholder="53, 8000-8001" />
+        </label>
+        <label>Max packets / second (0 unlimited)
+          <input type="number" min="0" value={maxPackets} onChange={(event) => setMaxPackets(Number(event.target.value))} />
+        </label>
+        <label>Max bytes / second (0 unlimited)
+          <input type="number" min="0" value={maxBytes} onChange={(event) => setMaxBytes(Number(event.target.value))} />
         </label>
         <label>Snap length
           <input type="number" min="0" value={snapLen} onChange={(event) => setSnapLen(Number(event.target.value))} required />
