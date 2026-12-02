@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ import (
 )
 
 const maxCaptureStderr = 64 << 10
+
+var tcpdumpKernelDropPattern = regexp.MustCompile(`(?m)([0-9]+) packets dropped by (?:the )?kernel`)
 
 type commandContextFunc func(context.Context, string, ...string) *exec.Cmd
 
@@ -171,6 +174,13 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		cleanupKill = cmd.Process.Kill() == nil
 	}
 	waitErr := cmd.Wait()
+	if match := tcpdumpKernelDropPattern.FindStringSubmatch(stderr.String()); len(match) == 2 {
+		if dropped, parseErr := strconv.ParseUint(match[1], 10, 64); parseErr == nil && dropped > 0 {
+			statsMu.Lock()
+			stats.RingBufferDropped += dropped
+			statsMu.Unlock()
+		}
+	}
 
 	if ctx.Err() != nil {
 		return ctx.Err()

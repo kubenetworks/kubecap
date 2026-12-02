@@ -228,6 +228,25 @@ collect:
 	}
 }
 
+func TestEngineReportsTerminalTcpdumpKernelDrops(t *testing.T) {
+	engine := New(&fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}).(*Engine)
+	helper := &helperCommand{}
+	engine.commandContext = helper.commandContext("kernel-drops", "")
+	out := make(chan capture.Event, 16)
+	if err := engine.Run(context.Background(), capture.Request{SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048}, out); err == nil {
+		t.Fatal("clean tcpdump exit was not reported")
+	}
+	var final *capture.Stats
+	for len(out) > 0 {
+		if event := <-out; event.Stats != nil {
+			final = event.Stats
+		}
+	}
+	if final == nil || final.Received != 1 || final.Sent != 1 || final.RingBufferDropped != 3 {
+		t.Fatalf("terminal Stats=%#v, want three tcpdump kernel drops", final)
+	}
+}
+
 func TestEngineCleanExitIsUnexpected(t *testing.T) {
 	locator := &fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}
 	engine := New(locator).(*Engine)
@@ -359,6 +378,16 @@ func TestLibpcapEngineHelperProcess(t *testing.T) {
 				os.Exit(2)
 			}
 		}
+		os.Exit(0)
+	case "kernel-drops":
+		writer := pcapgo.NewWriterNanos(os.Stdout)
+		if err := writer.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
+			os.Exit(2)
+		}
+		if err := writer.WritePacket(gopacketCaptureInfo(time.Unix(12, 34), 4), []byte{0, 1, 2, 3}); err != nil {
+			os.Exit(2)
+		}
+		_, _ = fmt.Fprintln(os.Stderr, "4 packets captured\n5 packets received by filter\n3 packets dropped by kernel")
 		os.Exit(0)
 	case "pcap-pause":
 		writer := pcapgo.NewWriterNanos(os.Stdout)
