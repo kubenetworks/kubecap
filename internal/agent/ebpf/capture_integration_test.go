@@ -35,6 +35,7 @@ func TestVethCapture(t *testing.T) {
 	t.Run("directions snap length and non-IP", testDirectionsAndNonIP)
 	t.Run("kernel filters and malformed packets", testKernelFilters)
 	t.Run("token refill and rate drops", testTokenRefill)
+	t.Run("fractional token refill", testFractionalTokenRefill)
 	t.Run("ring buffer drops", testRingBufferDrops)
 }
 
@@ -473,6 +474,30 @@ func testTokenRefill(t *testing.T) {
 	}
 	if cfg.Accepted != 2 || cfg.RateDropped != 1 {
 		t.Fatalf("rate counters = accepted %d, dropped %d; want 2 and 1", cfg.Accepted, cfg.RateDropped)
+	}
+}
+
+func testFractionalTokenRefill(t *testing.T) {
+	c := newVethCapture(t, true)
+	req := integrationRequest()
+	req.MaxPacketsPerSecond = 1
+	c.configure(t, req)
+	c.send(t, true, c.frame(true, 0x0806, []byte("fractional-first")))
+	c.expectMarker(t, "fractional-first")
+	time.Sleep(500 * time.Millisecond)
+	c.send(t, true, c.frame(true, 0x0806, []byte("fractional-half")))
+	time.Sleep(500 * time.Millisecond)
+	c.send(t, true, c.frame(true, 0x0806, []byte("fractional-full")))
+	c.expectMarker(t, "fractional-full")
+	cfg, err := configFromRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.objects.Sessions.Lookup(uint32(c.host.Index), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Accepted != 2 || cfg.RateDropped != 1 || cfg.PacketRateDropped != 1 || cfg.ByteRateDropped != 0 {
+		t.Fatalf("fractional counters accepted=%d rate=%d packet=%d byte=%d; want 2/1/1/0", cfg.Accepted, cfg.RateDropped, cfg.PacketRateDropped, cfg.ByteRateDropped)
 	}
 }
 

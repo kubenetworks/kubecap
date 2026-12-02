@@ -680,6 +680,8 @@ type Stats struct {
 	RateDropped       uint64                 `protobuf:"varint,3,opt,name=rate_dropped,json=rateDropped,proto3" json:"rate_dropped,omitempty"`
 	RingBufferDropped uint64                 `protobuf:"varint,4,opt,name=ring_buffer_dropped,json=ringBufferDropped,proto3" json:"ring_buffer_dropped,omitempty"`
 	QueueDropped      uint64                 `protobuf:"varint,5,opt,name=queue_dropped,json=queueDropped,proto3" json:"queue_dropped,omitempty"`
+	PacketRateDropped uint64                 `protobuf:"varint,6,opt,name=packet_rate_dropped,json=packetRateDropped,proto3" json:"packet_rate_dropped,omitempty"`
+	ByteRateDropped   uint64                 `protobuf:"varint,7,opt,name=byte_rate_dropped,json=byteRateDropped,proto3" json:"byte_rate_dropped,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -745,6 +747,20 @@ func (x *Stats) GetRingBufferDropped() uint64 {
 func (x *Stats) GetQueueDropped() uint64 {
 	if x != nil {
 		return x.QueueDropped
+	}
+	return 0
+}
+
+func (x *Stats) GetPacketRateDropped() uint64 {
+	if x != nil {
+		return x.PacketRateDropped
+	}
+	return 0
+}
+
+func (x *Stats) GetByteRateDropped() uint64 {
+	if x != nil {
+		return x.ByteRateDropped
 	}
 	return 0
 }
@@ -956,13 +972,15 @@ const file_agent_proto_rawDesc = "" +
 	"\x04mode\x18\x01 \x01(\tR\x04mode\x12\x1b\n" +
 	"\tlink_type\x18\x02 \x01(\rR\blinkType\x12%\n" +
 	"\x0ehost_interface\x18\x03 \x01(\tR\rhostInterface\x12'\n" +
-	"\x0ffallback_reason\x18\x04 \x01(\tR\x0efallbackReason\"\xaf\x01\n" +
+	"\x0ffallback_reason\x18\x04 \x01(\tR\x0efallbackReason\"\x8b\x02\n" +
 	"\x05Stats\x12\x1a\n" +
 	"\breceived\x18\x01 \x01(\x04R\breceived\x12\x12\n" +
 	"\x04sent\x18\x02 \x01(\x04R\x04sent\x12!\n" +
 	"\frate_dropped\x18\x03 \x01(\x04R\vrateDropped\x12.\n" +
 	"\x13ring_buffer_dropped\x18\x04 \x01(\x04R\x11ringBufferDropped\x12#\n" +
-	"\rqueue_dropped\x18\x05 \x01(\x04R\fqueueDropped\"F\n" +
+	"\rqueue_dropped\x18\x05 \x01(\x04R\fqueueDropped\x12.\n" +
+	"\x13packet_rate_dropped\x18\x06 \x01(\x04R\x11packetRateDropped\x12*\n" +
+	"\x11byte_rate_dropped\x18\a \x01(\x04R\x0fbyteRateDropped\"F\n" +
 	"\vPacketBatch\x127\n" +
 	"\apackets\x18\x01 \x03(\v2\x1d.kubecap.agent.v1.PacketEventR\apackets\"\xaf\x01\n" +
 	"\fCaptureEvent\x12,\n" +

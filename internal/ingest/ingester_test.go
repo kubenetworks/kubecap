@@ -312,8 +312,11 @@ func TestBoundedQueueDropsAndCountsOverflow(t *testing.T) {
 	defer cancel()
 	i := NewIngester(w, h, Config{QueueSize: 1, BatchSize: 1, BatchInterval: time.Hour})
 	input := make(chan capture.Packet)
+	degraded := make(chan struct{}, 2)
 	done := make(chan error, 1)
-	go func() { done <- i.RunSession(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input) }()
+	go func() {
+		done <- i.RunSessionWithOptions(context.Background(), traffic.SessionMetadata{SessionID: "s"}, input, Options{StoreRaw: true, OnQueueDrop: func() { degraded <- struct{}{} }})
+	}()
 
 	input <- capture.Packet{SessionID: "s", Generation: 1, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
 	select {
@@ -326,6 +329,9 @@ func TestBoundedQueueDropsAndCountsOverflow(t *testing.T) {
 	}
 	close(input)
 	waitForStats(t, i, Stats{Received: 4, QueueDropped: 2})
+	if len(degraded) != 2 {
+		t.Fatalf("queue drops produced %d degradation notifications, want 2", len(degraded))
+	}
 	close(w.release)
 	if err := waitRunSession(t, done); err != nil {
 		t.Fatal(err)

@@ -14,17 +14,19 @@ import (
 )
 
 type bpfSessionConfig struct {
-	_            structs.HostLayout
-	SessionId    [16]uint8
-	Generation   uint64
-	SnapLen      uint32
-	_            [4]byte
-	PacketRate   uint64
-	ByteRate     uint64
-	LastNs       uint64
-	PacketTokens uint64
-	ByteTokens   uint64
-	Lock         struct {
+	_              structs.HostLayout
+	SessionId      [16]uint8
+	Generation     uint64
+	SnapLen        uint32
+	_              [4]byte
+	PacketRate     uint64
+	ByteRate       uint64
+	LastNs         uint64
+	PacketTokens   uint64
+	ByteTokens     uint64
+	PacketFraction uint64
+	ByteFraction   uint64
+	Lock           struct {
 		_   structs.HostLayout
 		Val uint32
 	}
@@ -54,10 +56,12 @@ type bpfSessionConfig struct {
 		First uint16
 		Last  uint16
 	}
-	_              [6]byte
-	Accepted       uint64
-	RateDropped    uint64
-	RingbufDropped uint64
+	_                 [6]byte
+	Accepted          uint64
+	RateDropped       uint64
+	PacketRateDropped uint64
+	ByteRateDropped   uint64
+	RingbufDropped    uint64
 }
 
 // loadBpf returns the embedded CollectionSpec for bpf.

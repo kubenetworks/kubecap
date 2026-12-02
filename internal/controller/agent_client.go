@@ -301,7 +301,8 @@ func pumpAgentStream(
 			converted := capture.Stats{
 				Received: payload.Stats.Received, Sent: payload.Stats.Sent,
 				RateDropped: payload.Stats.RateDropped, RingBufferDropped: payload.Stats.RingBufferDropped,
-				QueueDropped: payload.Stats.QueueDropped,
+				QueueDropped:      payload.Stats.QueueDropped,
+				PacketRateDropped: payload.Stats.PacketRateDropped, ByteRateDropped: payload.Stats.ByteRateDropped,
 			}
 			if metrics != nil {
 				previous := capture.Stats{}
@@ -312,6 +313,8 @@ func pumpAgentStream(
 					"rate":        counterDelta(previous.RateDropped, converted.RateDropped),
 					"ring_buffer": counterDelta(previous.RingBufferDropped, converted.RingBufferDropped),
 					"queue":       counterDelta(previous.QueueDropped, converted.QueueDropped),
+					"rate_packet": counterDelta(previous.PacketRateDropped, converted.PacketRateDropped),
+					"rate_byte":   counterDelta(previous.ByteRateDropped, converted.ByteRateDropped),
 				} {
 					metrics.AgentDropped(reason, delta)
 				}

@@ -45,6 +45,9 @@ type Options struct {
 	// CancelCapture stops the producer and closes input before coordinated
 	// cancellation drains packets already buffered by the Agent stream.
 	CancelCapture context.CancelFunc
+	// OnQueueDrop runs after loss counters change so the controller can expose
+	// Degraded immediately instead of waiting for a later Agent Stats event.
+	OnQueueDrop func()
 }
 
 type Stats struct {
@@ -125,22 +128,22 @@ func (i *Ingester) Stats() Stats {
 }
 
 func (i *Ingester) RunSession(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet) error {
-	return i.runSession(ctx, meta, input, nil, true, nil)
+	return i.runSession(ctx, meta, input, nil, true, nil, nil)
 }
 
 // RunSessionWithStats retains raw storage for compatibility while attributing
 // counters to the caller-owned capture incarnation.
 func (i *Ingester) RunSessionWithStats(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
-	return i.runSession(ctx, meta, input, stats, true, nil)
+	return i.runSession(ctx, meta, input, stats, true, nil, nil)
 }
 
 // RunSessionWithOptions applies per-incarnation persistence options. Callers
 // migrating from RunSession must explicitly set StoreRaw to retain raw bytes.
 func (i *Ingester) RunSessionWithOptions(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, options Options) error {
-	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw, options.CancelCapture)
+	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw, options.CancelCapture, options.OnQueueDrop)
 }
 
-func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc) error {
+func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc, onQueueDrop func()) error {
 	ctx, cancel := context.WithCancel(parent)
 	queue := make(chan capture.Packet, i.config.QueueSize)
 	if i.config.Metrics != nil {
@@ -177,6 +180,9 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 				case queue <- packet:
 				default:
 					i.recordQueueDrop(stats)
+					if onQueueDrop != nil {
+						onQueueDrop()
+					}
 				}
 				if i.config.Metrics != nil {
 					i.config.Metrics.SetIngestQueueDepth(meta.SessionID, len(queue))

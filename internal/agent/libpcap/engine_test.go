@@ -21,7 +21,7 @@ import (
 )
 
 func TestEngineRun(t *testing.T) {
-	out := make(chan capture.Event, 2)
+	out := make(chan capture.Event, 16)
 	locator := &fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}
 	locator.beforeFind = func() {
 		if len(out) != 1 {
@@ -60,8 +60,8 @@ func TestEngineRun(t *testing.T) {
 	if !reflect.DeepEqual(helper.args, wantArgs) {
 		t.Fatalf("arguments = %#v; want %#v", helper.args, wantArgs)
 	}
-	if len(out) != 2 {
-		t.Fatalf("events = %d; want Info and Packet", len(out))
+	if len(out) != 3 {
+		t.Fatalf("events = %d; want Info, Packet, and final Stats", len(out))
 	}
 	infoEvent := <-out
 	wantInfo := capture.Info{Mode: capture.ModeLibpcap, HostInterface: "eth0", FallbackReason: "eBPF unavailable"}
@@ -79,6 +79,10 @@ func TestEngineRun(t *testing.T) {
 		packet.OriginalLength != 4 || !reflect.DeepEqual(packet.Data, []byte{0, 1, 2, 3}) {
 		t.Fatalf("packet = %#v; want converted helper PCAP packet", packet)
 	}
+	final := <-out
+	if final.Stats == nil || final.Stats.Received != 1 || final.Stats.Sent != 1 {
+		t.Fatalf("final event=%#v, want cumulative Stats", final)
+	}
 }
 
 func TestEngineUsesOriginalBPFFilter(t *testing.T) {
@@ -86,7 +90,7 @@ func TestEngineUsesOriginalBPFFilter(t *testing.T) {
 	engine := New(locator).(*Engine)
 	helper := &helperCommand{}
 	engine.commandContext = helper.commandContext("pcap", "")
-	out := make(chan capture.Event, 2)
+	out := make(chan capture.Event, 16)
 	req := capture.Request{
 		SessionID:   "session",
 		Generation:  1,
@@ -102,11 +106,81 @@ func TestEngineUsesOriginalBPFFilter(t *testing.T) {
 	if got := strings.Join(helper.args, " "); !strings.Contains(got, "-i any -y LINUX_SLL -s 0") {
 		t.Fatalf("any-interface arguments = %q; want explicit LINUX_SLL before snapLen", got)
 	}
-	if got := helper.args[len(helper.args)-1]; got != req.BPFFilter {
-		t.Fatalf("BPF argument = %q; want original %q", got, req.BPFFilter)
+	if got := helper.args[len(helper.args)-1]; got != "("+req.BPFFilter+") and ((udp))" {
+		t.Fatalf("BPF argument = %q; want safely parenthesized raw AND structured filter", got)
 	}
 	if got := helper.args[len(helper.args)-2]; got != "--" {
 		t.Fatalf("argument before BPF = %q; want --", got)
+	}
+}
+
+func TestEngineAppliesPacketAndByteLimitsWithFinalStats(t *testing.T) {
+	for _, test := range []struct {
+		name                           string
+		packetRate, byteRate           uint64
+		wantSent, wantRate             uint64
+		wantPacketDrops, wantByteDrops uint64
+	}{
+		{name: "fractional packets", packetRate: 1, byteRate: 100, wantSent: 2, wantRate: 1, wantPacketDrops: 1},
+		{name: "bytes", packetRate: 100, byteRate: 4, wantSent: 2, wantRate: 1, wantByteDrops: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			engine := New(&fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}).(*Engine)
+			helper := &helperCommand{}
+			engine.commandContext = helper.commandContext("three-pcap", "")
+			start := time.Unix(100, 0)
+			arrivals := []time.Time{start, start.Add(500 * time.Millisecond), start.Add(time.Second)}
+			arrival := 0
+			engine.now = func() time.Time {
+				now := arrivals[arrival]
+				arrival++
+				return now
+			}
+			out := make(chan capture.Event, 16)
+			err := engine.Run(context.Background(), capture.Request{
+				SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
+				MaxPacketsPerSecond: test.packetRate, MaxBytesPerSecond: test.byteRate,
+			}, out)
+			if err == nil || err.Error() != "unexpected tcpdump exit" {
+				t.Fatalf("Run error=%v", err)
+			}
+			var packets int
+			var final *capture.Stats
+			for len(out) > 0 {
+				event := <-out
+				if event.Packet != nil {
+					packets++
+				}
+				if event.Stats != nil {
+					final = event.Stats
+				}
+			}
+			if packets != int(test.wantSent) || final == nil || final.Received != 3 || final.Sent != test.wantSent || final.RateDropped != test.wantRate || final.PacketRateDropped != test.wantPacketDrops || final.ByteRateDropped != test.wantByteDrops {
+				t.Fatalf("packets=%d final=%#v, want sent=%d drops=%d/%d", packets, final, test.wantSent, test.wantPacketDrops, test.wantByteDrops)
+			}
+		})
+	}
+}
+
+func TestEngineEmitsPeriodicAndFinalStats(t *testing.T) {
+	engine := New(&fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}).(*Engine)
+	helper := &helperCommand{}
+	engine.commandContext = helper.commandContext("pcap-pause", "")
+	engine.statsInterval = 5 * time.Millisecond
+	out := make(chan capture.Event, 64)
+	_ = engine.Run(context.Background(), capture.Request{SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048}, out)
+	var stats []capture.Stats
+	for len(out) > 0 {
+		if event := <-out; event.Stats != nil {
+			stats = append(stats, *event.Stats)
+		}
+	}
+	if len(stats) < 2 {
+		t.Fatalf("Stats events=%d, want periodic and terminal", len(stats))
+	}
+	last := stats[len(stats)-1]
+	if last.Received != 1 || last.Sent != 1 {
+		t.Fatalf("terminal Stats=%#v", last)
 	}
 }
 
@@ -117,7 +191,7 @@ func TestEngineCleanExitIsUnexpected(t *testing.T) {
 	engine.commandContext = helper.commandContext("pcap", "")
 	err := engine.Run(context.Background(), capture.Request{
 		SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
-	}, make(chan capture.Event, 2))
+	}, make(chan capture.Event, 16))
 	if err == nil || err.Error() != "unexpected tcpdump exit" {
 		t.Fatalf("Run() error = %v; want unexpected tcpdump exit", err)
 	}
@@ -130,7 +204,7 @@ func TestEnginePreservesReadFailureAfterCleanup(t *testing.T) {
 	engine.commandContext = helper.commandContext("truncated", "")
 	err := engine.Run(context.Background(), capture.Request{
 		SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
-	}, make(chan capture.Event, 1))
+	}, make(chan capture.Event, 16))
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("Run() error = %v; want wrapped io.ErrUnexpectedEOF after cleanup kill", err)
 	}
@@ -150,7 +224,7 @@ func TestEngineCancellationTerminatesProcess(t *testing.T) {
 	go func() {
 		done <- engine.Run(ctx, capture.Request{
 			SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
-		}, make(chan capture.Event, 1))
+		}, make(chan capture.Event, 16))
 	}()
 	waitForFile(t, started)
 	cancel()
@@ -177,7 +251,7 @@ func TestEngineUnexpectedExitIncludesStderr(t *testing.T) {
 	engine := New(locator).(*Engine)
 	helper := &helperCommand{}
 	engine.commandContext = helper.commandContext("diagnostic", "")
-	out := make(chan capture.Event, 1)
+	out := make(chan capture.Event, 16)
 	err := engine.Run(context.Background(), capture.Request{
 		SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
 	}, out)
@@ -188,8 +262,8 @@ func TestEngineUnexpectedExitIncludesStderr(t *testing.T) {
 	if !errors.As(err, &exitErr) {
 		t.Fatalf("Run() error = %v; want wrapped *exec.ExitError", err)
 	}
-	if len(out) != 1 {
-		t.Fatalf("events = %d; want only initial Info", len(out))
+	if len(out) != 2 {
+		t.Fatalf("events = %d; want initial Info and terminal Stats", len(out))
 	}
 }
 
@@ -200,7 +274,7 @@ func TestEngineBoundsStderr(t *testing.T) {
 	engine.commandContext = helper.commandContext("oversized", "")
 	err := engine.Run(context.Background(), capture.Request{
 		SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048,
-	}, make(chan capture.Event, 1))
+	}, make(chan capture.Event, 16))
 	if err == nil {
 		t.Fatal("Run() succeeded; want helper-process failure")
 	}
@@ -229,6 +303,29 @@ func TestLibpcapEngineHelperProcess(t *testing.T) {
 		if err := writer.WritePacket(gopacketCaptureInfo(time.Unix(12, 34), len(payload)), payload); err != nil {
 			os.Exit(2)
 		}
+		os.Exit(0)
+	case "three-pcap":
+		writer := pcapgo.NewWriterNanos(os.Stdout)
+		if err := writer.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
+			os.Exit(2)
+		}
+		for sequence := 0; sequence < 3; sequence++ {
+			payload := []byte{0, 1, 2, 3}
+			if err := writer.WritePacket(gopacketCaptureInfo(time.Unix(12, int64(sequence)), len(payload)), payload); err != nil {
+				os.Exit(2)
+			}
+		}
+		os.Exit(0)
+	case "pcap-pause":
+		writer := pcapgo.NewWriterNanos(os.Stdout)
+		if err := writer.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
+			os.Exit(2)
+		}
+		payload := []byte{0, 1, 2, 3}
+		if err := writer.WritePacket(gopacketCaptureInfo(time.Unix(12, 34), len(payload)), payload); err != nil {
+			os.Exit(2)
+		}
+		time.Sleep(30 * time.Millisecond)
 		os.Exit(0)
 	case "truncated":
 		var data bytes.Buffer

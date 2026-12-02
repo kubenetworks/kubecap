@@ -57,6 +57,7 @@ type Packet struct {
 
 type Stats struct {
 	Received, Sent, RateDropped, RingBufferDropped, QueueDropped uint64
+	PacketRateDropped, ByteRateDropped                           uint64
 }
 
 type Info struct {

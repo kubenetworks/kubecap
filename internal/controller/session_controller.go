@@ -458,7 +458,12 @@ func (r *SessionReconciler) consumeGeneration(
 	defer cancel()
 	ingestDone := make(chan error, 1)
 	go func() {
-		ingestDone <- r.Ingester.RunSessionWithOptions(ctx, metadata, stream.Packets, ingest.Options{StoreRaw: storeRaw, Stats: stats, CancelCapture: cancel})
+		ingestDone <- r.Ingester.RunSessionWithOptions(ctx, metadata, stream.Packets, ingest.Options{
+			StoreRaw: storeRaw, Stats: stats, CancelCapture: cancel,
+			OnQueueDrop: func() {
+				_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "IngestionQueueFull", "Ingestion queue overflow dropped captured packets", "", run, stream.Info)
+			},
+		})
 	}()
 	statsChannel := stream.Stats
 	errorChannel := stream.Err

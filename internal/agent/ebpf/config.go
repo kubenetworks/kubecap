@@ -17,7 +17,7 @@ const (
 	protocolICMP6
 )
 
-const sessionConfigSize = 784
+const sessionConfigSize = 816
 
 func configFromRequest(req capture.Request) (bpfSessionConfig, error) {
 	var cfg bpfSessionConfig

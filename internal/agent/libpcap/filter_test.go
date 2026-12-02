@@ -15,6 +15,21 @@ func TestFilterToBPF(t *testing.T) {
 	}
 }
 
+func TestCombineFiltersConjoinsRawAndStructuredExpressions(t *testing.T) {
+	raw := "tcp dst port 443 and (host 192.0.2.1 or host 192.0.2.2)"
+	structured := FilterToBPF(capture.Filter{Protocols: []string{"udp"}})
+	want := "(" + raw + ") and ((udp))"
+	if got := CombineFilters(raw, structured); got != want {
+		t.Fatalf("CombineFilters()=%q, want %q", got, want)
+	}
+	if got := CombineFilters(raw, ""); got != raw {
+		t.Fatalf("raw-only filter=%q", got)
+	}
+	if got := CombineFilters("", structured); got != structured {
+		t.Fatalf("structured-only filter=%q", got)
+	}
+}
+
 func TestFilterToBPFDeterministicGroupOrder(t *testing.T) {
 	f := capture.Filter{
 		Protocols:        []string{"TCP", "udp"},

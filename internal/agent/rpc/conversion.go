@@ -34,5 +34,7 @@ func StatsToProto(stats capture.Stats) *agentv1.Stats {
 		RateDropped:       stats.RateDropped,
 		RingBufferDropped: stats.RingBufferDropped,
 		QueueDropped:      stats.QueueDropped,
+		PacketRateDropped: stats.PacketRateDropped,
+		ByteRateDropped:   stats.ByteRateDropped,
 	}
 }
