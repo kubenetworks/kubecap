@@ -81,6 +81,9 @@ func (r *Router) exportPCAP(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		var exportErr *exportError
 		if errors.As(err, &exportErr) {
+			if exportErr.status == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", "1")
+			}
 			writeError(w, exportErr.status, exportErr.message)
 		} else {
 			writeError(w, http.StatusServiceUnavailable, "export snapshot failed")

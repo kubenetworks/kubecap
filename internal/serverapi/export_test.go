@@ -391,7 +391,7 @@ func TestExportAggregateTemporaryBytesFailFastAndReleaseOnErrors(t *testing.T) {
 	}()
 	<-at.store.exportStarted
 	second := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
-	if second.Code != http.StatusTooManyRequests || strings.HasPrefix(second.Header().Get("Content-Type"), "application/vnd.tcpdump.pcap") {
+	if second.Code != http.StatusTooManyRequests || second.Header().Get("Retry-After") == "" || strings.HasPrefix(second.Header().Get("Content-Type"), "application/vnd.tcpdump.pcap") {
 		t.Fatalf("aggregate exhaustion status=%d headers=%v body=%s", second.Code, second.Header(), second.Body.String())
 	}
 	if active, reserved := exportBudgetUsage(at.router); active != 1 || reserved != 44 {
