@@ -178,6 +178,7 @@ func TestRBACUsersPayloadDenialAndCLIApply(t *testing.T) {
 		t.Fatalf("unexpected policy apply output: %s", output)
 	}
 	env.Kubectl(t, nil, "-n", "shop", "get", "capturepolicy", "rbac-cli")
+	env.policyHashes[policy.Name] = controller.ConfigurationHash(policy.Spec)
 	t.Cleanup(func() {
 		_, _ = env.kubectl(context.Background(), nil, "-n", "shop", "delete", "capturepolicy", "rbac-cli", "--ignore-not-found", "--wait=false")
 	})
