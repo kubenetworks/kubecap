@@ -82,6 +82,8 @@ message Stats {
   uint64 rate_dropped = 3;
   uint64 ring_buffer_dropped = 4;
   uint64 queue_dropped = 5;
+  uint64 packet_rate_dropped = 6;
+  uint64 byte_rate_dropped = 7;
 }
 
 message PacketBatch {

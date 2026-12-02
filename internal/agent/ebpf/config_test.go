@@ -35,8 +35,8 @@ func TestConfigFromRequest(t *testing.T) {
 		cfg.ProtocolMask != protocolTCP || cfg.DestinationPortCount != 1 {
 		t.Fatalf("unexpected config: %#v", cfg)
 	}
-	if cfg.PacketTokens != 100 || cfg.ByteTokens != 4096 || cfg.LastNs != 0 {
-		t.Fatalf("token buckets not initialized to one-second limits: %#v", cfg)
+	if cfg.PacketTokens != 100 || cfg.ByteTokens != 4096 || cfg.LastNs != 0 || cfg.PacketFraction != 0 || cfg.ByteFraction != 0 || cfg.PacketRateDropped != 0 || cfg.ByteRateDropped != 0 {
+		t.Fatalf("token buckets not initialized to one-second limits with fractional/drop state: %#v", cfg)
 	}
 	if cfg.DestinationPorts[0].First != 443 || cfg.DestinationPorts[0].Last != 443 {
 		t.Fatalf("ports must remain host integers: %#v", cfg.DestinationPorts[0])
@@ -45,8 +45,8 @@ func TestConfigFromRequest(t *testing.T) {
 	if cfg.SessionId != id {
 		t.Fatalf("SessionId = %x, want %x", cfg.SessionId, id)
 	}
-	if got := unsafe.Sizeof(cfg); got != 784 {
-		t.Fatalf("session config size = %d, want C-compatible 784 bytes", got)
+	if got := unsafe.Sizeof(cfg); got != 816 {
+		t.Fatalf("session config size = %d, want C-compatible 816 bytes", got)
 	}
 }
 

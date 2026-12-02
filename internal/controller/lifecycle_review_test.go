@@ -387,6 +387,36 @@ func TestIncompatibleAgentIsVisibleSessionCondition(t *testing.T) {
 	})
 }
 
+func TestIngestionQueueLossMarksSessionDegraded(t *testing.T) {
+	policy, pod, session := testSessionResources()
+	c, _ := newControllerClient(t, policy, pod, session, testAgentPod("agent-a", "node-a", true))
+	agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, _ capture.Request, _ int) (AgentStream, error) {
+		return blockingAgentStream(ctx, capture.Info{Mode: capture.ModeEBPF}), nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	reconciler := &SessionReconciler{Client: c, Agent: agent, Ingester: queueLossIngester{}, Context: ctx}
+	defer func() {
+		cancel()
+		reconciler.stopAll()
+	}()
+	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		got := readSession(t, c, session)
+		condition := meta.FindStatusCondition(got.Status.Conditions, conditionReady)
+		return got.Status.Phase == phaseDegraded && condition != nil && condition.Reason == "IngestionQueueFull"
+	})
+}
+
+type queueLossIngester struct{}
+
+func (queueLossIngester) RunSessionWithOptions(ctx context.Context, _ traffic.SessionMetadata, _ <-chan capture.Packet, options ingest.Options) error {
+	options.OnQueueDrop()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func TestControlledRunStopWaitsForAgentAcknowledgment(t *testing.T) {
 	runContext, cancel := context.WithCancel(context.Background())
 	run := &captureRun{ctx: runContext, cancel: cancel, done: make(chan struct{}), stop: func(context.Context) error {

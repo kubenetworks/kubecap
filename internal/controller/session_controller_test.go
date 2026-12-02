@@ -619,7 +619,7 @@ func TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors(t *tes
 			SessionID: request.SessionID, Generation: request.Generation, Sequence: 22, Timestamp: timestamp,
 			LinkType: 1, Direction: capture.DirectionEgress, OriginalLength: 99, Data: []byte{1, 2, 3},
 		}}
-		events <- capture.Event{Stats: &capture.Stats{Received: 8, Sent: 7, RateDropped: 1, RingBufferDropped: 2, QueueDropped: 3}}
+		events <- capture.Event{Stats: &capture.Stats{Received: 8, Sent: 7, RateDropped: 6, PacketRateDropped: 4, ByteRateDropped: 2, RingBufferDropped: 2, QueueDropped: 3}}
 		return errors.New("engine exploded")
 	})
 	port := startControllerAgent(t, pki, agentrpc.AgentURI, engine)
@@ -654,7 +654,7 @@ func TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors(t *tes
 	}
 	select {
 	case stats := <-stream.Stats:
-		want := capture.Stats{Received: 8, Sent: 7, RateDropped: 1, RingBufferDropped: 2, QueueDropped: 3}
+		want := capture.Stats{Received: 8, Sent: 7, RateDropped: 6, PacketRateDropped: 4, ByteRateDropped: 2, RingBufferDropped: 2, QueueDropped: 3}
 		if stats != want {
 			t.Fatalf("stats=%#v, want %#v", stats, want)
 		}
@@ -671,7 +671,7 @@ func TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors(t *tes
 	}
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
-	if metrics.packets != 1 || metrics.mode != string(capture.ModeLibpcap) || !reflect.DeepEqual(metrics.dropped, map[string]uint64{"rate": 1, "ring_buffer": 2, "queue": 3}) {
+	if metrics.packets != 1 || metrics.mode != string(capture.ModeLibpcap) || !reflect.DeepEqual(metrics.dropped, map[string]uint64{"rate": 6, "rate_packet": 4, "rate_byte": 2, "ring_buffer": 2, "queue": 3}) {
 		t.Fatalf("independent Agent metrics packets=%d mode=%q dropped=%v", metrics.packets, metrics.mode, metrics.dropped)
 	}
 }

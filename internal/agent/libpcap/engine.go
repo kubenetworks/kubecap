@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/kubenetworks/kubecap/internal/agent/target"
 	"github.com/kubenetworks/kubecap/internal/capture"
@@ -22,10 +24,12 @@ type commandContextFunc func(context.Context, string, ...string) *exec.Cmd
 type Engine struct {
 	locator        target.TargetLocator
 	commandContext commandContextFunc
+	now            func() time.Time
+	statsInterval  time.Duration
 }
 
 func New(locator target.TargetLocator) capture.Engine {
-	return &Engine{locator: locator, commandContext: exec.CommandContext}
+	return &Engine{locator: locator, commandContext: exec.CommandContext, now: time.Now, statsInterval: 5 * time.Second}
 }
 
 func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
@@ -60,10 +64,7 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		"-w", "-",
 		"--",
 	)
-	filter := req.BPFFilter
-	if filter == "" {
-		filter = FilterToBPF(req.Filter)
-	}
+	filter := CombineFilters(req.BPFFilter, FilterToBPF(req.Filter))
 	if filter != "" {
 		args = append(args, filter)
 	}
@@ -79,6 +80,55 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		return fmt.Errorf("start tcpdump: %w", err)
 	}
 
+	limiter := capture.NewRateLimiter(req.MaxPacketsPerSecond, req.MaxBytesPerSecond)
+	var statsMu sync.Mutex
+	var stats capture.Stats
+	snapshotStats := func() capture.Stats {
+		statsMu.Lock()
+		defer statsMu.Unlock()
+		return stats
+	}
+	statsInterval := e.statsInterval
+	if statsInterval <= 0 {
+		statsInterval = 5 * time.Second
+	}
+	statsTicker := time.NewTicker(statsInterval)
+	statsStop := make(chan struct{})
+	statsWorkerDone := make(chan struct{})
+	go func() {
+		defer close(statsWorkerDone)
+		for {
+			select {
+			case <-statsStop:
+				return
+			case <-statsTicker.C:
+				current := snapshotStats()
+				// Stats are cumulative; if a consumer is not ready, the next
+				// snapshot carries the same counters without delaying tcpdump cleanup.
+				select {
+				case out <- capture.Event{Stats: &current}:
+				case <-statsStop:
+					return
+				default:
+				}
+			}
+		}
+	}()
+	defer func() {
+		statsTicker.Stop()
+		close(statsStop)
+		<-statsWorkerDone
+		current := snapshotStats()
+		// RPC cancellation drains the engine channel before returning, so the
+		// terminal cumulative snapshot remains deliverable during cleanup. An
+		// abandoned, already-full standalone channel cannot be allowed to hang
+		// process reaping; all prior Stats snapshots remain cumulative.
+		select {
+		case out <- capture.Event{Stats: &current}:
+		default:
+		}
+	}()
+
 	readerDone := make(chan struct{})
 	go func() {
 		select {
@@ -87,8 +137,34 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		case <-readerDone:
 		}
 	}()
+	now := e.now
+	if now == nil {
+		now = time.Now
+	}
 	readErr := ReadPCAP(stdout, req.SessionID, req.Generation, func(packet capture.Packet) error {
-		return emitEvent(ctx, out, capture.Event{Packet: &packet})
+		decision := limiter.Allow(now(), uint64(packet.OriginalLength))
+		statsMu.Lock()
+		stats.Received++
+		if !decision.Allowed {
+			stats.RateDropped++
+			if decision.PacketLimited {
+				stats.PacketRateDropped++
+			}
+			if decision.ByteLimited {
+				stats.ByteRateDropped++
+			}
+		}
+		statsMu.Unlock()
+		if !decision.Allowed {
+			return nil
+		}
+		if err := emitEvent(ctx, out, capture.Event{Packet: &packet}); err != nil {
+			return err
+		}
+		statsMu.Lock()
+		stats.Sent++
+		statsMu.Unlock()
+		return nil
 	})
 	close(readerDone)
 	_ = stdout.Close()

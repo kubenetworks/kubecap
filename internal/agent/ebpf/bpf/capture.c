@@ -33,6 +33,7 @@
 #define PROTO_UDP 2
 #define PROTO_ICMP 4
 #define PROTO_ICMP6 8
+#define TOKEN_NS 1000000000ULL
 
 struct port_range { __u16 first; __u16 last; };
 struct cidr { __u8 bits; __u8 addr[16]; };
@@ -42,11 +43,12 @@ struct session_config {
     __u32 snap_len;
     __u64 packet_rate, byte_rate;
     __u64 last_ns, packet_tokens, byte_tokens;
+    __u64 packet_fraction, byte_fraction;
     struct bpf_spin_lock lock;
     __u8 protocol_mask, source_cidr_count, destination_cidr_count, source_port_count, destination_port_count;
     struct cidr source_cidrs[MAX_FILTER_ITEMS], destination_cidrs[MAX_FILTER_ITEMS];
     struct port_range source_ports[MAX_FILTER_ITEMS], destination_ports[MAX_FILTER_ITEMS];
-    __u64 accepted, rate_dropped, ringbuf_dropped;
+    __u64 accepted, rate_dropped, packet_rate_dropped, byte_rate_dropped, ringbuf_dropped;
 };
 struct packet_event {
     __u8 session_id[16];
@@ -142,22 +144,52 @@ static __always_inline int packet_matches(struct __sk_buff *skb, struct session_
     return port_list_matches(cfg->source_ports, cfg->source_port_count, src_port) &&
            port_list_matches(cfg->destination_ports, cfg->destination_port_count, dst_port);
 }
+static __always_inline void refill_bucket(__u64 rate, __u64 *tokens, __u64 *fraction, __u64 elapsed) {
+    if (!rate) return;
+    if (elapsed >= TOKEN_NS) {
+        *tokens = rate;
+        *fraction = 0;
+        return;
+    }
+    if (*tokens > rate) *tokens = rate;
+    __u64 available = rate - *tokens;
+    __u64 whole_rate = rate / TOKEN_NS;
+    if (whole_rate && elapsed > ~0ULL / whole_rate) {
+        *tokens = rate;
+        *fraction = 0;
+        return;
+    }
+    /* elapsed and rate%TOKEN_NS are both below 1e9, so this product fits. */
+    __u64 partial = elapsed * (rate % TOKEN_NS) + *fraction;
+    __u64 whole = elapsed * whole_rate;
+    if (whole >= available) {
+        *tokens = rate;
+        *fraction = 0;
+        return;
+    }
+    __u64 additional = partial / TOKEN_NS;
+    if (additional >= available - whole) {
+        *tokens = rate;
+        *fraction = 0;
+        return;
+    }
+    *tokens += whole + additional;
+    *fraction = partial % TOKEN_NS;
+}
 static __always_inline int rate_allowed(struct session_config *cfg, __u32 bytes, __u64 now) {
     int allowed = 0;
     bpf_spin_lock(&cfg->lock);
     __u64 elapsed = now > cfg->last_ns ? now - cfg->last_ns : 0;
-    if (elapsed >= 1000000000ULL) {
-        cfg->packet_tokens = cfg->packet_rate; cfg->byte_tokens = cfg->byte_rate;
-    } else {
-        __u64 packets = cfg->packet_tokens + elapsed * cfg->packet_rate / 1000000000ULL;
-        __u64 octets = cfg->byte_tokens + elapsed * cfg->byte_rate / 1000000000ULL;
-        cfg->packet_tokens = packets > cfg->packet_rate ? cfg->packet_rate : packets;
-        cfg->byte_tokens = octets > cfg->byte_rate ? cfg->byte_rate : octets;
-    }
+    refill_bucket(cfg->packet_rate, &cfg->packet_tokens, &cfg->packet_fraction, elapsed);
+    refill_bucket(cfg->byte_rate, &cfg->byte_tokens, &cfg->byte_fraction, elapsed);
     cfg->last_ns = now;
     if (cfg->packet_tokens && cfg->byte_tokens >= bytes) {
         cfg->packet_tokens--; cfg->byte_tokens -= bytes; cfg->accepted++; allowed = 1;
-    } else cfg->rate_dropped++;
+    } else {
+        cfg->rate_dropped++;
+        if (!cfg->packet_tokens) cfg->packet_rate_dropped++;
+        if (cfg->byte_tokens < bytes) cfg->byte_rate_dropped++;
+    }
     bpf_spin_unlock(&cfg->lock);
     return allowed;
 }

@@ -139,8 +139,10 @@ func TestStatsToProtoCopiesEveryField(t *testing.T) {
 		RateDropped:       3,
 		RingBufferDropped: 4,
 		QueueDropped:      5,
+		PacketRateDropped: 6,
+		ByteRateDropped:   7,
 	})
-	want := &agentv1.Stats{Received: 1, Sent: 2, RateDropped: 3, RingBufferDropped: 4, QueueDropped: 5}
+	want := &agentv1.Stats{Received: 1, Sent: 2, RateDropped: 3, RingBufferDropped: 4, QueueDropped: 5, PacketRateDropped: 6, ByteRateDropped: 7}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("StatsToProto() = %v, want %v", got, want)
 	}

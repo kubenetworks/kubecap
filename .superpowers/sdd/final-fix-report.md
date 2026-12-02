@@ -26,7 +26,15 @@ RED evidence: new Go tests failed on missing generation/range fields; browser te
 
 GREEN evidence: focused Hub/WebSocket tests passed; all 25 `web/src/App.test.tsx` tests passed, including multi-generation and six-page/6,000-packet recovery with a 5,000-packet result window. `go test ./internal/ingest ./internal/serverapi`, `go test -race ./internal/ingest ./internal/serverapi`, and `npm --prefix web run build` passed; `web/dist` was refreshed.
 
-## Findings 4–10 and must-fix minors
+## Finding 4 — capture filters, limits, and loss telemetry: FIXED
+
+The inherited in-progress increment was preserved. libpcap now applies independent fractional packet/byte token buckets before emission, safely conjoins raw and structured BPF expressions, and emits cumulative five-second/terminal Stats. eBPF retains fractional refill remainders, checks multiplication/addition bounds, exposes distinct packet/byte rate-drop counters, and both amd64/arm64 objects and bindings were regenerated. Ingestion queue drops now synchronously notify the controller, which marks the Session `Degraded` with reason `IngestionQueueFull`; protobuf and controller metrics carry the distinct counters.
+
+RED: `go test ./internal/ingest ./internal/controller -run 'TestBoundedQueueDropsAndCountsOverflow|TestIngestionQueueLossMarksSessionDegraded|TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors' -v` failed with zero queue notifications and a nil `OnQueueDrop` callback. The wider focused run also failed because generated eBPF config types lacked the new fields and maximal-rate checked refill did not recover. `go test -race ./internal/agent/libpcap -v -timeout 45s` then exposed a periodic-Stats/full-output cleanup deadlock.
+
+GREEN: the original focused command and `go test ./internal/capture ./internal/agent/libpcap ./internal/agent/rpc ./internal/agent/ebpf ./internal/ingest ./internal/controller` passed. Periodic telemetry is nonblocking while packet backpressure is unchanged; the corrected maximal-rate test advances a full second after the preceding arrival. `go test -race ./internal/capture ./internal/agent/libpcap ./internal/agent/rpc ./internal/agent/ebpf ./internal/ingest ./internal/controller` passed. `docker run ... golang:1.24-bookworm ... go generate ./internal/agent/ebpf` regenerated both objects with Linux clang/LLVM/libbpf headers; compiler loop-unroll warnings were unchanged in the existing filter loops. Kernel execution of the new fractional-refill integration test was not run on macOS and remains NOT VERIFIED here.
+
+## Findings 5–10 and must-fix minors
 
 In progress. No completion claim yet.
 

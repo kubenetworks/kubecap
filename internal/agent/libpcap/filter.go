@@ -7,6 +7,17 @@ import (
 	"github.com/kubenetworks/kubecap/internal/capture"
 )
 
+func CombineFilters(raw, structured string) string {
+	switch {
+	case raw != "" && structured != "":
+		return "(" + raw + ") and (" + structured + ")"
+	case raw != "":
+		return raw
+	default:
+		return structured
+	}
+}
+
 func FilterToBPF(f capture.Filter) string {
 	groups := make([]string, 0, 5)
 	if len(f.Protocols) > 0 {
