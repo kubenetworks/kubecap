@@ -56,8 +56,11 @@ type GapEvent = Extract<LiveEvent, { type: 'gap' }>;
 
 function gapRanges(gap: GapEvent): GapRange[] {
   if (gap.ranges?.length) return gap.ranges;
-  const through = gap.throughSequence ?? Number.MAX_SAFE_INTEGER;
-  return [{ generation: gap.generation ?? 0, fromSequence: gap.fromSequence ?? gap.lastSequence, throughSequence: through }];
+  const legacyZeroRange = (gap.generation ?? 0) === 0 && gap.lastSequence > 0 &&
+    (gap.throughSequence === undefined || gap.throughSequence === 0) &&
+    (gap.fromSequence === undefined || gap.fromSequence === 0);
+  const through = legacyZeroRange ? Number.MAX_SAFE_INTEGER : gap.throughSequence ?? Number.MAX_SAFE_INTEGER;
+  return [{ generation: gap.generation ?? 0, fromSequence: legacyZeroRange ? gap.lastSequence : gap.fromSequence ?? gap.lastSequence, throughSequence: through }];
 }
 
 function packetInGap(packet: Packet, gap: GapEvent): boolean {
@@ -419,8 +422,18 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         namespace, session: selectedSession, generation: filters.generation,
         protocol: filters.protocol, from: filters.from, to: filters.to, limit: 200,
       }) : Promise.resolve([]);
+      // A view-only identity may not list policies, but that optional panel must
+      // not suppress otherwise authorized Session/workload/message refreshes.
+      const policyRequest = client.listPolicies(namespace).catch((cause) => {
+        if (cause instanceof ApiError && cause.status === 403) return [];
+        throw cause;
+      });
+      const workloadRequest = client.listWorkloads(namespace).catch((cause) => {
+        if (cause instanceof ApiError && cause.status === 403) return [];
+        throw cause;
+      });
       const [nextSessions, nextWorkloads, nextPolicies, nextMessages] = await Promise.all([
-        client.listSessions(namespace), client.listWorkloads(namespace), client.listPolicies(namespace), messageRequest,
+        client.listSessions(namespace), workloadRequest, policyRequest, messageRequest,
       ]);
       if (generation !== authGeneration.current || request !== resourceRequest.current) return;
       setSessions(nextSessions);
