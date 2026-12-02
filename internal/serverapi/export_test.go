@@ -2,6 +2,7 @@ package serverapi
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,73 @@ func TestExportRejectsMixedLinkTypes(t *testing.T) {
 	}
 	if at.store.coverageCalls != 1 || at.store.streamCalls != 0 {
 		t.Fatalf("coverage/stream calls=%d/%d, want coverage before no stream", at.store.coverageCalls, at.store.streamCalls)
+	}
+}
+
+func exportSnapshotRecord(session string, generation, sequence uint64, linkType uint16, withRaw bool) clickhouse.ExportRecord {
+	packet := traffic.PacketRecord{
+		Key:       traffic.PacketKey{SessionID: session, Generation: generation, Sequence: sequence},
+		Timestamp: time.Unix(int64(sequence), 0), LinkType: linkType, OriginalLength: 4, CapturedLength: 4,
+	}
+	record := clickhouse.ExportRecord{Packet: packet}
+	if withRaw {
+		raw := traffic.RawPacket{Key: packet.Key, Timestamp: packet.Timestamp, LinkType: linkType, OriginalLength: 4, Data: []byte{1, 2, 3, 4}}
+		record.Raw = &raw
+	}
+	return record
+}
+
+func TestExportStorageFailuresNeverCommitSuccessfulPartialPCAP(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		failAt int
+	}{
+		{name: "before rows", failAt: 0},
+		{name: "after first row", failAt: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			at := newAPITest(t)
+			at.store.exportRows = []clickhouse.ExportRecord{
+				exportSnapshotRecord("s", 1, 1, 1, true),
+				exportSnapshotRecord("s", 1, 2, 1, true),
+			}
+			at.store.exportFailure = errors.New("ClickHouse iteration failed")
+			at.store.exportFailureAt = test.failAt
+			rr := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+			if rr.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status=%d body=%q, want aborted export", rr.Code, rr.Body.String())
+			}
+			if strings.HasPrefix(rr.Header().Get("Content-Type"), "application/vnd.tcpdump.pcap") || len(rr.Body.Bytes()) != 0 && !strings.Contains(rr.Body.String(), "error") {
+				t.Fatalf("partial successful PCAP was committed: headers=%v body=%q", rr.Header(), rr.Body.Bytes())
+			}
+			if strings.Contains(at.audit.String(), `"event":"export"`) {
+				t.Fatal("aborted export was audited as complete")
+			}
+		})
+	}
+}
+
+func TestExportDetectsMixedMetadataLinksWhenRawPayloadsAreMissing(t *testing.T) {
+	at := newAPITest(t)
+	at.store.exportRows = []clickhouse.ExportRecord{
+		exportSnapshotRecord("s", 1, 1, 1, true),
+		exportSnapshotRecord("s", 2, 1, 113, false),
+	}
+	rr := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+	if rr.Code != http.StatusConflict || strings.HasPrefix(rr.Header().Get("Content-Type"), "application/vnd.tcpdump.pcap") {
+		t.Fatalf("mixed metadata/raw links status=%d headers=%v", rr.Code, rr.Header())
+	}
+}
+
+func TestExportRejectsLateRawLinkMismatchBeforeCommit(t *testing.T) {
+	at := newAPITest(t)
+	first := exportSnapshotRecord("s", 1, 1, 1, true)
+	second := exportSnapshotRecord("s", 1, 2, 1, true)
+	second.Raw.LinkType = 113
+	at.store.exportRows = []clickhouse.ExportRecord{first, second}
+	rr := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+	if rr.Code != http.StatusConflict || strings.HasPrefix(rr.Header().Get("Content-Type"), "application/vnd.tcpdump.pcap") {
+		t.Fatalf("late raw link mismatch status=%d headers=%v", rr.Code, rr.Header())
 	}
 }
 
@@ -233,6 +301,7 @@ func TestExportGenerationIsPropagated(t *testing.T) {
 	at := newAPITest(t)
 	at.store.raw = nil
 	at.store.coverage = ExportCoverage{Total: 1, LinkTypes: []uint16{1}}
+	at.store.exportRows = []clickhouse.ExportRecord{exportSnapshotRecord("s", 9, 1, 1, true)}
 	req := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&generation=9&from=1&to=2")
 	rr := at.serve(req)
 	if rr.Code != http.StatusOK {
@@ -248,8 +317,11 @@ func TestExportGenerationIsPropagated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err = reader.ReadPacketData(); err != nil {
+		t.Fatalf("snapshot packet err=%v", err)
+	}
 	_, _, err = reader.ReadPacketData()
 	if err != io.EOF {
-		t.Fatalf("empty packet stream err=%v", err)
+		t.Fatalf("trailing packet stream err=%v", err)
 	}
 }

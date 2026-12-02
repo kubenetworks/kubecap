@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import { ApiError, connectLive, createPolicy, getPacket, listPackets, login } from './api';
+import { ApiError, connectLive, createPolicy, exportPCAP, getPacket, listPackets, login } from './api';
 import type { LiveEvent } from './types';
 
 it('uses cookie authentication and parses structured packet filters', async () => {
@@ -38,6 +38,17 @@ it('exposes HTTP status for permission-specific messaging', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'denied' } }), { status: 403 }));
   await expect(getPacket('shop', 'id', fetcher)).rejects.toMatchObject({ status: 403, message: 'denied' });
   await expect(getPacket('shop', 'id', fetcher)).rejects.toBeInstanceOf(ApiError);
+});
+
+it('returns PCAP content together with missing and truncation warnings', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('pcap', {
+    status: 200,
+    headers: { 'Kubecap-Missing-Packets': '2', 'Kubecap-Truncated': 'true' },
+  }));
+  const result = await exportPCAP({ namespace: 'shop', session: 's', from: '1', to: '2' }, 'csrf', fetcher);
+  expect(result.missing).toBe(2);
+  expect(result.truncated).toBe(true);
+  expect(result.blob.size).toBe(4);
 });
 
 it('expands bounded live batches in order and preserves gap events', () => {

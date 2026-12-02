@@ -42,8 +42,7 @@ type Store interface {
 	QueryPackets(context.Context, clickhouse.PacketFilter) ([]traffic.PacketRecord, error)
 	QueryMessages(context.Context, MessageFilter) ([]traffic.ProtocolMessage, error)
 	ReadRawPacket(context.Context, traffic.PacketKey) (traffic.RawPacket, error)
-	ExportCoverage(context.Context, clickhouse.PacketFilter) (ExportCoverage, error)
-	StreamRaw(context.Context, clickhouse.PacketFilter, func(traffic.RawPacket) error) error
+	StreamExport(context.Context, clickhouse.PacketFilter, func(clickhouse.ExportRecord) error) error
 }
 
 type LiveHub interface {

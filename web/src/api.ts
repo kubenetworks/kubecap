@@ -96,11 +96,17 @@ export interface ExportFilter {
   to: string;
 }
 
+export interface PCAPExport {
+  blob: Blob;
+  missing: number;
+  truncated: boolean;
+}
+
 export async function exportPCAP(
   filter: ExportFilter,
   csrfToken: string,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
-): Promise<Blob> {
+): Promise<PCAPExport> {
   const query = new URLSearchParams({
     namespace: filter.namespace,
     session: filter.session,
@@ -119,7 +125,13 @@ export async function exportPCAP(
   if (!response.ok) {
     throw new ApiError(response.status, `export failed with status ${response.status}`);
   }
-  return response.blob();
+  const missingText = response.headers.get('Kubecap-Missing-Packets') ?? '0';
+  const parsedMissing = Number(missingText);
+  return {
+    blob: await response.blob(),
+    missing: Number.isSafeInteger(parsedMissing) && parsedMissing >= 0 ? parsedMissing : 0,
+    truncated: response.headers.get('Kubecap-Truncated') === 'true',
+  };
 }
 
 export function connectLive(
@@ -160,7 +172,7 @@ export interface AnalyzerClient {
   listWorkloads(namespace: string): Promise<Workload[]>;
   listPolicies(namespace: string): Promise<PolicyResource[]>;
   createPolicy(policy: PolicyInput, csrfToken: string): Promise<PolicyResource>;
-  exportPCAP(filter: ExportFilter, csrfToken: string): Promise<Blob>;
+  exportPCAP(filter: ExportFilter, csrfToken: string): Promise<PCAPExport>;
   connectLive(namespace: string, session: string, onEvent: (event: LiveEvent) => void, onStatus: (status: LiveStatus) => void): () => void;
 }
 

@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import App from './App';
-import { ApiError, type AnalyzerClient } from './api';
+import { ApiError, type AnalyzerClient, type PCAPExport } from './api';
 import type { LiveEvent, Packet } from './types';
 
 const packet: Packet = {
@@ -31,7 +31,7 @@ function makeClient(overrides: Partial<AnalyzerClient> = {}): AnalyzerClient {
     listWorkloads: vi.fn().mockResolvedValue([]),
     listPolicies: vi.fn().mockResolvedValue([]),
     createPolicy: vi.fn().mockResolvedValue({}),
-    exportPCAP: vi.fn().mockResolvedValue(new Blob(['pcap'])),
+    exportPCAP: vi.fn().mockResolvedValue({ blob: new Blob(['pcap']), missing: 0, truncated: false }),
     connectLive: vi.fn().mockReturnValue(() => undefined),
     ...overrides,
   };
@@ -420,12 +420,35 @@ it('retains recovered rows when an older empty snapshot resolves', async () => {
   expect(screen.getByRole('row', { name: /recovered before old snapshot/ })).toBeInTheDocument();
 });
 
+it('keeps PCAP missing-packet and truncation warnings visible after download', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    exportPCAP: vi.fn().mockResolvedValue({ blob: new Blob(['pcap']), missing: 2, truncated: true }),
+  });
+  const originalCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+  const originalRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:pcap') });
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  try {
+    render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+    await user.click(screen.getByRole('button', { name: /export pcap/i }));
+    const status = await screen.findByRole('status');
+    expect(status).toHaveTextContent(/2 raw packets are missing/i);
+    expect(status).toHaveTextContent(/truncated by snapLen/i);
+    expect(status).toHaveClass('warning');
+  } finally {
+    if (originalCreate) Object.defineProperty(URL, 'createObjectURL', originalCreate);
+    if (originalRevoke) Object.defineProperty(URL, 'revokeObjectURL', originalRevoke);
+  }
+});
+
 it('invalidates a deferred old-identity export across logout and login', async () => {
   const user = userEvent.setup();
-  let resolveExport!: (blob: Blob) => void;
+  let resolveExport!: (result: PCAPExport) => void;
   const client = makeClient({
     login: vi.fn().mockResolvedValue({ identity: 'bob', groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: 'new-csrf' }),
-    exportPCAP: vi.fn(() => new Promise<Blob>((resolve) => { resolveExport = resolve; })),
+    exportPCAP: vi.fn(() => new Promise<PCAPExport>((resolve) => { resolveExport = resolve; })),
   });
   const createObjectURL = vi.fn(() => 'blob:old-identity');
   const originalDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
@@ -439,7 +462,7 @@ it('invalidates a deferred old-identity export across logout and login', async (
     await user.type(screen.getByLabelText(/kubernetes token/i), 'bob-token');
     await user.click(screen.getByRole('button', { name: /sign in/i }));
     expect(await screen.findByText(/signed in as bob/i)).toBeInTheDocument();
-    await act(async () => { resolveExport(new Blob(['old packet bytes'])); });
+    await act(async () => { resolveExport({ blob: new Blob(['old packet bytes']), missing: 0, truncated: false }); });
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(anchorClick).not.toHaveBeenCalled();
     expect(screen.queryByText(/PCAP export ready|PCAP export failed/i)).not.toBeInTheDocument();

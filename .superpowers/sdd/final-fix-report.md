@@ -62,7 +62,17 @@ RED: `go test ./internal/storage/clickhouse -run TestMigrateCreatesConfiguredTTL
 
 GREEN: `go test ./internal/storage/clickhouse` passed. Real ClickHouse 25.8 `go test -tags=integration ./internal/storage/clickhouse -run TestMigrateTTLAndOrderKeys -v` passed initial and changed-TTL migration, timestamp expressions, daily partitions, and order keys. The test required the active Colima `DOCKER_HOST`, an isolated Docker config, and `TESTCONTAINERS_RYUK_DISABLED=true` because the macOS socket cannot be bind-mounted into Ryuk; the test terminated its own container successfully.
 
-## Findings 8–10 and must-fix minors
+## Finding 8 — atomic, snapshot-consistent, warned PCAP: FIXED
+
+`StreamExport` now reads canonical selected metadata plus optional raw payloads in one ClickHouse statement/snapshot with a nullable left join. The handler spools a complete PCAP to a 0600 temporary file with a 1 GiB bound, computes actual total/missing/truncated state, validates ordering, metadata/raw identity, and metadata-plus-raw link types, and only then commits HTTP 200. Pre-row and mid-iteration failures return an error with no PCAP success response. Completed responses carry `Content-Length`; a response-copy failure panics with `http.ErrAbortHandler` so net/http cannot cleanly finish a truncated stream. Only completed exports are audited as complete.
+
+The browser client returns `{blob,missing,truncated}` from response headers. The analyzer keeps missing-count and snapLen warnings visible in a dedicated warning status after download. Existing viewpayload, namespace, Origin, fetch-metadata, CSRF, raw-content, and audit gates remain in the suite.
+
+RED: server tests failed on missing snapshot-record support; browser tests observed undefined warning fields and the unconditional “PCAP export ready” message.
+
+GREEN: `go test ./internal/serverapi ./internal/storage/clickhouse` and race tests passed, including pre-row/midstream abort, missing-raw mixed-link, and late raw-link mismatch. Real ClickHouse 25.8 `TestExportCoverageAndRawStream` passed with an explicit metadata-only selected row and canonical raw content. Browser `npm --prefix web test -- --run src/api.test.ts src/App.test.tsx` passed all 32 tests and `npm --prefix web run build` passed; committed dist was refreshed. Wireshark execution remains NOT VERIFIED.
+
+## Findings 9–10 and must-fix minors
 
 In progress. No completion claim yet.
 

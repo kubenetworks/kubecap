@@ -225,6 +225,9 @@ func TestRawExportRequiresNamespaceSessionAndOrderedRange(t *testing.T) {
 			if err := store.StreamRaw(context.Background(), filter, func(traffic.RawPacket) error { return nil }); err == nil {
 				t.Fatal("StreamRaw accepted invalid filter")
 			}
+			if err := store.StreamExport(context.Background(), filter, func(ExportRecord) error { return nil }); err == nil {
+				t.Fatal("StreamExport accepted invalid filter")
+			}
 		})
 	}
 }

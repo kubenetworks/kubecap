@@ -529,12 +529,12 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       const now = Date.now();
       const from = exportCustomRange ? new Date(exportFrom) : new Date(now - 15 * 60_000);
       const to = exportCustomRange ? new Date(exportTo) : new Date(now);
-      const blob = await client.exportPCAP({
+      const result = await client.exportPCAP({
         namespace: activeNamespace, session, generation: appliedFilters.generation,
         from: from.toISOString(), to: to.toISOString(),
       }, auth.csrfToken);
       if (generation !== authGeneration.current) return;
-      const href = URL.createObjectURL(blob);
+      const href = URL.createObjectURL(result.blob);
       const anchor = document.createElement('a');
       anchor.href = href;
       anchor.download = `kubecap-${session}.pcap`;
@@ -542,7 +542,14 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(href), 0);
-      setExportMessage('PCAP export ready. The download includes only authorized raw packets.');
+      const warnings: string[] = [];
+      if (result.missing > 0) {
+        warnings.push(`${result.missing} raw packet${result.missing === 1 ? ' is' : 's are'} missing`);
+      }
+      if (result.truncated) warnings.push('some packets were truncated by snapLen');
+      setExportMessage(warnings.length > 0
+        ? `PCAP export ready with warnings: ${warnings.join('; ')}. The download contains only available authorized raw packets.`
+        : 'PCAP export ready. The download includes only authorized raw packets.');
     } catch (cause) {
       if (generation === authGeneration.current) {
         setExportMessage(cause instanceof ApiError && cause.status === 403
@@ -584,7 +591,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
           <label>Export to<input type="datetime-local" value={exportTo} onChange={(event) => { setExportTo(event.target.value); setExportCustomRange(true); }} required /></label>
           <button type="submit" disabled={exportPending || !session}>{exportPending ? 'Exporting…' : 'Export PCAP'}</button>
           {!session && <p className="hint">Select a capture session to export.</p>}
-          {exportMessage && <p className={exportMessage.startsWith('PCAP export ready') ? 'success' : 'error'} role="status">{exportMessage}</p>}
+          {exportMessage && <p className={exportMessage.startsWith('PCAP export ready with warnings') ? 'warning' : exportMessage.startsWith('PCAP export ready') ? 'success' : 'error'} role="status">{exportMessage}</p>}
         </form></section>
       </aside>
 
