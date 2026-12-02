@@ -641,6 +641,7 @@ INSTALL_VALUES=(
   --set server.image.repository=kubecap-server --set server.image.tag=test --set server.image.pullPolicy=Never
   --set agent.image.repository=kubecap-agent --set agent.image.tag=test --set agent.image.pullPolicy=Never
   --set server.resources.limits.memory=2Gi --set agent.resources.limits.memory=512Mi
+  --set server.loginPerPeerPerMinute=10000 --set server.loginGlobalPerMinute=100000
   --set clickhouse.embedded.enabled=true --set clickhouse.embedded.storage=2Gi --set clickhouse.embedded.image="$CLICKHOUSE_IMAGE"
   --set "networkPolicy.allowCIDRs[0]=172.18.0.0/16"
   --set ingress.enabled=true --set ingress.className=nginx --set ingress.host=localhost

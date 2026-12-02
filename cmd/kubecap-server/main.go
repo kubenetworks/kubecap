@@ -166,6 +166,14 @@ func run(parent context.Context, listen string) (result error) {
 	if err != nil {
 		return err
 	}
+	loginPerPeer, err := environmentInt("LOGIN_PER_PEER_PER_MINUTE", 10)
+	if err != nil {
+		return err
+	}
+	loginGlobal, err := environmentInt("LOGIN_GLOBAL_PER_MINUTE", 100)
+	if err != nil {
+		return err
+	}
 	application := &http.Server{
 		Addr: listen, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 		Handler: serverapi.NewRouter(serverapi.Dependencies{
@@ -174,6 +182,7 @@ func run(parent context.Context, listen string) (result error) {
 			Store:         store, Hub: hub, Kubernetes: manager.GetClient(), Metrics: metrics,
 			Audit: observability.NewAuditLogger(os.Stderr), AllowedOrigins: splitEnvironment("ALLOWED_ORIGINS"),
 			SecureCookies: secureCookies, LiveQueueSize: liveQueueSize,
+			LoginPerPeer: loginPerPeer, LoginGlobal: loginGlobal,
 		}),
 	}
 	adminPort, err := environmentInt("ADMIN_PORT", 9090)

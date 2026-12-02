@@ -56,6 +56,8 @@ assert server_env["CLICKHOUSE_RAW_TTL"]["value"] == "24h"
 assert server_env["POD_IP"]["valueFrom"]["fieldRef"]["fieldPath"] == "status.podIP"
 assert server_env["ALLOWED_ORIGINS"]["value"] == "https://kubecap.example.com"
 assert server_env["SECURE_COOKIES"]["value"] == "true"
+assert server_env["LOGIN_PER_PEER_PER_MINUTE"]["value"] == "10"
+assert server_env["LOGIN_GLOBAL_PER_MINUTE"]["value"] == "100"
 admin_port = [port for port in server_container["ports"] if port["name"] == "metrics"][0]
 assert admin_port["containerPort"] == 9090
 assert server["spec"]["template"]["spec"]["volumes"][0]["secret"]["optional"] is True

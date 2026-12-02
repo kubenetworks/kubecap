@@ -7,6 +7,8 @@ server:
   service:
     port: 8080
   adminPort: 9090
+  loginPerPeerPerMinute: 10
+  loginGlobalPerMinute: 100
   resources:
     requests:
       cpu: 100m

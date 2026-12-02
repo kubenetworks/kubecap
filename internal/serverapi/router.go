@@ -66,6 +66,10 @@ type Dependencies struct {
 	// HTTPS proxy terminates TLS before requests reach this process.
 	SecureCookies bool
 	LiveQueueSize int
+	// Optional positive overrides for controlled environments. Zero preserves
+	// the defensive 10-per-peer/100-global one-minute defaults.
+	LoginPerPeer int
+	LoginGlobal  int
 }
 
 type Router struct {
@@ -114,11 +118,17 @@ func newRouter(dependencies Dependencies) *Router {
 	if dependencies.LiveQueueSize <= 0 {
 		dependencies.LiveQueueSize = 256
 	}
+	if dependencies.LoginPerPeer <= 0 {
+		dependencies.LoginPerPeer = defaultLoginPerPeer
+	}
+	if dependencies.LoginGlobal <= 0 {
+		dependencies.LoginGlobal = defaultLoginGlobal
+	}
 	r := &Router{
 		deps: dependencies, mux: http.NewServeMux(), csrf: make(map[string]csrfRecord),
 		now: time.Now, maxCSRF: maxCSRFSessions,
 		loginAttempts: make(map[string]loginAttemptWindow),
-		loginPerPeer:  defaultLoginPerPeer, loginGlobal: defaultLoginGlobal,
+		loginPerPeer:  dependencies.LoginPerPeer, loginGlobal: dependencies.LoginGlobal,
 	}
 	if hub, ok := dependencies.Hub.(interface {
 		SetQueueDepthCallback(func(string, int))

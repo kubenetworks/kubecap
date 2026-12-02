@@ -32,11 +32,11 @@ import (
 func TestRolloutCreatesNewSession(t *testing.T) {
 	env := requireCluster(t)
 	env.ApplyPolicy(t, rolloutPolicy("rollout-ebpf", "Deployment", "web", "ebpf", true))
-	oldUID := env.WaitForSession(t, "shop", "web")
+	oldUID := env.WaitForPolicySession(t, "shop", "web", "rollout-ebpf", "ebpf")
 	env.GenerateHTTP(t, "shop", oldUID)
 	env.AssertPackets(t, "shop", oldUID, "HTTP")
 	env.RolloutRestart(t, "shop", "web")
-	newUID := env.WaitForNewSession(t, "shop", "web", oldUID)
+	newUID := env.WaitForNewSession(t, "shop", "web", "rollout-ebpf", oldUID)
 	if newUID == oldUID {
 		t.Fatal("Pod UID did not change")
 	}
@@ -600,7 +600,7 @@ func (e *clusterEnv) RolloutRestart(t *testing.T, namespace, workload string) {
 	e.Kubectl(t, nil, "-n", namespace, "rollout", "restart", "deployment/"+workload)
 }
 
-func (e *clusterEnv) WaitForNewSession(t *testing.T, namespace, workload, oldUID string) string {
+func (e *clusterEnv) WaitForNewSession(t *testing.T, namespace, workload, policy, oldUID string) string {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Minute)
 	for time.Now().Before(deadline) {
@@ -608,7 +608,7 @@ func (e *clusterEnv) WaitForNewSession(t *testing.T, namespace, workload, oldUID
 			if string(pod.UID) == oldUID || e.rolloutUIDs[namespace+"/"+workload][string(pod.UID)] || !podReady(pod) {
 				continue
 			}
-			if session := sessionForUID(e.Sessions(t, namespace), string(pod.UID), true); session != nil && session.Status.SessionID != "" {
+			if session := sessionForUID(e.Sessions(t, namespace), string(pod.UID), true); session != nil && session.Spec.PolicyRef == policy && session.Status.SessionID != "" {
 				return string(pod.UID)
 			}
 		}
