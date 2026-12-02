@@ -3,6 +3,7 @@ package controller
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	"github.com/kubenetworks/kubecap/internal/capture"
@@ -54,6 +55,20 @@ func TestOwnerResolutionRejectsMissingController(t *testing.T) {
 	pod.OwnerReferences = nil
 	if _, err := resolveWorkloadOwner(testClientWithDeployment("web"), pod); err == nil {
 		t.Fatal("expected an unowned Pod to be rejected")
+	}
+}
+
+func TestCaptureProtoRequestIssuesBoundedStartDeadline(t *testing.T) {
+	issuedAt := time.Unix(1_700_000_000, 123)
+	request := requestToProto(validAgentRequest(), issuedAt)
+	if request.StartDeadline == nil {
+		t.Fatal("Capture request has no Server-issued start deadline")
+	}
+	if got, want := request.StartDeadline.AsTime(), issuedAt.Add(captureStartRequestTTL); !got.Equal(want) {
+		t.Fatalf("start deadline=%s, want %s", got, want)
+	}
+	if captureStartRequestTTL != 5*time.Minute {
+		t.Fatalf("start TTL=%s, want the documented five-minute clock-skew allowance", captureStartRequestTTL)
 	}
 }
 

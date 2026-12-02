@@ -11,13 +11,22 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type HostInfoProvider interface {
 	HostInfo(context.Context) (capture.HostInfo, error)
 }
 
-const defaultMaxCaptureEventBytes = 3 * 1024 * 1024
+const (
+	defaultMaxCaptureEventBytes = 3 * 1024 * 1024
+	// Controllers issue five-minute start deadlines. The ten-minute future bound
+	// tolerates up to five minutes of clock skew in either direction while still
+	// expiring delayed starts before the ten-minute replay shield can disappear.
+	maxCaptureStartDeadlineFuture = 10 * time.Minute
+)
+
+var errCaptureStartDeadlineExpired = errors.New("capture start deadline has expired")
 
 type Service struct {
 	agentv1.UnimplementedAgentServer
@@ -59,6 +68,16 @@ func (s *Service) StopCapture(ctx context.Context, req *agentv1.StopCaptureReque
 }
 
 func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_CaptureServer) error {
+	if req == nil {
+		return status.Error(codes.InvalidArgument, "request is required")
+	}
+	if err := validateCaptureStartDeadline(req.StartDeadline, s.coordinator.clock()()); err != nil {
+		code := codes.InvalidArgument
+		if errors.Is(err, errCaptureStartDeadlineExpired) {
+			code = codes.DeadlineExceeded
+		}
+		return status.Error(code, err.Error())
+	}
 	converted, err := RequestFromProto(req)
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
@@ -282,6 +301,23 @@ func contextCode(err error) codes.Code {
 		return codes.Canceled
 	}
 	return codes.Internal
+}
+
+func validateCaptureStartDeadline(deadline *timestamppb.Timestamp, now time.Time) error {
+	if deadline == nil {
+		return fmt.Errorf("capture start deadline is required")
+	}
+	if err := deadline.CheckValid(); err != nil {
+		return fmt.Errorf("invalid capture start deadline: %w", err)
+	}
+	expires := deadline.AsTime()
+	if !expires.After(now) {
+		return errCaptureStartDeadlineExpired
+	}
+	if expires.After(now.Add(maxCaptureStartDeadlineFuture)) {
+		return fmt.Errorf("capture start deadline exceeds the ten-minute clock-skew bound")
+	}
+	return nil
 }
 
 func RequestFromProto(p *agentv1.CaptureRequest) (capture.Request, error) {

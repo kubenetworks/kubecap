@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fakeEngine struct{}
@@ -754,12 +755,13 @@ func callGetInfoWithTLSVerification(t *testing.T, pki testPKI, serverCertPath, s
 
 func validProtoRequest() *agentv1.CaptureRequest {
 	return &agentv1.CaptureRequest{
-		SessionId:   "11111111-1111-1111-1111-111111111111",
-		Generation:  7,
-		PodUid:      "22222222-2222-2222-2222-222222222222",
-		ContainerId: "containerd://abcdef",
-		Mode:        string(capture.ModeAuto),
-		Interface:   "any",
+		SessionId:     "11111111-1111-1111-1111-111111111111",
+		Generation:    7,
+		StartDeadline: timestamppb.New(time.Now().Add(5 * time.Minute)),
+		PodUid:        "22222222-2222-2222-2222-222222222222",
+		ContainerId:   "containerd://abcdef",
+		Mode:          string(capture.ModeAuto),
+		Interface:     "any",
 		Filter: &agentv1.Filter{
 			Protocols:        []string{"tcp"},
 			SourceCidrs:      []string{"192.0.2.0/24"},

@@ -9,6 +9,7 @@ package agentv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -380,8 +381,10 @@ type CaptureRequest struct {
 	MaxBytesPerSecond    uint64                 `protobuf:"varint,11,opt,name=max_bytes_per_second,json=maxBytesPerSecond,proto3" json:"max_bytes_per_second,omitempty"`
 	HostNetwork          bool                   `protobuf:"varint,12,opt,name=host_network,json=hostNetwork,proto3" json:"host_network,omitempty"`
 	ConfigurationVersion string                 `protobuf:"bytes,13,opt,name=configuration_version,json=configurationVersion,proto3" json:"configuration_version,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Server-issued instant after which this start request must be rejected.
+	StartDeadline *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=start_deadline,json=startDeadline,proto3" json:"start_deadline,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CaptureRequest) Reset() {
@@ -503,6 +506,13 @@ func (x *CaptureRequest) GetConfigurationVersion() string {
 		return x.ConfigurationVersion
 	}
 	return ""
+}
+
+func (x *CaptureRequest) GetStartDeadline() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartDeadline
+	}
+	return nil
 }
 
 type PacketEvent struct {
@@ -911,7 +921,7 @@ var File_agent_proto protoreflect.FileDescriptor
 
 const file_agent_proto_rawDesc = "" +
 	"\n" +
-	"\vagent.proto\x12\x10kubecap.agent.v1\"\x10\n" +
+	"\vagent.proto\x12\x10kubecap.agent.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x10\n" +
 	"\x0eGetInfoRequest\"\xbb\x01\n" +
 	"\x0fGetInfoResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x12\n" +
@@ -936,7 +946,7 @@ const file_agent_proto_rawDesc = "" +
 	"\fsource_cidrs\x18\x02 \x03(\tR\vsourceCidrs\x12+\n" +
 	"\x11destination_cidrs\x18\x03 \x03(\tR\x10destinationCidrs\x12>\n" +
 	"\fsource_ports\x18\x04 \x03(\v2\x1b.kubecap.agent.v1.PortRangeR\vsourcePorts\x12H\n" +
-	"\x11destination_ports\x18\x05 \x03(\v2\x1b.kubecap.agent.v1.PortRangeR\x10destinationPorts\"\xe7\x03\n" +
+	"\x11destination_ports\x18\x05 \x03(\v2\x1b.kubecap.agent.v1.PortRangeR\x10destinationPorts\"\xaa\x04\n" +
 	"\x0eCaptureRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1e\n" +
@@ -955,7 +965,8 @@ const file_agent_proto_rawDesc = "" +
 	" \x01(\x04R\x13maxPacketsPerSecond\x12/\n" +
 	"\x14max_bytes_per_second\x18\v \x01(\x04R\x11maxBytesPerSecond\x12!\n" +
 	"\fhost_network\x18\f \x01(\bR\vhostNetwork\x123\n" +
-	"\x15configuration_version\x18\r \x01(\tR\x14configurationVersion\"\x96\x02\n" +
+	"\x15configuration_version\x18\r \x01(\tR\x14configurationVersion\x12A\n" +
+	"\x0estart_deadline\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\rstartDeadline\"\x96\x02\n" +
 	"\vPacketEvent\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1e\n" +
@@ -1007,38 +1018,40 @@ func file_agent_proto_rawDescGZIP() []byte {
 
 var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_agent_proto_goTypes = []any{
-	(*GetInfoRequest)(nil),      // 0: kubecap.agent.v1.GetInfoRequest
-	(*GetInfoResponse)(nil),     // 1: kubecap.agent.v1.GetInfoResponse
-	(*StopCaptureRequest)(nil),  // 2: kubecap.agent.v1.StopCaptureRequest
-	(*StopCaptureResponse)(nil), // 3: kubecap.agent.v1.StopCaptureResponse
-	(*PortRange)(nil),           // 4: kubecap.agent.v1.PortRange
-	(*Filter)(nil),              // 5: kubecap.agent.v1.Filter
-	(*CaptureRequest)(nil),      // 6: kubecap.agent.v1.CaptureRequest
-	(*PacketEvent)(nil),         // 7: kubecap.agent.v1.PacketEvent
-	(*Info)(nil),                // 8: kubecap.agent.v1.Info
-	(*Stats)(nil),               // 9: kubecap.agent.v1.Stats
-	(*PacketBatch)(nil),         // 10: kubecap.agent.v1.PacketBatch
-	(*CaptureEvent)(nil),        // 11: kubecap.agent.v1.CaptureEvent
+	(*GetInfoRequest)(nil),        // 0: kubecap.agent.v1.GetInfoRequest
+	(*GetInfoResponse)(nil),       // 1: kubecap.agent.v1.GetInfoResponse
+	(*StopCaptureRequest)(nil),    // 2: kubecap.agent.v1.StopCaptureRequest
+	(*StopCaptureResponse)(nil),   // 3: kubecap.agent.v1.StopCaptureResponse
+	(*PortRange)(nil),             // 4: kubecap.agent.v1.PortRange
+	(*Filter)(nil),                // 5: kubecap.agent.v1.Filter
+	(*CaptureRequest)(nil),        // 6: kubecap.agent.v1.CaptureRequest
+	(*PacketEvent)(nil),           // 7: kubecap.agent.v1.PacketEvent
+	(*Info)(nil),                  // 8: kubecap.agent.v1.Info
+	(*Stats)(nil),                 // 9: kubecap.agent.v1.Stats
+	(*PacketBatch)(nil),           // 10: kubecap.agent.v1.PacketBatch
+	(*CaptureEvent)(nil),          // 11: kubecap.agent.v1.CaptureEvent
+	(*timestamppb.Timestamp)(nil), // 12: google.protobuf.Timestamp
 }
 var file_agent_proto_depIdxs = []int32{
 	4,  // 0: kubecap.agent.v1.Filter.source_ports:type_name -> kubecap.agent.v1.PortRange
 	4,  // 1: kubecap.agent.v1.Filter.destination_ports:type_name -> kubecap.agent.v1.PortRange
 	5,  // 2: kubecap.agent.v1.CaptureRequest.filter:type_name -> kubecap.agent.v1.Filter
-	7,  // 3: kubecap.agent.v1.PacketBatch.packets:type_name -> kubecap.agent.v1.PacketEvent
-	8,  // 4: kubecap.agent.v1.CaptureEvent.info:type_name -> kubecap.agent.v1.Info
-	10, // 5: kubecap.agent.v1.CaptureEvent.batch:type_name -> kubecap.agent.v1.PacketBatch
-	9,  // 6: kubecap.agent.v1.CaptureEvent.stats:type_name -> kubecap.agent.v1.Stats
-	0,  // 7: kubecap.agent.v1.Agent.GetInfo:input_type -> kubecap.agent.v1.GetInfoRequest
-	2,  // 8: kubecap.agent.v1.Agent.StopCapture:input_type -> kubecap.agent.v1.StopCaptureRequest
-	6,  // 9: kubecap.agent.v1.Agent.Capture:input_type -> kubecap.agent.v1.CaptureRequest
-	1,  // 10: kubecap.agent.v1.Agent.GetInfo:output_type -> kubecap.agent.v1.GetInfoResponse
-	3,  // 11: kubecap.agent.v1.Agent.StopCapture:output_type -> kubecap.agent.v1.StopCaptureResponse
-	11, // 12: kubecap.agent.v1.Agent.Capture:output_type -> kubecap.agent.v1.CaptureEvent
-	10, // [10:13] is the sub-list for method output_type
-	7,  // [7:10] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	12, // 3: kubecap.agent.v1.CaptureRequest.start_deadline:type_name -> google.protobuf.Timestamp
+	7,  // 4: kubecap.agent.v1.PacketBatch.packets:type_name -> kubecap.agent.v1.PacketEvent
+	8,  // 5: kubecap.agent.v1.CaptureEvent.info:type_name -> kubecap.agent.v1.Info
+	10, // 6: kubecap.agent.v1.CaptureEvent.batch:type_name -> kubecap.agent.v1.PacketBatch
+	9,  // 7: kubecap.agent.v1.CaptureEvent.stats:type_name -> kubecap.agent.v1.Stats
+	0,  // 8: kubecap.agent.v1.Agent.GetInfo:input_type -> kubecap.agent.v1.GetInfoRequest
+	2,  // 9: kubecap.agent.v1.Agent.StopCapture:input_type -> kubecap.agent.v1.StopCaptureRequest
+	6,  // 10: kubecap.agent.v1.Agent.Capture:input_type -> kubecap.agent.v1.CaptureRequest
+	1,  // 11: kubecap.agent.v1.Agent.GetInfo:output_type -> kubecap.agent.v1.GetInfoResponse
+	3,  // 12: kubecap.agent.v1.Agent.StopCapture:output_type -> kubecap.agent.v1.StopCaptureResponse
+	11, // 13: kubecap.agent.v1.Agent.Capture:output_type -> kubecap.agent.v1.CaptureEvent
+	11, // [11:14] is the sub-list for method output_type
+	8,  // [8:11] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_agent_proto_init() }

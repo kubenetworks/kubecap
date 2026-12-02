@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package kubecap.agent.v1;
 
+import "google/protobuf/timestamp.proto";
+
 option go_package = "github.com/kubenetworks/kubecap/api/agent/v1;agentv1";
 
 service Agent {
@@ -56,6 +58,8 @@ message CaptureRequest {
   uint64 max_bytes_per_second = 11;
   bool host_network = 12;
   string configuration_version = 13;
+  // Server-issued instant after which this start request must be rejected.
+  google.protobuf.Timestamp start_deadline = 14;
 }
 
 message PacketEvent {
