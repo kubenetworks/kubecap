@@ -104,4 +104,14 @@ GREEN: `make -n e2e`, executable/shell syntax checks, and `bash charts/kubecap/t
 
 ## Final verification
 
-Not yet run. Kernel-matrix and Wireshark results remain NOT VERIFIED.
+Additional verified increments: Finding 4 `cad9f8f`; Finding 5 `f2c5ae9`; Finding 6 `5bb4603`; Finding 7 `3db55aa`; Finding 8 `158f14f`; Finding 9 `a2cd0e2`; Finding 10 `2d632a9`; minors `5935096`; full-suite fixture corrections `4b3c11a`; terminal tcpdump kernel-loss re-review `f902b55`; Kind seccomp installation `74824a0`; configurable test login burst and policy isolation `7d8f40e`; rollout generation synchronization `b4d597d`; CLI-policy hash synchronization `deed7a8`.
+
+- `go test ./...`, `go vet ./...`, and full `go test -race ./...` passed. `git diff --check` passed.
+- All four production entrypoints built. Helm lint and render assertions passed, including the seccomp capability rules and default login limits.
+- All 49 web tests passed, production dist rebuilt, and both production-Router Playwright tests passed.
+- The complete real ClickHouse 25.8 integration package passed (`go test -tags=integration ./internal/storage/clickhouse -v -timeout 20m`), using the active Colima socket, isolated Docker config, and disabled incompatible Ryuk mount.
+- Full performance acceptance plus overload passed under Kind arm64 Linux 6.8 with the reviewed Agent seccomp profile. Acceptance ran the full 30-minute measurement: 8,607,600 live packets, zero WebSocket gaps, zero reported normal-load drops, live p95 515.7755 ms, max Server RSS 159,625,216 bytes. Overload ran its default 90-second requested phase and passed with explicit agent queue=442, ingestion queue=180, ingestion write=29,570, and outage drop delta=29,750; API drops matched. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.edrvFY/performance-acceptance.json` and `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.edrvFY/performance-overload.json`.
+- The separate clean default functional/security suite passed all selected tests in 268.447 seconds, including rollout, eBPF HTTP/DNS/TCP/UDP, forced libpcap, fallback, hostNetwork rejection, raw-disabled/mixed-link export, RBAC/CLI, HTTPS forwarding, Agent restart/TC cleanup, ClickHouse outage recovery, and tcpdump PCAP reading. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.aYLyyh`.
+- Earlier interrupted/failed Kind attempts are not counted. They exposed and led to fixes for the legacy zero-range gap, view-only optional-resource refresh, test login burst configuration, rollout generation selection, and Kind profile installation. Only the final clean PASS runs above are completion evidence.
+
+Kernel-matrix rows other than the executed arm64 Linux 6.8 Kind path remain NOT VERIFIED. Wireshark GUI/CLI was not executed and remains NOT VERIFIED; tcpdump successfully read the functional PCAP, which is not a Wireshark claim. No B/C/D implementation is included.
