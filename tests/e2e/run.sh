@@ -567,6 +567,7 @@ cat >"$WORKLOAD_SRC/invalid-bpf/overlay.json" <<EOF
 {"Replace":{"$ROOT/internal/agent/ebpf/bpf_amd64.o":"$WORKLOAD_SRC/invalid-bpf/bpf_amd64.o","$ROOT/internal/agent/ebpf/bpf_arm64.o":"$WORKLOAD_SRC/invalid-bpf/bpf_arm64.o"}}
 EOF
 CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go -C "$ROOT" build -overlay="$WORKLOAD_SRC/invalid-bpf/overlay.json" \
+  -ldflags="-X github.com/kubenetworks/kubecap/internal/buildinfo.Version=${RELEASE_VERSION}" \
   -o "$WORKLOAD_SRC/invalid-bpf/kubecap-agent" ./cmd/kubecap-agent
 cat >"$WORKLOAD_SRC/invalid-bpf/Dockerfile" <<'DOCKERFILE'
 FROM kubecap-agent:test

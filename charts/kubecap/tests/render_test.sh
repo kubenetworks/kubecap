@@ -191,6 +191,7 @@ done
 
 # The e2e build-time override reaches both binaries; Helm cannot replace it.
 grep -q 'RELEASE_VERSION=${KUBECAP_VERSION:-' "$ROOT/tests/e2e/run.sh"
+grep -Fq -- '-ldflags="-X github.com/kubenetworks/kubecap/internal/buildinfo.Version=${RELEASE_VERSION}"' "$ROOT/tests/e2e/run.sh"
 test "$(make -C "$ROOT" -n build-images VERSION=9.8.7 | grep -c -- '--build-arg KUBECAP_VERSION=9.8.7')" -eq 2
 
 grep -q "single-replica" "$CHART/templates/NOTES.txt"
