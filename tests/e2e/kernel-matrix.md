@@ -5,12 +5,21 @@ Every row requires a real VM or bare-metal Linux host matching the requested ker
 Run on each host from the repository root:
 
 ```bash
+set -euo pipefail
 uname -a
 uname -m
 test -r /sys/kernel/btf/vmlinux && echo 'BTF: available' || echo 'BTF: unavailable'
-KUBECAP_EBPF_TEST=1 go test ./internal/agent/ebpf -run 'TestVethCapture|TestStaleFilterCleanup' -v
+KUBECAP_EBPF_TEST=1 go test ./internal/agent/ebpf -run 'TestVethCapture|TestStaleFilterCleanup' -count=1 -v 2>&1 | tee agent-ebpf-tests.txt
+if grep -q 'no tests to run' agent-ebpf-tests.txt; then
+  printf 'kernel-matrix command ran no tests: Agent eBPF\n' >&2
+  exit 1
+fi
 # With the matching Kind cluster and capture workload configured:
-KUBECAP_E2E_KUBECONFIG="$PWD/e2e-kubeconfig" go test -tags=e2e ./tests/e2e -run 'TestForcedEBPFAndLibpcapCapture' -v
+KUBECAP_E2E_KUBECONFIG="$PWD/e2e-kubeconfig" go test -tags=e2e ./tests/e2e -run 'TestEBPFCapturesHTTPDNSTCPAndUDP|TestForcedLibpcapCapture' -count=1 -v 2>&1 | tee kind-capture-tests.txt
+if grep -q 'no tests to run' kind-capture-tests.txt; then
+  printf 'kernel-matrix command ran no tests: Kind capture\n' >&2
+  exit 1
+fi
 ```
 
 Record the complete commands and output, including failures. `KUBECAP_EBPF_TEST=1` deliberately enables privileged tests; do not run it on a shared production host.

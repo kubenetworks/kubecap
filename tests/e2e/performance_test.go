@@ -22,7 +22,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-const performanceServerRSSLimit = uint64(2 << 30)
+const (
+	performanceServerRSSLimit          = uint64(2 << 30)
+	defaultPerformanceOverloadDuration = 90 * time.Second
+	defaultPerformanceOverloadPPS      = 50000
+)
 
 func TestLiveLatencyClockDomainProbe(t *testing.T) {
 	env := requireCluster(t)
@@ -213,10 +217,8 @@ func TestPerformanceAcceptance(t *testing.T) {
 		report.Errors = append(report.Errors, fmt.Sprintf("actual collection interval=%s, requested=%s", actualDuration, duration))
 	}
 
-	outputName, status := performanceDisposition(acceptanceEligible, report.Errors)
-	report.Scenario = strings.TrimSuffix(outputName, ".json")
-	report.VerificationStatus = status
-	report.AcceptancePass = acceptanceEligible && len(report.Errors) == 0
+	report.Errors = append(report.Errors, validateNormalLoadDrops(report)...)
+	outputName := setAcceptanceDisposition(&report)
 	writePerformanceReport(t, env, outputName, report)
 	for _, failure := range report.Errors {
 		t.Error(failure)
@@ -231,8 +233,8 @@ func TestPerformanceOverload(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = env.kubectl(context.Background(), nil, "-n", "kubecap", "scale", "statefulset/kubecap-clickhouse", "--replicas=1")
 	})
-	duration := durationEnvironment(t, "KUBECAP_E2E_PERF_OVERLOAD_DURATION", 90*time.Second)
-	pps := intEnvironment(t, "KUBECAP_E2E_PERF_OVERLOAD_PPS", 50000)
+	duration := durationEnvironment(t, "KUBECAP_E2E_PERF_OVERLOAD_DURATION", defaultPerformanceOverloadDuration)
+	pps := intEnvironment(t, "KUBECAP_E2E_PERF_OVERLOAD_PPS", defaultPerformanceOverloadPPS)
 	sessions := env.StartPerformanceTraffic(t, "performance-overload", 2, pps/2, true)
 	if len(sessions) != 2 {
 		t.Fatalf("overload Session count=%d, want 2", len(sessions))
@@ -387,12 +389,7 @@ func TestPerformanceOverload(t *testing.T) {
 	if report.OutageWriteFailuresDelta == 0 || report.ClickHouseWriteAttemptsDelta <= report.ClickHouseWriteCallsDelta {
 		report.Errors = append(report.Errors, fmt.Sprintf("real storage retry evidence missing: outageFailedAttempts=%d calls=%d attempts=%d", report.OutageWriteFailuresDelta, report.ClickHouseWriteCallsDelta, report.ClickHouseWriteAttemptsDelta))
 	}
-	report.OverloadPass = len(report.Errors) == 0
-	if report.OverloadPass {
-		report.VerificationStatus = "PASS"
-	} else {
-		report.VerificationStatus = "FAIL"
-	}
+	setOverloadDisposition(&report, duration, pps)
 	writePerformanceReport(t, env, "performance-overload.json", report)
 	for _, failure := range report.Errors {
 		t.Error(failure)
@@ -964,7 +961,10 @@ type performanceReport struct {
 	VerificationStatus           string                           `json:"verificationStatus"`
 	AcceptanceEligible           bool                             `json:"acceptanceEligible"`
 	AcceptancePass               bool                             `json:"acceptancePass"`
+	OverloadEligible             bool                             `json:"overloadEligible"`
 	OverloadPass                 bool                             `json:"overloadPass"`
+	RequestedOverloadDuration    string                           `json:"requestedOverloadDuration,omitempty"`
+	RequestedOverloadPPS         int                              `json:"requestedOverloadPPS,omitempty"`
 	TargetCapturedPPS            int                              `json:"targetCapturedPPS"`
 	ObservedOfferedPPS           float64                          `json:"observedOfferedPPS"`
 	ObservedCapturedPPS          float64                          `json:"observedCapturedPPS"`
@@ -1026,6 +1026,40 @@ type performanceReport struct {
 	SessionSamples               [][]counterSnapshot              `json:"sessionSamples,omitempty"`
 	MetricSamples                []metricSample                   `json:"metricSamples,omitempty"`
 	Errors                       []string                         `json:"errors"`
+}
+
+func validateNormalLoadDrops(report performanceReport) []string {
+	var failures []string
+	if !report.InternalQueueDropsKnown {
+		failures = append(failures, "normal-load internal queue drops are unknown")
+	}
+	if report.InternalQueueDrops != 0 {
+		failures = append(failures, fmt.Sprintf("normal-load internal queue drops=%d, want 0", report.InternalQueueDrops))
+	}
+	return failures
+}
+
+func setAcceptanceDisposition(report *performanceReport) string {
+	outputName, status := performanceDisposition(report.AcceptanceEligible, report.Errors)
+	report.Scenario = strings.TrimSuffix(outputName, ".json")
+	report.VerificationStatus = status
+	report.AcceptancePass = report.AcceptanceEligible && len(report.Errors) == 0
+	return outputName
+}
+
+func setOverloadDisposition(report *performanceReport, requestedDuration time.Duration, requestedPPS int) {
+	report.RequestedOverloadDuration = requestedDuration.String()
+	report.RequestedOverloadPPS = requestedPPS
+	report.OverloadEligible = requestedDuration == defaultPerformanceOverloadDuration && requestedPPS == defaultPerformanceOverloadPPS
+	report.OverloadPass = report.OverloadEligible && len(report.Errors) == 0
+	switch {
+	case !report.OverloadEligible:
+		report.VerificationStatus = "NOT VERIFIED"
+	case report.OverloadPass:
+		report.VerificationStatus = "PASS"
+	default:
+		report.VerificationStatus = "FAIL"
+	}
 }
 
 func performanceDisposition(eligible bool, failures []string) (string, string) {
@@ -1102,6 +1136,64 @@ func TestIndependentCounterDeltasReconcileAcrossComponents(t *testing.T) {
 	endMetrics.IngestWritten++
 	if err := reconcileCounterEvidenceAcrossReconnect(start, end, startMetrics, endMetrics); err != nil {
 		t.Fatalf("consistent deltas across a real capture reconnect rejected: %v", err)
+	}
+}
+
+func TestNormalLoadAcceptanceRequiresZeroInternalQueueDrops(t *testing.T) {
+	start := []counterSnapshot{{SessionID: "a", Generation: 1, Phase: "Running", Received: 100, Written: 100}}
+	end := []counterSnapshot{{SessionID: "a", Generation: 1, Phase: "Running", Received: 101, Written: 100, Dropped: 1}}
+	startMetrics := metricEvidence{AgentReceived: 100, AgentDropped: map[string]uint64{"queue": 0}, IngestReceived: 100, IngestWritten: 100, IngestDropped: map[string]uint64{"queue": 0}}
+	endMetrics := metricEvidence{AgentReceived: 101, AgentDropped: map[string]uint64{"queue": 0}, IngestReceived: 101, IngestWritten: 100, IngestDropped: map[string]uint64{"queue": 1}}
+	if err := reconcileCounterEvidence(start, end, startMetrics, endMetrics); err != nil {
+		t.Fatalf("fixture must be fully reconciled: %v", err)
+	}
+	report := performanceReport{
+		AcceptanceEligible:      true,
+		TotalReportedDrops:      counterDropDelta(start, end),
+		InternalQueueDropsKnown: true,
+		InternalQueueDrops:      metricDropDelta(startMetrics, endMetrics, "queue"),
+		CounterEvidenceMatch:    true,
+	}
+	report.Errors = validateNormalLoadDrops(report)
+	if outputName := setAcceptanceDisposition(&report); outputName != "performance-acceptance.json" || report.VerificationStatus != "FAIL" || report.AcceptancePass {
+		t.Fatalf("reconciled queue drop was accepted: output=%q status=%q pass=%t errors=%v", outputName, report.VerificationStatus, report.AcceptancePass, report.Errors)
+	}
+
+	nonQueueLoss := performanceReport{AcceptanceEligible: true, TotalReportedDrops: 1, InternalQueueDropsKnown: true}
+	if failures := validateNormalLoadDrops(nonQueueLoss); len(failures) != 0 {
+		t.Fatalf("accurately reconciled non-queue loss must remain visible without inventing a zero-total requirement: %v", failures)
+	}
+	nonQueueLoss.InternalQueueDropsKnown = false
+	if failures := validateNormalLoadDrops(nonQueueLoss); len(failures) == 0 {
+		t.Fatal("unknown internal queue drops were accepted")
+	}
+}
+
+func TestPerformanceOverloadDispositionRequiresDefaults(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		duration     time.Duration
+		pps          int
+		failures     []string
+		wantEligible bool
+		wantPass     bool
+		wantStatus   string
+	}{
+		{name: "default passing", duration: 90 * time.Second, pps: 50000, wantEligible: true, wantPass: true, wantStatus: "PASS"},
+		{name: "default failure", duration: 90 * time.Second, pps: 50000, failures: []string{"recovery failed"}, wantEligible: true, wantStatus: "FAIL"},
+		{name: "shortened but otherwise passing", duration: 20 * time.Second, pps: 50000, wantStatus: "NOT VERIFIED"},
+		{name: "reduced rate but otherwise passing", duration: 90 * time.Second, pps: 5000, wantStatus: "NOT VERIFIED"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			report := performanceReport{Errors: test.failures}
+			setOverloadDisposition(&report, test.duration, test.pps)
+			if report.RequestedOverloadDuration != test.duration.String() || report.RequestedOverloadPPS != test.pps {
+				t.Fatalf("requested overload evidence=%q/%d, want %q/%d", report.RequestedOverloadDuration, report.RequestedOverloadPPS, test.duration, test.pps)
+			}
+			if report.OverloadEligible != test.wantEligible || report.OverloadPass != test.wantPass || report.VerificationStatus != test.wantStatus {
+				t.Fatalf("overload disposition eligible/pass/status=%t/%t/%q, want %t/%t/%q", report.OverloadEligible, report.OverloadPass, report.VerificationStatus, test.wantEligible, test.wantPass, test.wantStatus)
+			}
+		})
 	}
 }
 
