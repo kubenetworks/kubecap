@@ -601,8 +601,8 @@ fi
 # Kubernetes Localhost profiles must be installed by an administrator on each
 # node. Kind's disposable nodes receive the same reviewed chart file directly.
 kind get nodes --name "$CLUSTER_NAME" | while read -r node; do
-  docker cp "$ROOT/charts/kubecap/files/kubecap-agent-seccomp.json" "$node:/tmp/kubecap-agent-seccomp.json"
-  docker exec "$node" sh -c 'mkdir -p /var/lib/kubelet/seccomp/kubecap && cp /tmp/kubecap-agent-seccomp.json /var/lib/kubelet/seccomp/kubecap/kubecap-agent.json && rm /tmp/kubecap-agent-seccomp.json'
+  docker exec -i "$node" sh -c 'mkdir -p /var/lib/kubelet/seccomp/kubecap && cat > /var/lib/kubelet/seccomp/kubecap/kubecap-agent.json' < "$ROOT/charts/kubecap/files/kubecap-agent-seccomp.json"
+  docker exec "$node" test -s /var/lib/kubelet/seccomp/kubecap/kubecap-agent.json
 done
 kind get kubeconfig --name "$CLUSTER_NAME" >"$ARTIFACTS/kubeconfig"
 chmod 600 "$ARTIFACTS/kubeconfig"
