@@ -29,9 +29,20 @@ type SubjectAccessReviewClient interface {
 	Create(context.Context, *authorizationv1.SubjectAccessReview, metav1.CreateOptions) (*authorizationv1.SubjectAccessReview, error)
 }
 
+// ResourceAccess identifies the complete delegated Kubernetes authorization
+// decision. Custom Pod verbs and standard apps workload permissions use the same
+// fail-closed path and distinct cache keys.
+type ResourceAccess struct {
+	Namespace string
+	Group     string
+	Resource  string
+	Verb      string
+}
+
 type authorizationKey struct {
 	user, groups, namespace string
-	verb                    Verb
+	group, resource         string
+	verb                    string
 }
 
 type authorizationEntry struct {
@@ -64,14 +75,20 @@ func encodeAuthorizationGroups(groups []string) string {
 }
 
 func (a *Authorizer) Allowed(ctx context.Context, identity Identity, namespace string, verb Verb) (bool, error) {
-	if identity.Username == "" || namespace == "" {
+	return a.AllowedResource(ctx, identity, ResourceAccess{Namespace: namespace, Resource: "pods", Verb: string(verb)})
+}
+
+func (a *Authorizer) AllowedResource(ctx context.Context, identity Identity, access ResourceAccess) (bool, error) {
+	if identity.Username == "" || access.Namespace == "" || access.Resource == "" || access.Verb == "" {
 		return false, nil
 	}
 	key := authorizationKey{
 		user:      identity.Username,
 		groups:    encodeAuthorizationGroups(identity.Groups),
-		namespace: namespace,
-		verb:      verb,
+		namespace: access.Namespace,
+		group:     access.Group,
+		resource:  access.Resource,
+		verb:      access.Verb,
 	}
 	now := a.now()
 	a.mu.Lock()
@@ -86,10 +103,10 @@ func (a *Authorizer) Allowed(ctx context.Context, identity Identity, namespace s
 			User:   identity.Username,
 			Groups: append([]string(nil), identity.Groups...),
 			ResourceAttributes: &authorizationv1.ResourceAttributes{
-				Namespace: namespace,
-				Verb:      string(verb),
-				Group:     "",
-				Resource:  "pods",
+				Namespace: access.Namespace,
+				Verb:      access.Verb,
+				Group:     access.Group,
+				Resource:  access.Resource,
 			},
 		},
 	}, metav1.CreateOptions{})

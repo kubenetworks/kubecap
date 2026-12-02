@@ -163,6 +163,13 @@ func (r *Router) listWorkloads(w http.ResponseWriter, req *http.Request) {
 	if !r.authorize(w, req, namespace, auth.VerbViewTraffic) || !r.kubernetesAvailable(w) {
 		return
 	}
+	for _, resource := range []string{"deployments", "statefulsets"} {
+		for _, verb := range []string{"get", "list"} {
+			if !r.authorizeResource(w, req, auth.ResourceAccess{Namespace: namespace, Group: "apps", Resource: resource, Verb: verb}) {
+				return
+			}
+		}
+	}
 	var deployments appsv1.DeploymentList
 	if err := r.deps.Kubernetes.List(req.Context(), &deployments, ctrlclient.InNamespace(namespace)); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "could not list Deployments")

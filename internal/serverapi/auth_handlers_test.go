@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,9 +160,20 @@ func (failingListClient) List(context.Context, ctrlclient.ObjectList, ...ctrlcli
 	return errors.New("Kubernetes unavailable")
 }
 
+type countingListClient struct {
+	ctrlclient.Client
+	lists atomic.Int64
+}
+
+func (c *countingListClient) List(ctx context.Context, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+	c.lists.Add(1)
+	return c.Client.List(ctx, list, opts...)
+}
+
 type apiTest struct {
 	handler       http.Handler
 	authenticator *auth.Authenticator
+	authorizer    *auth.Authorizer
 	sessions      *auth.SessionStore
 	store         *fakeStore
 	hub           *fakeHub
@@ -208,13 +220,22 @@ func newAPITest(t *testing.T, secureCookies ...bool) *apiTest {
 	sarClient.Fake.PrependReactor("create", "subjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		review := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview)
 		attributes := review.Spec.ResourceAttributes
-		review.Status.Allowed = at.allowed[attributes.Namespace+"/"+attributes.Verb]
+		key := attributes.Namespace + "/" + attributes.Verb
+		if attributes.Group == "apps" {
+			key += "/apps/" + attributes.Resource
+		}
+		review.Status.Allowed = at.allowed[key]
 		return true, review, nil
 	})
 	for _, verb := range []string{"capture", "viewtraffic", "viewpayload"} {
 		at.allowed["shop/"+verb] = true
 	}
-	authorizer := auth.NewAuthorizer(sarClient.AuthorizationV1().SubjectAccessReviews())
+	for _, resource := range []string{"deployments", "statefulsets"} {
+		for _, verb := range []string{"get", "list"} {
+			at.allowed["shop/"+verb+"/apps/"+resource] = true
+		}
+	}
+	at.authorizer = auth.NewAuthorizer(sarClient.AuthorizationV1().SubjectAccessReviews())
 
 	scheme := runtime.NewScheme()
 	if err := kubecapv1.AddToScheme(scheme); err != nil {
@@ -239,7 +260,7 @@ func newAPITest(t *testing.T, secureCookies ...bool) *apiTest {
 
 	at.handler = NewRouter(Dependencies{
 		Authenticator:       at.authenticator,
-		Authorizer:          authorizer,
+		Authorizer:          at.authorizer,
 		Store:               at.store,
 		Hub:                 at.hub,
 		Kubernetes:          at.kube,
