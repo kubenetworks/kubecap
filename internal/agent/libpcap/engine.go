@@ -119,14 +119,12 @@ func (e *Engine) Run(ctx context.Context, req capture.Request, out chan<- captur
 		close(statsStop)
 		<-statsWorkerDone
 		current := snapshotStats()
-		// RPC cancellation drains the engine channel before returning, so the
-		// terminal cumulative snapshot remains deliverable during cleanup. An
-		// abandoned, already-full standalone channel cannot be allowed to hang
-		// process reaping; all prior Stats snapshots remain cumulative.
-		select {
-		case out <- capture.Event{Stats: &current}:
-		default:
-		}
+		// RPC cancellation drains the engine channel before returning. Keep the
+		// terminal write live after cancellation, but bound an abandoned consumer
+		// by the same ten-second Agent cleanup budget.
+		finalCtx, cancelFinal := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelFinal()
+		_ = emitEvent(finalCtx, out, capture.Event{Stats: &current})
 	}()
 
 	readerDone := make(chan struct{})

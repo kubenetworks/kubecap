@@ -417,6 +417,103 @@ func (queueLossIngester) RunSessionWithOptions(ctx context.Context, _ traffic.Se
 	return ctx.Err()
 }
 
+func TestUncontrolledStreamLossRemainsUnknownAfterReconnect(t *testing.T) {
+	policy, pod, session := testSessionResources()
+	c, _ := newControllerClient(t, policy, pod, session, testAgentPod("agent-a", "node-a", true))
+	var calls atomic.Int32
+	agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, _ capture.Request, _ int) (AgentStream, error) {
+		if calls.Add(1) > 1 {
+			return blockingAgentStream(ctx, capture.Info{Mode: capture.ModeEBPF}), nil
+		}
+		packets := make(chan capture.Packet)
+		stats := make(chan capture.Stats)
+		errs := make(chan error, 1)
+		close(packets)
+		close(stats)
+		errs <- errors.New("connection reset with unknown buffered delivery")
+		close(errs)
+		return AgentStream{Info: capture.Info{Mode: capture.ModeEBPF}, Packets: packets, Stats: stats, Err: errs}, nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	reconciler := &SessionReconciler{
+		Client: c, Agent: agent, Ingester: sessionIngesterFunc(func(ctx context.Context, _ traffic.SessionMetadata, input <-chan capture.Packet, _ ingest.Options) error {
+			for range input {
+			}
+			return nil
+		}), Context: ctx, ReconnectMin: time.Millisecond, ReconnectMax: time.Millisecond,
+	}
+	defer func() {
+		cancel()
+		reconciler.stopAll()
+	}()
+	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		got := readSession(t, c, session)
+		return calls.Load() >= 2 && got.Status.Phase == phaseRunning && got.Status.TransportLossUnknown
+	})
+}
+
+type sessionIngesterFunc func(context.Context, traffic.SessionMetadata, <-chan capture.Packet, ingest.Options) error
+
+func (f sessionIngesterFunc) RunSessionWithOptions(ctx context.Context, metadata traffic.SessionMetadata, input <-chan capture.Packet, options ingest.Options) error {
+	return f(ctx, metadata, input, options)
+}
+
+func TestManagerCancellationStillRequestsRemoteDrainBeforeStreamCancellation(t *testing.T) {
+	policy, pod, session := testSessionResources()
+	c, _ := newControllerClient(t, policy, pod, session, testAgentPod("agent-a", "node-a", true))
+	stopCalled := make(chan struct{})
+	agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, _ capture.Request, _ int) (AgentStream, error) {
+		stream := blockingAgentStream(ctx, capture.Info{Mode: capture.ModeEBPF})
+		stream.Stop = func(context.Context) error {
+			if ctx.Err() != nil {
+				t.Error("manager cancellation canceled Agent RPC before controlled drain")
+			}
+			close(stopCalled)
+			return nil
+		}
+		return stream, nil
+	}}
+	root, cancelRoot := context.WithCancel(context.Background())
+	reconciler := &SessionReconciler{
+		Client: c, Agent: agent, Context: root,
+		Ingester: sessionIngesterFunc(func(ctx context.Context, _ traffic.SessionMetadata, input <-chan capture.Packet, _ ingest.Options) error {
+			for range input {
+			}
+			return nil
+		}),
+	}
+	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return agent.requestCount() == 1 })
+	cancelRoot()
+	reconciler.stopAll()
+	select {
+	case <-stopCalled:
+	default:
+		t.Fatal("manager cancellation did not request Agent drain")
+	}
+}
+
+func TestControlledRunStopRequestsRemoteDrainBeforeCancellation(t *testing.T) {
+	runContext, cancel := context.WithCancel(context.Background())
+	run := &captureRun{ctx: runContext, cancel: cancel, done: make(chan struct{})}
+	run.stop = func(context.Context) error {
+		if run.ctx.Err() != nil {
+			t.Error("capture RPC was canceled before Agent drain acknowledgment")
+		}
+		return nil
+	}
+	close(run.done)
+	(&SessionReconciler{}).stopRun(run)
+	if run.ctx.Err() == nil {
+		t.Fatal("run context was not canceled after Agent acknowledgment")
+	}
+}
+
 func TestControlledRunStopWaitsForAgentAcknowledgment(t *testing.T) {
 	runContext, cancel := context.WithCancel(context.Background())
 	run := &captureRun{ctx: runContext, cancel: cancel, done: make(chan struct{}), stop: func(context.Context) error {

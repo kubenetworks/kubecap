@@ -162,17 +162,61 @@ func TestEngineAppliesPacketAndByteLimitsWithFinalStats(t *testing.T) {
 	}
 }
 
+func TestEngineDeliversFinalStatsAfterFullOutputIsDrained(t *testing.T) {
+	engine := New(&fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}).(*Engine)
+	helper := &helperCommand{}
+	engine.commandContext = helper.commandContext("pcap", "")
+	out := make(chan capture.Event, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- engine.Run(context.Background(), capture.Request{SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048}, out)
+	}()
+	if event := <-out; event.Info == nil {
+		t.Fatalf("first event=%#v, want Info", event)
+	}
+	// Let the packet occupy the sole output slot before the terminal snapshot.
+	time.Sleep(20 * time.Millisecond)
+	if event := <-out; event.Packet == nil {
+		t.Fatalf("second event=%#v, want Packet", event)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("clean tcpdump exit was not reported")
+	}
+	select {
+	case event := <-out:
+		if event.Stats == nil || event.Stats.Received != 1 || event.Stats.Sent != 1 {
+			t.Fatalf("terminal event=%#v, want cumulative Stats", event)
+		}
+	default:
+		t.Fatal("terminal Stats was silently discarded when output was initially full")
+	}
+}
+
 func TestEngineEmitsPeriodicAndFinalStats(t *testing.T) {
 	engine := New(&fakeLocator{pid: 42, namespace: "/proc/42/ns/net"}).(*Engine)
 	helper := &helperCommand{}
 	engine.commandContext = helper.commandContext("pcap-pause", "")
 	engine.statsInterval = 5 * time.Millisecond
 	out := make(chan capture.Event, 64)
-	_ = engine.Run(context.Background(), capture.Request{SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048}, out)
+	done := make(chan error, 1)
+	go func() {
+		done <- engine.Run(context.Background(), capture.Request{SessionID: "session", Generation: 1, ContainerID: "containerd://container", Interface: "any", SnapLen: 2048}, out)
+	}()
 	var stats []capture.Stats
-	for len(out) > 0 {
-		if event := <-out; event.Stats != nil {
-			stats = append(stats, *event.Stats)
+collect:
+	for {
+		select {
+		case event := <-out:
+			if event.Stats != nil {
+				stats = append(stats, *event.Stats)
+			}
+		case <-done:
+			for len(out) > 0 {
+				if event := <-out; event.Stats != nil {
+					stats = append(stats, *event.Stats)
+				}
+			}
+			break collect
 		}
 	}
 	if len(stats) < 2 {

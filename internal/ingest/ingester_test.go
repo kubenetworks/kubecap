@@ -360,6 +360,31 @@ func TestContextCancellationReturnsWithOpenInput(t *testing.T) {
 	}
 }
 
+func TestGracefulCancellationFlushesPendingBatchWithLiveContext(t *testing.T) {
+	writer := &recordingWriter{}
+	i := NewIngester(writer, NewHub(1), Config{QueueSize: 1, BatchSize: 10, BatchInterval: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	input := make(chan capture.Packet, 1)
+	input <- capture.Packet{SessionID: "s", Generation: 3, Sequence: 1, LinkType: 1, Data: minimalEthernetFrame()}
+	stats := NewSessionStats("s", 3)
+	var closeOnce sync.Once
+	cancel()
+	err := i.RunSessionWithOptions(ctx, traffic.SessionMetadata{SessionID: "s"}, input, Options{
+		Stats: stats, StoreRaw: true, FinalFlushTimeout: time.Second,
+		CancelCapture: func() { closeOnce.Do(func() { close(input) }) },
+	})
+	if err != nil {
+		t.Fatalf("graceful cancellation error=%v, want final flush", err)
+	}
+	if batches := writer.snapshot(); len(batches) != 1 || len(batches[0].packets) != 1 {
+		t.Fatalf("final batches=%#v, want one pending packet", batches)
+	}
+	want := SessionStats{SessionID: "s", Generation: 3, Received: 1, Persisted: 1, Published: 1}
+	if got := stats.Snapshot(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("graceful final stats=%#v, want %#v", got, want)
+	}
+}
+
 func TestCoordinatedCancellationAccountsBufferedAgentInput(t *testing.T) {
 	i := NewIngester(&recordingWriter{}, NewHub(1), Config{QueueSize: 5, BatchSize: 2, BatchInterval: time.Hour})
 	ctx, cancel := context.WithCancel(context.Background())

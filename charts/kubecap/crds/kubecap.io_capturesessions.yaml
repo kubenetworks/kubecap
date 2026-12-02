@@ -130,6 +130,9 @@ spec:
                 type: integer
               sessionID:
                 type: string
+              transportLossUnknown:
+                description: Terminal Agent transport delivery could not be reconciled after an uncontrolled disconnect.
+                type: boolean
               written:
                 format: int64
                 type: integer

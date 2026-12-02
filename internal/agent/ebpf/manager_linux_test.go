@@ -396,8 +396,10 @@ func TestGenerationReplacementDetachesBeforeNewAttach(t *testing.T) {
 	if packet.Generation != 3 || !reflect.DeepEqual(packet.Data, []byte{8}) {
 		t.Fatalf("new generation packet = %#v; stale generation was not discarded", packet)
 	}
-	if len(outOld) != 0 {
-		t.Fatalf("old generation received %d packets after replacement", len(outOld))
+	for len(outOld) > 0 {
+		if event := <-outOld; event.Packet != nil {
+			t.Fatalf("old generation received packet %#v after replacement", event.Packet)
+		}
 	}
 
 	cancelNew()
@@ -837,6 +839,8 @@ func TestCapturePublishesKernelAndDispatchStats(t *testing.T) {
 	sessions.mu.Lock()
 	cfg := sessions.values[11]
 	cfg.RateDropped = 7
+	cfg.PacketRateDropped = 4
+	cfg.ByteRateDropped = 3
 	cfg.RingbufDropped = 9
 	sessions.values[11] = cfg
 	sessions.mu.Unlock()
@@ -847,13 +851,45 @@ func TestCapturePublishesKernelAndDispatchStats(t *testing.T) {
 			t.Fatalf("event = %#v; want Stats", event)
 		}
 		stats := *event.Stats
-		if stats.Received != 1 || stats.Sent != 1 || stats.RateDropped != 7 || stats.RingBufferDropped != 9 || stats.QueueDropped != 0 {
+		if stats.Received != 1 || stats.Sent != 1 || stats.RateDropped != 7 || stats.PacketRateDropped != 4 || stats.ByteRateDropped != 3 || stats.RingBufferDropped != 9 || stats.QueueDropped != 0 {
 			t.Fatalf("stats = %#v; want received/sent 1 and kernel drops 7/9", stats)
 		}
 	case err := <-done:
 		t.Fatalf("RunCapture returned before Stats: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Stats")
+	}
+}
+
+func TestCaptureEmitsTerminalStatsOnCancellation(t *testing.T) {
+	manager, reader, sessions, _ := newFakeManager(t)
+	manager.statsInterval = time.Hour
+	cancel, out, done := startFakeCapture(t, manager, managerRequest(managerSessionA, 5), 11)
+	reader.results <- fakeReadResult{record: ringbuf.Record{RawSample: managerRawRecord(managerSessionA, 5, 1500, 1, 3, []byte{1, 2, 3})}}
+	if packet := receivePacket(t, out); packet.Sequence != 1 {
+		t.Fatalf("packet sequence = %d; want 1", packet.Sequence)
+	}
+	sessions.mu.Lock()
+	cfg := sessions.values[11]
+	cfg.RateDropped = 7
+	cfg.PacketRateDropped = 4
+	cfg.ByteRateDropped = 3
+	cfg.RingbufDropped = 9
+	sessions.values[11] = cfg
+	sessions.mu.Unlock()
+	cancel()
+	if err := waitCaptureError(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("capture cancellation error=%v", err)
+	}
+	var terminal *capture.Stats
+	for len(out) > 0 {
+		event := <-out
+		if event.Stats != nil {
+			terminal = event.Stats
+		}
+	}
+	if terminal == nil || terminal.Received != 1 || terminal.Sent != 1 || terminal.RateDropped != 7 || terminal.PacketRateDropped != 4 || terminal.ByteRateDropped != 3 || terminal.RingBufferDropped != 9 {
+		t.Fatalf("terminal Stats=%#v, want final kernel and dispatch counters", terminal)
 	}
 }
 

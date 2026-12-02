@@ -274,6 +274,16 @@ func (m *Manager) RunCapture(ctx context.Context, req capture.Request, hostIfInd
 	if err := emitCaptureEvent(runCtx, out, capture.Event{Info: &info}); err != nil {
 		return err
 	}
+	defer func() {
+		// The RPC finish path drains events while it cancels the engine. Keep a
+		// live, bounded cleanup context so the last kernel counters are emitted
+		// before cleanupCapture deletes the Session's config map entry.
+		statsCtx, cancelStats := context.WithTimeout(context.WithoutCancel(runCtx), 10*time.Second)
+		defer cancelStats()
+		if err := m.emitStats(statsCtx, subscriber, out); err != nil {
+			returnErr = errors.Join(returnErr, err)
+		}
+	}()
 
 	ticker := time.NewTicker(m.statsInterval)
 	defer ticker.Stop()
@@ -560,7 +570,8 @@ func (m *Manager) emitStats(ctx context.Context, subscriber *captureSubscriber, 
 	}
 	stats := capture.Stats{
 		Received: subscriber.received.Load(), Sent: subscriber.sent.Load(),
-		RateDropped: cfg.RateDropped, RingBufferDropped: cfg.RingbufDropped, QueueDropped: subscriber.queueDropped.Load(),
+		RateDropped: cfg.RateDropped, PacketRateDropped: cfg.PacketRateDropped, ByteRateDropped: cfg.ByteRateDropped,
+		RingBufferDropped: cfg.RingbufDropped, QueueDropped: subscriber.queueDropped.Load(),
 	}
 	return emitCaptureEvent(ctx, out, capture.Event{Stats: &stats})
 }

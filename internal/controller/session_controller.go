@@ -87,14 +87,17 @@ type captureRun struct {
 	current       *ingest.SessionStatsHandle
 	agentStats    capture.Stats
 	hasAgentStats bool
+	stopping      bool
+	unknownLoss   bool
 }
 
 type sessionCounters struct {
 	received, written, dropped uint64
+	transportLossUnknown       bool
 }
 
 func countersFromStatus(status kubecapv1.CaptureSessionStatus) sessionCounters {
-	return sessionCounters{received: status.Received, written: status.Written, dropped: status.Dropped}
+	return sessionCounters{received: status.Received, written: status.Written, dropped: status.Dropped, transportLossUnknown: status.TransportLossUnknown}
 }
 
 func (r *SessionReconciler) retainPendingCounters(key types.NamespacedName, counters sessionCounters) {
@@ -265,7 +268,9 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if root == nil {
 		root = context.Background()
 	}
-	runContext, cancel := context.WithCancel(root)
+	// The manager's shutdown runnable explicitly calls stopAll. Do not let root
+	// cancellation preempt StopCapture acknowledgment and the terminal drain.
+	runContext, cancel := context.WithCancel(context.WithoutCancel(root))
 	run := &captureRun{key: key, ctx: runContext, cancel: cancel, done: make(chan struct{}), configHash: hash, totals: inherited}
 	r.mu.Lock()
 	if r.runs == nil {
@@ -292,6 +297,7 @@ func (r *SessionReconciler) prepareSessionGeneration(ctx context.Context, sessio
 		desiredStatus.Received = counters.received
 		desiredStatus.Written = counters.written
 		desiredStatus.Dropped = counters.dropped
+		desiredStatus.TransportLossUnknown = counters.transportLossUnknown
 	}
 	if err := r.Update(ctx, session); err != nil {
 		return fmt.Errorf("update Session generation metadata: %w", err)
@@ -428,8 +434,11 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 			PodName: session.Spec.PodName, PodUID: session.Spec.PodUID, NodeName: session.Spec.NodeName,
 		}
 		ingestErr, streamErr := r.consumeGeneration(generationContext, cancelGeneration, run, metadata, stream, generationStats, *defaultedPolicySpec(policy.Spec).StoreRaw)
+		if streamErr != nil && run.ctx.Err() == nil && !run.isStopping() {
+			run.markTransportLossUnknown()
+		}
 		run.finishGeneration()
-		if run.ctx.Err() != nil {
+		if run.ctx.Err() != nil || run.isStopping() {
 			return
 		}
 		if ingestErr != nil && !errors.Is(ingestErr, context.Canceled) && !errors.Is(ingestErr, context.DeadlineExceeded) {
@@ -443,7 +452,13 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 		if streamErr == nil {
 			streamErr = errors.New("Agent stream ended; reconnecting without backfill")
 		}
-		_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "AgentStreamEnded", streamErr.Error(), agent.Name, run, stream.Info)
+		reason := "AgentStreamEnded"
+		message := streamErr.Error()
+		if run.snapshot().transportLossUnknown {
+			reason = "AgentTransportLossUnknown"
+			message += "; terminal Agent transport delivery is unknown and is not reported as reconciled zero loss"
+		}
+		_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, reason, message, agent.Name, run, stream.Info)
 		if !r.sleepReconnect(ctx, attempt) {
 			return
 		}
@@ -459,7 +474,7 @@ func (r *SessionReconciler) consumeGeneration(
 	ingestDone := make(chan error, 1)
 	go func() {
 		ingestDone <- r.Ingester.RunSessionWithOptions(ctx, metadata, stream.Packets, ingest.Options{
-			StoreRaw: storeRaw, Stats: stats, CancelCapture: cancel,
+			StoreRaw: storeRaw, Stats: stats, CancelCapture: cancel, FinalFlushTimeout: 10 * time.Second,
 			OnQueueDrop: func() {
 				_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "IngestionQueueFull", "Ingestion queue overflow dropped captured packets", "", run, stream.Info)
 			},
@@ -644,10 +659,12 @@ func (r *SessionReconciler) setSessionStatus(ctx context.Context, key types.Name
 			session.Status.Received = counters.received
 			session.Status.Written = counters.written
 			session.Status.Dropped = counters.dropped
+			session.Status.TransportLossUnknown = counters.transportLossUnknown
 		} else if counters, ok := r.pendingCounters(key); ok {
 			session.Status.Received = counters.received
 			session.Status.Written = counters.written
 			session.Status.Dropped = counters.dropped
+			session.Status.TransportLossUnknown = counters.transportLossUnknown
 		}
 		ready := metav1.ConditionFalse
 		if phase == phaseRunning {
@@ -679,6 +696,7 @@ func (r *SessionReconciler) updateActiveStatus(ctx context.Context, run *capture
 		session.Status.Received = counters.received
 		session.Status.Written = counters.written
 		session.Status.Dropped = counters.dropped
+		session.Status.TransportLossUnknown = counters.transportLossUnknown
 		return r.Status().Update(ctx, session)
 	})
 }
@@ -697,15 +715,20 @@ func (r *SessionReconciler) stopActive(key types.NamespacedName) {
 }
 
 func (r *SessionReconciler) stopRun(run *captureRun) {
-	run.cancel()
 	run.mu.Lock()
+	run.stopping = true
 	stop := run.stop
 	run.mu.Unlock()
 	if stop != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = stop(ctx)
+		if err := stop(ctx); err != nil {
+			run.markTransportLossUnknown()
+		}
 		cancel()
 	}
+	// Keep the capture RPC alive until controlled remote cleanup has completed;
+	// only then cancel local channels and await the final ingestion flush.
+	run.cancel()
 	<-run.done
 }
 
@@ -773,6 +796,18 @@ func (r *captureRun) finishGeneration() {
 	r.mu.Unlock()
 }
 
+func (r *captureRun) markTransportLossUnknown() {
+	r.mu.Lock()
+	r.unknownLoss = true
+	r.mu.Unlock()
+}
+
+func (r *captureRun) isStopping() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopping
+}
+
 func (r *captureRun) snapshot() sessionCounters {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -781,6 +816,7 @@ func (r *captureRun) snapshot() sessionCounters {
 
 func (r *captureRun) countersLocked() sessionCounters {
 	counters := r.totals
+	counters.transportLossUnknown = counters.transportLossUnknown || r.unknownLoss
 	if r.current == nil {
 		return counters
 	}
