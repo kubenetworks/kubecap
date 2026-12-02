@@ -114,7 +114,7 @@ func (r *Router) writeExportSnapshot(ctx context.Context, filter clickhouse.Pack
 			return errPacketOrder
 		}
 		if writer == nil {
-			writer = pcapgo.NewWriterNanos(spool)
+			writer = pcapgo.NewWriter(spool)
 			if err := writer.WriteFileHeader(exportSnapLen, layers.LinkType(packet.LinkType)); err != nil {
 				return err
 			}

@@ -51,6 +51,15 @@ it('recovers packets after the last acknowledged sequence over authorized HTTP',
   expect(await screen.findByText('GET /live HTTP/1.1')).toBeInTheDocument();
 });
 
+it('recovers legacy gaps with explicit zero generation range fields', async () => {
+  const recovered = { ...packet, id: 'legacy-11', sequence: 11, summary: 'GET /recovered/11 HTTP/1.1' };
+  const client = makeClient({ listPackets: vi.fn().mockResolvedValue({ packets: [recovered] }) });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{
+    type: 'gap', sessionID: 's', generation: 0, fromSequence: 0, throughSequence: 0, lastSequence: 8,
+  }]} />);
+  expect(await screen.findByText('GET /recovered/11 HTTP/1.1')).toBeInTheDocument();
+});
+
 it('recovers the inclusive drained range without crossing generations', async () => {
   const recovered = [41, 42].map((sequence) => ({ ...packet, id: `g7-${sequence}`, sequence, summary: `generation 7 packet ${sequence}` }));
   const client = makeClient({ listPackets: vi.fn().mockResolvedValue({ packets: [
@@ -130,6 +139,19 @@ it('refreshes Sessions immediately after policy creation', async () => {
   expect(await screen.findByText(/web-capture created/i)).toBeInTheDocument();
   expect(await screen.findByTestId('session-received')).toHaveTextContent('5');
   expect(vi.mocked(client.listSessions).mock.calls.length).toBeGreaterThanOrEqual(2);
+});
+
+it('refreshes authorized Sessions when policy listing is view-only denied', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listPolicies: vi.fn().mockRejectedValue(new ApiError(403, 'namespace access denied')),
+    listWorkloads: vi.fn().mockRejectedValue(new ApiError(403, 'apps workload access denied')),
+    listSessions: vi.fn().mockResolvedValue([{ metadata: { name: 'web-pod', namespace: 'shop' }, status: { sessionID: 's', received: 7 } }]),
+  });
+  render(<App client={client} initialNamespace="shop" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'viewer-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-received')).toHaveTextContent('7');
 });
 
 it('authenticates a Token and loads the analyzer identity', async () => {
