@@ -217,3 +217,77 @@ GREEN: all six cases plus old-identity relogin and current PCAP warning/download
 - Overload was eligible/PASS at requested 90 seconds/50,000 pps, with Agent queue=1,434, ingestion queue=259, ingestion write=27,265, outage drop delta=27,524, total drops=28,958, and matching independent/API/UI counters. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e-final-fixes.LXF0hX/performance-overload.json`. Overload has no live recorder, so its zero live fields are not live-overload proof. The harness printed overall `PASS` and cleaned up its cluster.
 
 Kernel-matrix rows other than the executed arm64 Linux 6.8 Kind path remain NOT VERIFIED. Wireshark GUI/CLI remains NOT VERIFIED; tcpdump successfully read the functional PCAP. The real ClickHouse integration package and real-cluster uninstall were not rerun in this increment, so no new result is claimed for them.
+
+## Final current-review lifecycle and deferred-refresh races: FIXED
+
+Reviewed clean base: `e64f58bb2a3b133b8f7278789c6a19165fb54bb1`. Implementation commit: `27280ececad70723bea809bdbca8376f88af881f` (`fix: preserve terminal capture delivery across controlled stops`). No delegation or push was used.
+
+### Important 1 — pre-Info controlled stop: FIXED
+
+`AgentClient.Capture` now accepts an optional stop registrar and publishes an idempotent controlled-stop handle immediately before Capture RPC issuance. The reconciler installs that handle before initial Info can block. Stop performs bounded remote `StopCapture` cleanup before local cancellation/connection teardown. Initial setup errors after possible RPC issuance always latch unknown transport loss, attempt cleanup, and retain the flag through reconnect and terminal Session status. A real mTLS gRPC regression withholds initial Info while the Agent has queued two packets, then verifies that StopCapture precedes local Capture cancellation, waits for engine release, and finishes with `Completed` plus `TransportLossUnknown=true`. Initial post-issuance failure without a stop is also cleaned up and remains unknown after reconnect.
+
+RED evidence:
+
+- `go test ./internal/controller -run '^TestInitialCaptureFailureAfterIssuanceCleansUpAndPersistsUnknownLoss$' -count=1` failed because remote cleanup was not attempted.
+- As a negative control for the real race, only early stop registration was removed and `go test ./internal/controller -run '^TestPreInfoStopUsesRemoteCleanupAndPersistsUnknownLoss$' -count=1` failed with `local Capture was canceled before remote StopCapture`. Restoring registration made the same test pass; it also passed `-count=5`.
+
+GREEN evidence: the real pre-Info and initial-failure tests pass, including the full controller package and focused race repetitions. A missing cleanup acknowledgment is separately asserted to retain unknown loss.
+
+### Important 2 — terminal stream failures during controlled stop: FIXED
+
+Terminal stream errors are classified and latched when received, before controlled cancellation can suppress them. Explicit Agent `transport delivery unknown (discarded=N)` results and genuine RPC/protocol/engine errors retain unknown loss even when StopCapture succeeds. Only cancellation-only local errors or the Agent's canonical post-accounting cancellation status are suppressed. Wrapped cancellation remains supported; joined cancellation plus a genuine cleanup failure is not suppressed. Coordinator-requested cancellation-only engine exits now use canonical Canceled status, while the existing engine-originated-cancellation-is-Internal assertions remain unchanged. Pump cancellation collapsing preserves explicit discarded-data and noncanonical terminal results.
+
+RED evidence:
+
+- `go test ./internal/controller -run '^TestControlledStopPreservesTerminalDeliveryFailures$' -count=1` failed for both Agent discarded data and genuine `Unavailable` stream failure with `transportLossUnknown=false`.
+- `go test ./internal/agent/rpc -run '^TestStopCaptureMarksCancellationOnlyEngineExitAsExpectedCancellation$' -count=1` failed with Internal instead of canonical Canceled.
+- The joined cancellation/cleanup-failure subtest was independently RED before recursive cancellation-only classification.
+
+GREEN evidence: all controlled-stop table cases pass, including discarded data, genuine failure, expected and wrapped cancellation, joined genuine failure, and unavailable StopCapture acknowledgment. `TestAgentStreamStopPreservesDiscardedDataResult` uses real mTLS gRPC, forces a batch-send failure, and passed `-count=5` with `Unavailable` and `discarded=1` preserved. Ordered final ingestion/finalization code was not moved.
+
+### Important 3 — deferred policy creation epoch: FIXED
+
+Policy creation captures auth generation plus a monotonic namespace generation before `createPolicy`. Every actual namespace switch increments that generation synchronously, including away/back round trips. Deferred continuations cannot allocate a newest resource ticket or start old list requests. Resource refresh success/error paths revalidate both generations after their await, and PolicyForm success/error/finally paths revalidate their captured epoch before changing message, name, or pending state. Epoch changes clear stale form status and re-enable current submission. Existing export epochs and the normal create-then-refresh flow are unchanged.
+
+RED evidence: `npm --prefix web test -- --run src/App.test.tsx -t 'invalidates deferred policy creation'` initially failed namespace success (old resource calls), namespace failure (stale form error), and logout/relogin success (old refresh under new auth). Added away/back success and failure cases were both RED when only namespace strings were compared.
+
+GREEN evidence: all six deferred success/failure cases across namespace switch, namespace round trip, and logout/relogin pass; normal policy creation and standalone PolicyForm tests also pass.
+
+### Auxiliary A — announced-successor StopCapture: FIXED
+
+The coordinator now represents an announced waiting successor as an explicit cancellable pending generation. Announcement, StopCapture, abandonment, and activation linearize under the coordinator lock. Stopping a pending successor cancels it, prevents later activation, waits for pending termination and predecessor release, preserves stale rejection/tombstones, and retains bounded-history and no-duplicate-engine behavior.
+
+RED: `go test ./internal/agent/rpc -run '^TestStreamCoordinatorStopCancelsAnnouncedSuccessorBeforeActivation$' -count=1` failed because generation 2 activated with nil error after StopCapture. The final synchronized test holds predecessor release until Stop has linearized.
+
+GREEN: the direct concurrency regression, existing canceled-successor/stale/capacity/deadline tests, and cross-mode predecessor-cleanup tests pass, including three focused race repetitions.
+
+### Verification at implementation commit
+
+- `go test ./... -count=1` — PASS for every package, rerun after the final test additions.
+- `go vet ./...` — PASS.
+- `go test -race ./... -count=1` — PASS for every package, rerun after the final test additions.
+- Focused controller and Agent RPC race regressions — PASS with `-count=3`; the final no-acknowledgment case also passed under `-race`.
+- `make helm-test && go build ./cmd/...` — PASS; Helm lint/render assertions and all entrypoint builds succeeded. Helm emitted only existing kubeconfig-permission/icon warnings.
+- `npm --prefix web test -- --run` — PASS, 67/67 tests in seven files.
+- `npm --prefix web run build` — PASS (TypeScript and Vite); committed dist refreshed to `web/dist/assets/index-DlpRBMZD.js` and `web/dist/index.html`.
+- `npm --prefix web run test:e2e` — PASS, both production-Router Playwright tests.
+- `git diff --check` and staged diff check — PASS before implementation commit.
+- Full default Kind functional/security run: `GOPROXY=http://192.168.5.2:18765 KUBECAP_E2E_KEEP=1 KUBECAP_E2E_ARTIFACTS=/tmp/kubecap-e2e-final-races-cache.SJZ52M bash tests/e2e/run.sh` — PASS in 269.186 seconds on the three-node arm64 Kind environment. It included rollout, eBPF HTTP/DNS/TCP/UDP, forced libpcap, real fallback, hostNetwork rejection, export conflicts, RBAC/CLI, HTTPS/localhost forwarding, Agent restart/TC cleanup, ClickHouse outage recovery, and tcpdump PCAP reading. Evidence: `/tmp/kubecap-e2e-final-races-cache.SJZ52M/e2e.txt`.
+- Targeted Kind rerun against the preserved fixed deployment used `go test -tags=e2e ./tests/e2e -run '^(TestRolloutCreatesNewSession|TestAgentRestartCleansTCAndRestoresCapture|TestEBPFCapturesHTTPDNSTCPAndUDP|TestForcedLibpcapCapture)$' -count=1 -v -timeout 10m` with the evidence kubeconfig, ingress URLs, and CLI paths from the full run — PASS in 84.315 seconds.
+
+The first Kind setup attempt (`/tmp/kubecap-e2e-final-races.RvyRKT`) stalled in external Go module downloads before cluster creation and was stopped; it is not counted as a test pass or failure. The successful build instead used a read-only Python HTTP server on `192.168.5.2:18765` over the host's existing public Go module download cache. No test duration, workload, assertion, release identity, or acceptance gate was changed.
+
+### Default acceptance and overload: PASS
+
+Against the preserved fixed deployment, the exact test invocation was `KUBECONFIG=/tmp/kubecap-e2e-final-races-cache.SJZ52M/kubeconfig KUBECAP_E2E_KUBECONFIG=/tmp/kubecap-e2e-final-races-cache.SJZ52M/kubeconfig KUBECAP_E2E_BASE_URL=https://localhost:18443 KUBECAP_E2E_INGRESS_URL=https://localhost:18443 KUBECAP_E2E_ARTIFACTS=/tmp/kubecap-e2e-final-races-cache.SJZ52M KUBECAP_E2E_CLI=/tmp/kubecap-e2e-final-races-cache.SJZ52M/kubecap KUBECAP_E2E_KUBECTL_CLI=/tmp/kubecap-e2e-final-races-cache.SJZ52M/kubectl-cap KUBECAP_E2E_PERFORMANCE=1 go -C /Users/fengcaiwen/GolandProjects/kubecap/.claude/worktrees/kubecap-ebpf-implementation test -tags=e2e ./tests/e2e -run 'TestPerformanceAcceptance|TestPerformanceOverload' -count=1 -v -timeout 75m`. It was launched from the repository root in a detached shell solely to accommodate the 30-minute measurement; no duration, rate, workload, or assertion override was supplied.
+
+- Overall command exit status `0` in 2041.572 seconds; `TestPerformanceAcceptance` PASS in 1941.92 seconds and `TestPerformanceOverload` PASS in 99.21 seconds. Output: `/tmp/kubecap-e2e-final-races-cache.SJZ52M/performance.txt`; recorded status: `performance.status` containing `0`.
+- Acceptance is eligible/PASS for the full `30m0.000961817s`: 8,911,340 live packets and equal ClickHouse accepted delta, zero normal-load/internal-queue drops, zero live gap events/WebSocket gaps/read errors/future-dated samples, live p95 `511.616751ms`, maximum Server RSS 160,579,584 bytes, no post-warmup monotonic growth, and matching independent/API/UI counters. Evidence: `/tmp/kubecap-e2e-final-races-cache.SJZ52M/performance-acceptance.json`.
+- Overload is eligible/PASS at requested `1m30s`/50,000 pps, with Agent queue=1,702, ingestion queue=260, ingestion write=29,107, outage drop delta=29,367, total drops=31,069, ten new outage write failures, and matching independent/API/UI counters plus query-visible recovery for both Sessions. Evidence: `/tmp/kubecap-e2e-final-races-cache.SJZ52M/performance-overload.json`. This overload scenario has no live recorder, so no live-overload claim is made.
+- After the reports completed, `bash tests/e2e/run.sh --cleanup` deleted all three disposable Kind nodes. Evidence files remain preserved. The temporary read-only module proxy was stopped.
+
+### Additional verification limitation and evidence boundaries
+
+`npm --prefix web run test:api` was additionally attempted and failed in unchanged reviewed-base files: `web/src/api.test.mjs:37` calls `arrayBuffer()` on the returned `PCAPExport` object rather than `PCAPExport.blob`. `web/src/api.ts` and `web/src/api.test.mjs` are byte-identical to `e64f58b`; this pre-existing fixture failure is not a regression from this increment and was not changed as unrelated scope. The required Vitest, Playwright, TypeScript, and production build checks all pass.
+
+Only the executed arm64 Kind/Linux environment is verified here. Every other requested kernel/architecture matrix row remains NOT VERIFIED. Wireshark GUI/CLI remains NOT VERIFIED; tcpdump successfully read the functional PCAP. No real-cluster uninstall or new real ClickHouse integration-package claim is added.
