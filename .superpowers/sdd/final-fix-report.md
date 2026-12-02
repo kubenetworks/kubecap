@@ -115,3 +115,65 @@ Additional verified increments: Finding 4 `cad9f8f`; Finding 5 `f2c5ae9`; Findin
 - Earlier interrupted/failed Kind attempts are not counted. They exposed and led to fixes for the legacy zero-range gap, view-only optional-resource refresh, test login burst configuration, rollout generation selection, and Kind profile installation. Only the final clean PASS runs above are completion evidence.
 
 Kernel-matrix rows other than the executed arm64 Linux 6.8 Kind path remain NOT VERIFIED. Wireshark GUI/CLI was not executed and remains NOT VERIFIED; tcpdump successfully read the functional PCAP, which is not a Wireshark claim. No B/C/D implementation is included.
+
+## Remediation re-review R1–R4 and M1: FIXED
+
+The clean base was `6767d0d347502d6689d167e354cf29b32428fb5a`. Implementation increments, in order:
+
+- `173e5efe2d1f807b7c47cce3d04eec7bc0be0113` — bounded Agent generation replay history.
+- `545f0cad25d744b74a0af1bff07ffe1b6192adf9` — shared deployed release identities.
+- `d7374133b32aa25d401a95edfd92bb89322f2b4d` — bounded concurrent PCAP export spooling.
+- `363361c82be027bedbbcc07593f9beb60364ae15` — Session health UI and finite policy defaults; refreshed `web/dist`.
+- `77c9703337c85cc5aec1dbaf6df103533ee668e2` — cancellation-window empty-history regression fix.
+- `a8f2b0515f9cd4a2bcd462d86942955bb78a554b` — aggregate-capacity `Retry-After` consistency.
+- `023ea011ff1404864458c2d649900127715f510d` — required explicit Docker image release identity.
+
+### R1 — bounded Agent generation tombstones: FIXED
+
+`streamCoordinator` now timestamps only fully released generations, expires inactive history after a ten-minute replay-shield window, and caps total retained/active Session records at 4,096. Equal/older retained generations fail with `FailedPrecondition`; a newer controller generation may still replace a completed one. At capacity, a brand-new ID fails with `ResourceExhausted` before engine start rather than unsafely evicting an unexpired tombstone. CaptureSession UUIDs are explicitly single-use after expiry; no infinite-delay replay guarantee is claimed. Clock regressions extend rather than shorten protection. Cancellation while announcing a successor retains the high-water mark and predecessor cleanup ordering; cancellation before allocation no longer leaves a permanent zero-generation entry. Release remains idempotent and publishes `done` only after Agent-wide active/tombstone state is coherent.
+
+RED: `go test ./internal/agent/rpc -run 'TestStreamCoordinator|TestCaptureHistoryCapacity' -count=1` failed on the missing retention/capacity APIs. After the initial GREEN, the new deterministic cancellation-window test failed with `cancellation left 1 permanent empty history entries`.
+
+GREEN: the focused tests pass 100 completed Sessions with fake-clock reclamation, recent delayed-stale rejection, newer-generation continuation, safe capacity refusal, clock regression, cancellation, and 256 concurrent starts. `go test -race ./internal/agent/rpc -count=1` passed after both increments, including all prior cross-mode cleanup and stop-acknowledgment tests.
+
+### R2 — real release compatibility identities: FIXED
+
+`internal/buildinfo` is shared by both entrypoints. `hack/release-version.sh` reads the sole release source, `charts/kubecap/Chart.yaml` `appVersion: 0.1.0`. Make image builds and the e2e image entrypoint inject that value through ldflags. Both Dockerfiles require `KUBECAP_VERSION`; there is no silent image-level `dev` fallback, so development images must explicitly request `dev`. Plain local `go build` remains explicitly `dev`. Helm sets the same `KUBECAP_VERSION` on Server and Agent from `Chart.AppVersion`, with one coordinated optional `releaseVersion` override and a non-`dev` render guard. No new release number was invented.
+
+RED: the shared buildinfo/real-handshake test failed on missing APIs, and chart assertions failed with `KeyError: KUBECAP_VERSION`. Static build assertions also proved the former Docker `dev` default was present.
+
+GREEN: `go test ./internal/buildinfo ./internal/controller -run 'TestVersionFromEnvironmentMakesDevelopmentAndReleaseIdentityExplicit|TestAgentClientHandshakesSharedReleaseAndRejectsMixedMajor' -count=1 -v` passed actual mTLS matching-`0.1.0` and mixed-`0.1.0`/`1.0.0` handshakes. `go test -race ./internal/buildinfo ./internal/controller -count=1` passed. Injected Server and Linux Agent builds passed. `make -n build-images` printed `KUBECAP_VERSION=0.1.0` for both. A direct Docker build without the argument intentionally failed with the required-version message; this expected negative result is not a product failure.
+
+On the preserved Kind cluster, both live workloads carried `KUBECAP_VERSION=0.1.0` and ordinary captures negotiated successfully. Changing only the Agent to `1.0.0` produced a real Session `Ready=False`, `reason=AgentIncompatible`, with message `incompatible Agent version "1.0.0"; Server version "0.1.0" requires the same release major`. The Agent was restored to `0.1.0` and the temporary policy removed. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.NROfIC/mixed-release.json`.
+
+### R3 — process-wide PCAP export disk/concurrency bounds: FIXED
+
+Every request still passes Origin/fetch-metadata, CSRF, authentication, `viewpayload`, namespace, store, and range validation before capacity acquisition. A process-wide scheduler defaults to two concurrent exports and fails additional requests immediately with 429 plus `Retry-After`. Atomic reservations cover the actual 24-byte PCAP header and 16-byte record header plus payload before each write, with a 1 GiB per-file cap and 2 GiB aggregate cap. Reservations remain held through response copy and are released exactly once after close/removal on success, capacity, iteration, creation, and per-file errors. No successful partial PCAP or completed audit is emitted on those failures. Production parses positive whole-byte quantities and rejects aggregate capacity below per-file capacity.
+
+The chart mounts `/var/tmp/kubecap/exports` as a dedicated `emptyDir` with `sizeLimit: 2Gi`, exactly matching aggregate reservations. Server UID/GID/fsGroup 65532 and `OnRootMismatch` provide a non-root-writable mount. `server.exports.concurrency`, `spoolLimit`, `totalSpoolLimit`, and `tempDir` expose the configuration; custom rendering changes both process and volume totals together.
+
+RED: resource tests failed on missing Router budget fields; chart tests failed on missing export environment/volume; the aggregate test then exposed missing `Retry-After`. The production configuration test failed before `exportSettingsFromEnvironment` existed.
+
+GREEN: focused tests prove authorization returns 403 before capacity, fail-fast concurrency, exact aggregate reservation/rejection, per-file 413, reusable capacity, zero residual files/reservations after success and partial errors, and creation-failure cleanup. `go test -race ./internal/serverapi ./cmd/kubecap-server -count=1` passed, as did all existing export authorization/redaction/integrity tests. Helm assertions passed for default and custom capacities, non-root mount settings, and volume limits. Real Kind exports succeeded through the mounted volume, including the raw-disabled 409 and mixed-link 409 paths and tcpdump reading.
+
+### R4 and M1 — visible Session health and honest rate defaults: FIXED
+
+The TypeScript DTO now includes `transportLossUnknown`, `fallbackReason`, and typed conditions. The selected Session persistently renders actual capture mode, a prominent unknown-terminal-delivery warning stating that counters do not prove completeness, fallback reason, and Ready status/reason/message. Values clear only when a newly accepted server state explicitly changes them or an identity/namespace transition invalidates them. Login/logout clear old resources; namespace changes synchronously clear resources and invalidate deferred responses, preventing stale health from repopulating.
+
+Policy rate fields now start empty with placeholders `1000 packets/s (finite default)` and `1048576 bytes/s (finite default)`. Help states that empty or zero omits the properties and applies finite Server defaults, and zero never disables throttling. Empty and explicit-zero submissions both omit `maxPacketsPerSecond` and `maxBytesPerSecond`; positive values remain emitted.
+
+RED: four Session browser tests failed on missing unknown-loss/mode/fallback/Ready details and stale invalidation. Both finite-default form cases failed on missing placeholders and the old unlimited labeling.
+
+GREEN: all 55 Vitest tests passed across seven files. `npm --prefix web run build` passed TypeScript and Vite and committed the refreshed `index-_-k4QZPQ.js` bundle. Both production-Router Playwright tests passed. A real Kind Playwright check selected a Session with persisted unknown transport state and observed the exact warning plus `Ready False · PodDeleted: Target Pod was deleted` and nonempty actual capture mode. Screenshot: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.NROfIC/ui-session-health.png`.
+
+## Final remediation verification
+
+- `go test ./...`, `go vet ./...`, and full `go test -race ./...` all passed after the final production increments. Relevant focused/race commands are listed above.
+- `make helm-test` passed lint and all render assertions. All four entrypoints built; the Agent was built for the active Linux/arm64 target. `git diff --check` passed.
+- `npm --prefix web test -- --run` passed 55/55, `npm --prefix web run build` refreshed dist, and `npm --prefix web run test:e2e` passed 2/2.
+- Full default functional/security Kind command `KUBECAP_E2E_KEEP=1 bash tests/e2e/run.sh` passed in 258.031 seconds. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.NROfIC`. This includes rollout, eBPF protocols, forced libpcap, real fallback, hostNetwork rejection, exports, RBAC/CLI, HTTPS forwarding, Agent restart/TC cleanup, ClickHouse recovery, and tcpdump PCAP reading.
+- Full default acceptance+overload command `KUBECAP_E2E_PERFORMANCE=1 bash tests/e2e/run.sh` passed in 2051.245 seconds on three-node Kind arm64 Linux 6.8. Acceptance was eligible/PASS: full 30m0.000498942s measurement, 8,251,346 live samples and equal ClickHouse accepted delta, zero normal-load drops, zero WebSocket gaps, zero future-dated samples, live p95 519.264417ms, max Server RSS 159,617,024 bytes, and no post-warmup monotonic growth. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.gCKU1u/performance-acceptance.json`.
+- Overload was eligible/PASS at requested 90 seconds/50,000 pps. It recorded Agent queue=696, ingestion queue=260, ingestion write=24,815, outage drop delta=11,883, total drops=25,771, and matching independent/API/UI counters. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.gCKU1u/performance-overload.json`. Overload has no live recorder, so its zero live fields are not live-overload proof.
+- To avoid external network stalls, the Kind builds used a read-only local proxy over the host's existing Go module cache and the previously downloaded identical pinned ingress-nginx v1.12.1 manifest. No test duration, rate, workload, assertion, or acceptance gate was changed. Earlier stopped/download-failed setup attempts are not counted as passes. The successful Kind runs cleaned up their clusters; the functional evidence directory and targeted screenshot/JSON were preserved before cleanup.
+
+All requested kernel-matrix rows other than the executed arm64 Linux 6.8 Kind path remain NOT VERIFIED. Wireshark GUI/CLI remains NOT VERIFIED; only tcpdump was executed. The real ClickHouse integration package and real-cluster uninstall were not rerun in this final increment, so no new result is claimed for them. No B/C/D implementation is included.
