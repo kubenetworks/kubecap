@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -675,6 +676,68 @@ func TestAgentClientUsesMTLSInfoHandshakeAndPropagatesStreamDataAndErrors(t *tes
 	}
 }
 
+func TestAgentClientNegotiatesVersionBeforeCapture(t *testing.T) {
+	pki := newControllerPKI(t)
+	var captures atomic.Int32
+	port := startControllerAgentWithVersion(t, pki, agentrpc.AgentURI, agentEngineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+		captures.Add(1)
+		return nil
+	}), "v2.0.0")
+	client, err := NewAgentClient(AgentClientConfig{CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port, Version: "v1.9.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Capture(context.Background(), "127.0.0.1", validAgentRequest())
+	var incompatible *AgentCompatibilityError
+	if !errors.As(err, &incompatible) || !strings.Contains(err.Error(), "incompatible") {
+		t.Fatalf("version negotiation error=%v, want AgentCompatibilityError", err)
+	}
+	if captures.Load() != 0 {
+		t.Fatalf("incompatible Agent started %d captures", captures.Load())
+	}
+}
+
+func TestAgentStreamStopUsesRemoteCleanupAcknowledgment(t *testing.T) {
+	pki := newControllerPKI(t)
+	cleanupStarted := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	port := startControllerAgent(t, pki, agentrpc.AgentURI, agentEngineFunc(func(ctx context.Context, _ capture.Request, events chan<- capture.Event) error {
+		events <- capture.Event{Info: &capture.Info{Mode: capture.ModeLibpcap}}
+		<-ctx.Done()
+		close(cleanupStarted)
+		<-releaseCleanup
+		return ctx.Err()
+	}))
+	client, err := NewAgentClient(AgentClientConfig{CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.Capture(context.Background(), "127.0.0.1", validAgentRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stopped <- stream.Stop(ctx)
+	}()
+	select {
+	case <-cleanupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not cancel remote engine")
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before remote cleanup: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseCleanup)
+	if err := <-stopped; err != nil {
+		t.Fatalf("Stop error=%v", err)
+	}
+}
+
 type recordingAgentMetrics struct {
 	mu      sync.Mutex
 	packets uint64
@@ -936,10 +999,24 @@ func writeControllerPEM(t *testing.T, path, blockType string, der []byte) {
 	}
 }
 
+type hostInfoProviderFunc func(context.Context) (capture.HostInfo, error)
+
+func (f hostInfoProviderFunc) HostInfo(ctx context.Context) (capture.HostInfo, error) {
+	return f(ctx)
+}
+
 func startControllerAgent(t *testing.T, pki *controllerPKI, agentURI string, engine capture.Engine) int {
 	t.Helper()
+	return startControllerAgentWithVersion(t, pki, agentURI, engine, "dev")
+}
+
+func startControllerAgentWithVersion(t *testing.T, pki *controllerPKI, agentURI string, engine capture.Engine, version string) int {
+	t.Helper()
 	certPath, keyPath := pki.issue(t, "agent-"+fmt.Sprint(pki.nextSerial), agentURI, x509.ExtKeyUsageServerAuth)
-	server, err := agentrpc.NewServer(&agentrpc.Service{Engine: engine}, pki.caPath, certPath, keyPath)
+	host := hostInfoProviderFunc(func(context.Context) (capture.HostInfo, error) {
+		return capture.HostInfo{Version: version, EBPF: true, Libpcap: true}, nil
+	})
+	server, err := agentrpc.NewServer(&agentrpc.Service{Engine: engine, Host: host}, pki.caPath, certPath, keyPath)
 	if err != nil {
 		t.Fatal(err)
 	}

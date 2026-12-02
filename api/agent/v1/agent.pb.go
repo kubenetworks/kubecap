@@ -149,6 +149,94 @@ func (x *GetInfoResponse) GetLibpcap() bool {
 	return false
 }
 
+type StopCaptureRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Generation    uint64                 `protobuf:"varint,2,opt,name=generation,proto3" json:"generation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StopCaptureRequest) Reset() {
+	*x = StopCaptureRequest{}
+	mi := &file_agent_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StopCaptureRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StopCaptureRequest) ProtoMessage() {}
+
+func (x *StopCaptureRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StopCaptureRequest.ProtoReflect.Descriptor instead.
+func (*StopCaptureRequest) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *StopCaptureRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *StopCaptureRequest) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+type StopCaptureResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StopCaptureResponse) Reset() {
+	*x = StopCaptureResponse{}
+	mi := &file_agent_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StopCaptureResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StopCaptureResponse) ProtoMessage() {}
+
+func (x *StopCaptureResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StopCaptureResponse.ProtoReflect.Descriptor instead.
+func (*StopCaptureResponse) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{3}
+}
+
 type PortRange struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	First         uint32                 `protobuf:"varint,1,opt,name=first,proto3" json:"first,omitempty"`
@@ -159,7 +247,7 @@ type PortRange struct {
 
 func (x *PortRange) Reset() {
 	*x = PortRange{}
-	mi := &file_agent_proto_msgTypes[2]
+	mi := &file_agent_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -171,7 +259,7 @@ func (x *PortRange) String() string {
 func (*PortRange) ProtoMessage() {}
 
 func (x *PortRange) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[2]
+	mi := &file_agent_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -184,7 +272,7 @@ func (x *PortRange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PortRange.ProtoReflect.Descriptor instead.
 func (*PortRange) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{2}
+	return file_agent_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *PortRange) GetFirst() uint32 {
@@ -214,7 +302,7 @@ type Filter struct {
 
 func (x *Filter) Reset() {
 	*x = Filter{}
-	mi := &file_agent_proto_msgTypes[3]
+	mi := &file_agent_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -226,7 +314,7 @@ func (x *Filter) String() string {
 func (*Filter) ProtoMessage() {}
 
 func (x *Filter) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[3]
+	mi := &file_agent_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -239,7 +327,7 @@ func (x *Filter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Filter.ProtoReflect.Descriptor instead.
 func (*Filter) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{3}
+	return file_agent_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Filter) GetProtocols() []string {
@@ -298,7 +386,7 @@ type CaptureRequest struct {
 
 func (x *CaptureRequest) Reset() {
 	*x = CaptureRequest{}
-	mi := &file_agent_proto_msgTypes[4]
+	mi := &file_agent_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -310,7 +398,7 @@ func (x *CaptureRequest) String() string {
 func (*CaptureRequest) ProtoMessage() {}
 
 func (x *CaptureRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[4]
+	mi := &file_agent_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -323,7 +411,7 @@ func (x *CaptureRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CaptureRequest.ProtoReflect.Descriptor instead.
 func (*CaptureRequest) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{4}
+	return file_agent_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *CaptureRequest) GetSessionId() string {
@@ -433,7 +521,7 @@ type PacketEvent struct {
 
 func (x *PacketEvent) Reset() {
 	*x = PacketEvent{}
-	mi := &file_agent_proto_msgTypes[5]
+	mi := &file_agent_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -445,7 +533,7 @@ func (x *PacketEvent) String() string {
 func (*PacketEvent) ProtoMessage() {}
 
 func (x *PacketEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[5]
+	mi := &file_agent_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -458,7 +546,7 @@ func (x *PacketEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PacketEvent.ProtoReflect.Descriptor instead.
 func (*PacketEvent) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{5}
+	return file_agent_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *PacketEvent) GetSessionId() string {
@@ -529,7 +617,7 @@ type Info struct {
 
 func (x *Info) Reset() {
 	*x = Info{}
-	mi := &file_agent_proto_msgTypes[6]
+	mi := &file_agent_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -541,7 +629,7 @@ func (x *Info) String() string {
 func (*Info) ProtoMessage() {}
 
 func (x *Info) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[6]
+	mi := &file_agent_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -554,7 +642,7 @@ func (x *Info) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Info.ProtoReflect.Descriptor instead.
 func (*Info) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{6}
+	return file_agent_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Info) GetMode() string {
@@ -598,7 +686,7 @@ type Stats struct {
 
 func (x *Stats) Reset() {
 	*x = Stats{}
-	mi := &file_agent_proto_msgTypes[7]
+	mi := &file_agent_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -610,7 +698,7 @@ func (x *Stats) String() string {
 func (*Stats) ProtoMessage() {}
 
 func (x *Stats) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[7]
+	mi := &file_agent_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -623,7 +711,7 @@ func (x *Stats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Stats.ProtoReflect.Descriptor instead.
 func (*Stats) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{7}
+	return file_agent_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Stats) GetReceived() uint64 {
@@ -670,7 +758,7 @@ type PacketBatch struct {
 
 func (x *PacketBatch) Reset() {
 	*x = PacketBatch{}
-	mi := &file_agent_proto_msgTypes[8]
+	mi := &file_agent_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -682,7 +770,7 @@ func (x *PacketBatch) String() string {
 func (*PacketBatch) ProtoMessage() {}
 
 func (x *PacketBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[8]
+	mi := &file_agent_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -695,7 +783,7 @@ func (x *PacketBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PacketBatch.ProtoReflect.Descriptor instead.
 func (*PacketBatch) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{8}
+	return file_agent_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *PacketBatch) GetPackets() []*PacketEvent {
@@ -719,7 +807,7 @@ type CaptureEvent struct {
 
 func (x *CaptureEvent) Reset() {
 	*x = CaptureEvent{}
-	mi := &file_agent_proto_msgTypes[9]
+	mi := &file_agent_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -731,7 +819,7 @@ func (x *CaptureEvent) String() string {
 func (*CaptureEvent) ProtoMessage() {}
 
 func (x *CaptureEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_proto_msgTypes[9]
+	mi := &file_agent_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -744,7 +832,7 @@ func (x *CaptureEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CaptureEvent.ProtoReflect.Descriptor instead.
 func (*CaptureEvent) Descriptor() ([]byte, []int) {
-	return file_agent_proto_rawDescGZIP(), []int{9}
+	return file_agent_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CaptureEvent) GetPayload() isCaptureEvent_Payload {
@@ -816,7 +904,14 @@ const file_agent_proto_rawDesc = "" +
 	"\farchitecture\x18\x04 \x01(\tR\farchitecture\x12\x10\n" +
 	"\x03btf\x18\x05 \x01(\bR\x03btf\x12\x12\n" +
 	"\x04ebpf\x18\x06 \x01(\bR\x04ebpf\x12\x18\n" +
-	"\alibpcap\x18\a \x01(\bR\alibpcap\"5\n" +
+	"\alibpcap\x18\a \x01(\bR\alibpcap\"S\n" +
+	"\x12StopCaptureRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x02 \x01(\x04R\n" +
+	"generation\"\x15\n" +
+	"\x13StopCaptureResponse\"5\n" +
 	"\tPortRange\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\rR\x05first\x12\x12\n" +
 	"\x04last\x18\x02 \x01(\rR\x04last\"\x80\x02\n" +
@@ -874,9 +969,10 @@ const file_agent_proto_rawDesc = "" +
 	"\x04info\x18\x01 \x01(\v2\x16.kubecap.agent.v1.InfoH\x00R\x04info\x125\n" +
 	"\x05batch\x18\x02 \x01(\v2\x1d.kubecap.agent.v1.PacketBatchH\x00R\x05batch\x12/\n" +
 	"\x05stats\x18\x03 \x01(\v2\x17.kubecap.agent.v1.StatsH\x00R\x05statsB\t\n" +
-	"\apayload2\xa6\x01\n" +
+	"\apayload2\x82\x02\n" +
 	"\x05Agent\x12N\n" +
-	"\aGetInfo\x12 .kubecap.agent.v1.GetInfoRequest\x1a!.kubecap.agent.v1.GetInfoResponse\x12M\n" +
+	"\aGetInfo\x12 .kubecap.agent.v1.GetInfoRequest\x1a!.kubecap.agent.v1.GetInfoResponse\x12Z\n" +
+	"\vStopCapture\x12$.kubecap.agent.v1.StopCaptureRequest\x1a%.kubecap.agent.v1.StopCaptureResponse\x12M\n" +
 	"\aCapture\x12 .kubecap.agent.v1.CaptureRequest\x1a\x1e.kubecap.agent.v1.CaptureEvent0\x01B6Z4github.com/kubenetworks/kubecap/api/agent/v1;agentv1b\x06proto3"
 
 var (
@@ -891,36 +987,40 @@ func file_agent_proto_rawDescGZIP() []byte {
 	return file_agent_proto_rawDescData
 }
 
-var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_agent_proto_goTypes = []any{
-	(*GetInfoRequest)(nil),  // 0: kubecap.agent.v1.GetInfoRequest
-	(*GetInfoResponse)(nil), // 1: kubecap.agent.v1.GetInfoResponse
-	(*PortRange)(nil),       // 2: kubecap.agent.v1.PortRange
-	(*Filter)(nil),          // 3: kubecap.agent.v1.Filter
-	(*CaptureRequest)(nil),  // 4: kubecap.agent.v1.CaptureRequest
-	(*PacketEvent)(nil),     // 5: kubecap.agent.v1.PacketEvent
-	(*Info)(nil),            // 6: kubecap.agent.v1.Info
-	(*Stats)(nil),           // 7: kubecap.agent.v1.Stats
-	(*PacketBatch)(nil),     // 8: kubecap.agent.v1.PacketBatch
-	(*CaptureEvent)(nil),    // 9: kubecap.agent.v1.CaptureEvent
+	(*GetInfoRequest)(nil),      // 0: kubecap.agent.v1.GetInfoRequest
+	(*GetInfoResponse)(nil),     // 1: kubecap.agent.v1.GetInfoResponse
+	(*StopCaptureRequest)(nil),  // 2: kubecap.agent.v1.StopCaptureRequest
+	(*StopCaptureResponse)(nil), // 3: kubecap.agent.v1.StopCaptureResponse
+	(*PortRange)(nil),           // 4: kubecap.agent.v1.PortRange
+	(*Filter)(nil),              // 5: kubecap.agent.v1.Filter
+	(*CaptureRequest)(nil),      // 6: kubecap.agent.v1.CaptureRequest
+	(*PacketEvent)(nil),         // 7: kubecap.agent.v1.PacketEvent
+	(*Info)(nil),                // 8: kubecap.agent.v1.Info
+	(*Stats)(nil),               // 9: kubecap.agent.v1.Stats
+	(*PacketBatch)(nil),         // 10: kubecap.agent.v1.PacketBatch
+	(*CaptureEvent)(nil),        // 11: kubecap.agent.v1.CaptureEvent
 }
 var file_agent_proto_depIdxs = []int32{
-	2, // 0: kubecap.agent.v1.Filter.source_ports:type_name -> kubecap.agent.v1.PortRange
-	2, // 1: kubecap.agent.v1.Filter.destination_ports:type_name -> kubecap.agent.v1.PortRange
-	3, // 2: kubecap.agent.v1.CaptureRequest.filter:type_name -> kubecap.agent.v1.Filter
-	5, // 3: kubecap.agent.v1.PacketBatch.packets:type_name -> kubecap.agent.v1.PacketEvent
-	6, // 4: kubecap.agent.v1.CaptureEvent.info:type_name -> kubecap.agent.v1.Info
-	8, // 5: kubecap.agent.v1.CaptureEvent.batch:type_name -> kubecap.agent.v1.PacketBatch
-	7, // 6: kubecap.agent.v1.CaptureEvent.stats:type_name -> kubecap.agent.v1.Stats
-	0, // 7: kubecap.agent.v1.Agent.GetInfo:input_type -> kubecap.agent.v1.GetInfoRequest
-	4, // 8: kubecap.agent.v1.Agent.Capture:input_type -> kubecap.agent.v1.CaptureRequest
-	1, // 9: kubecap.agent.v1.Agent.GetInfo:output_type -> kubecap.agent.v1.GetInfoResponse
-	9, // 10: kubecap.agent.v1.Agent.Capture:output_type -> kubecap.agent.v1.CaptureEvent
-	9, // [9:11] is the sub-list for method output_type
-	7, // [7:9] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	4,  // 0: kubecap.agent.v1.Filter.source_ports:type_name -> kubecap.agent.v1.PortRange
+	4,  // 1: kubecap.agent.v1.Filter.destination_ports:type_name -> kubecap.agent.v1.PortRange
+	5,  // 2: kubecap.agent.v1.CaptureRequest.filter:type_name -> kubecap.agent.v1.Filter
+	7,  // 3: kubecap.agent.v1.PacketBatch.packets:type_name -> kubecap.agent.v1.PacketEvent
+	8,  // 4: kubecap.agent.v1.CaptureEvent.info:type_name -> kubecap.agent.v1.Info
+	10, // 5: kubecap.agent.v1.CaptureEvent.batch:type_name -> kubecap.agent.v1.PacketBatch
+	9,  // 6: kubecap.agent.v1.CaptureEvent.stats:type_name -> kubecap.agent.v1.Stats
+	0,  // 7: kubecap.agent.v1.Agent.GetInfo:input_type -> kubecap.agent.v1.GetInfoRequest
+	2,  // 8: kubecap.agent.v1.Agent.StopCapture:input_type -> kubecap.agent.v1.StopCaptureRequest
+	6,  // 9: kubecap.agent.v1.Agent.Capture:input_type -> kubecap.agent.v1.CaptureRequest
+	1,  // 10: kubecap.agent.v1.Agent.GetInfo:output_type -> kubecap.agent.v1.GetInfoResponse
+	3,  // 11: kubecap.agent.v1.Agent.StopCapture:output_type -> kubecap.agent.v1.StopCaptureResponse
+	11, // 12: kubecap.agent.v1.Agent.Capture:output_type -> kubecap.agent.v1.CaptureEvent
+	10, // [10:13] is the sub-list for method output_type
+	7,  // [7:10] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_agent_proto_init() }
@@ -928,7 +1028,7 @@ func file_agent_proto_init() {
 	if File_agent_proto != nil {
 		return
 	}
-	file_agent_proto_msgTypes[9].OneofWrappers = []any{
+	file_agent_proto_msgTypes[11].OneofWrappers = []any{
 		(*CaptureEvent_Info)(nil),
 		(*CaptureEvent_Batch)(nil),
 		(*CaptureEvent_Stats)(nil),
@@ -939,7 +1039,7 @@ func file_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_proto_rawDesc), len(file_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

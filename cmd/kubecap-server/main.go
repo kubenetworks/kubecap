@@ -145,7 +145,7 @@ func run(parent context.Context, listen string) (result error) {
 	}
 	agentClient, err := controller.NewAgentClient(controller.AgentClientConfig{
 		CAPath: filepath.Join(tlsDir, "ca.crt"), CertPath: filepath.Join(tlsDir, "client.crt"), KeyPath: filepath.Join(tlsDir, "client.key"),
-		Port: agentPort, Metrics: metrics,
+		Port: agentPort, Metrics: metrics, Version: environmentDefault("KUBECAP_VERSION", "dev"),
 	})
 	if err != nil {
 		return err

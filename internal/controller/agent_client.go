@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	agentv1 "github.com/kubenetworks/kubecap/api/agent/v1"
@@ -31,6 +32,9 @@ type AgentStream struct {
 	Packets <-chan capture.Packet
 	Stats   <-chan capture.Stats
 	Err     <-chan error
+	// Stop requests controlled remote cleanup and returns only after the Agent
+	// acknowledges that the predecessor engine has terminated.
+	Stop func(context.Context) error
 }
 
 type AgentClient interface {
@@ -46,12 +50,26 @@ type AgentClientConfig struct {
 	CAPath, CertPath, KeyPath string
 	Port                      int
 	Metrics                   AgentStreamMetrics
+	Version                   string
+}
+
+// AgentCompatibilityError is returned before capture when the Server and Agent
+// release majors differ. Development builds are compatible only with the exact
+// same development version string.
+type AgentCompatibilityError struct {
+	ServerVersion string
+	AgentVersion  string
+}
+
+func (e *AgentCompatibilityError) Error() string {
+	return fmt.Sprintf("incompatible Agent version %q; Server version %q requires the same release major", e.AgentVersion, e.ServerVersion)
 }
 
 type grpcAgentClient struct {
 	tlsConfig *tls.Config
 	port      int
 	metrics   AgentStreamMetrics
+	version   string
 }
 
 func NewAgentClient(config AgentClientConfig) (AgentClient, error) {
@@ -108,7 +126,11 @@ func NewAgentClient(config AgentClientConfig) (AgentClient, error) {
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid Agent port %d", port)
 	}
-	return &grpcAgentClient{tlsConfig: tlsConfig, port: port, metrics: config.Metrics}, nil
+	version := config.Version
+	if version == "" {
+		version = "dev"
+	}
+	return &grpcAgentClient{tlsConfig: tlsConfig, port: port, metrics: config.Metrics, version: version}, nil
 }
 
 func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request capture.Request) (AgentStream, error) {
@@ -131,7 +153,23 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 		cancel()
 		return AgentStream{}, fmt.Errorf("create Agent connection: %w", err)
 	}
-	rpcStream, err := agentv1.NewAgentClient(connection).Capture(streamContext, protoRequest)
+	agentClient := agentv1.NewAgentClient(connection)
+	hostInfo, err := agentClient.GetInfo(streamContext, &agentv1.GetInfoRequest{})
+	if err != nil {
+		cancel()
+		_ = connection.Close()
+		return AgentStream{}, fmt.Errorf("negotiate Agent compatibility: %w", err)
+	}
+	if hostInfo == nil || !compatibleAgentVersions(c.version, hostInfo.Version) {
+		agentVersion := ""
+		if hostInfo != nil {
+			agentVersion = hostInfo.Version
+		}
+		cancel()
+		_ = connection.Close()
+		return AgentStream{}, &AgentCompatibilityError{ServerVersion: c.version, AgentVersion: agentVersion}
+	}
+	rpcStream, err := agentClient.Capture(streamContext, protoRequest)
 	if err != nil {
 		cancel()
 		_ = connection.Close()
@@ -153,7 +191,25 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 	stats := make(chan capture.Stats, 16)
 	errorsChannel := make(chan error, 1)
 	go pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel, c.metrics)
-	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel}, nil
+	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel, Stop: func(stopContext context.Context) error {
+		return c.stopCapture(stopContext, podIP, request)
+	}}, nil
+}
+
+func (c *grpcAgentClient) stopCapture(ctx context.Context, podIP string, request capture.Request) error {
+	connection, err := grpc.NewClient(
+		net.JoinHostPort(podIP, strconv.Itoa(c.port)),
+		grpc.WithTransportCredentials(credentials.NewTLS(c.tlsConfig.Clone())),
+	)
+	if err != nil {
+		return fmt.Errorf("create Agent stop connection: %w", err)
+	}
+	defer connection.Close()
+	_, err = agentv1.NewAgentClient(connection).StopCapture(ctx, &agentv1.StopCaptureRequest{SessionId: request.SessionID, Generation: request.Generation})
+	if err != nil {
+		return fmt.Errorf("acknowledge Agent capture stop: %w", err)
+	}
+	return nil
 }
 
 func pumpAgentStream(
@@ -273,6 +329,32 @@ func pumpAgentStream(
 			return
 		}
 	}
+}
+
+func compatibleAgentVersions(server, agent string) bool {
+	if server == "" || agent == "" {
+		return false
+	}
+	if server == agent {
+		return true
+	}
+	serverMajor, serverOK := releaseMajor(server)
+	agentMajor, agentOK := releaseMajor(agent)
+	return serverOK && agentOK && serverMajor == agentMajor
+}
+
+func releaseMajor(version string) (string, bool) {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	major, _, found := strings.Cut(version, ".")
+	if !found || major == "" {
+		return "", false
+	}
+	for _, r := range major {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return major, true
 }
 
 func counterDelta(previous, current uint64) uint64 {

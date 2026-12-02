@@ -6,6 +6,7 @@ option go_package = "github.com/kubenetworks/kubecap/api/agent/v1;agentv1";
 
 service Agent {
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  rpc StopCapture(StopCaptureRequest) returns (StopCaptureResponse);
   rpc Capture(CaptureRequest) returns (stream CaptureEvent);
 }
 
@@ -20,6 +21,13 @@ message GetInfoResponse {
   bool ebpf = 6;
   bool libpcap = 7;
 }
+
+message StopCaptureRequest {
+  string session_id = 1;
+  uint64 generation = 2;
+}
+
+message StopCaptureResponse {}
 
 message PortRange {
   uint32 first = 1;

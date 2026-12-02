@@ -10,16 +10,22 @@ import (
 	"github.com/kubenetworks/kubecap/internal/capture"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type HostInfoProvider interface {
 	HostInfo(context.Context) (capture.HostInfo, error)
 }
 
+const defaultMaxCaptureEventBytes = 3 * 1024 * 1024
+
 type Service struct {
 	agentv1.UnimplementedAgentServer
 	Engine capture.Engine
 	Host   HostInfoProvider
+
+	coordinator   streamCoordinator
+	maxEventBytes int
 }
 
 func (s *Service) GetInfo(ctx context.Context, _ *agentv1.GetInfoRequest) (*agentv1.GetInfoResponse, error) {
@@ -38,13 +44,31 @@ func (s *Service) GetInfo(ctx context.Context, _ *agentv1.GetInfoRequest) (*agen
 	}, nil
 }
 
+func (s *Service) StopCapture(ctx context.Context, req *agentv1.StopCaptureRequest) (*agentv1.StopCaptureResponse, error) {
+	if req == nil || req.SessionId == "" || req.Generation == 0 {
+		return nil, status.Error(codes.InvalidArgument, "session and generation are required")
+	}
+	if err := s.coordinator.stop(ctx, req.SessionId, req.Generation); err != nil {
+		if ctx.Err() != nil {
+			return nil, status.Error(contextCode(ctx.Err()), ctx.Err().Error())
+		}
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return &agentv1.StopCaptureResponse{}, nil
+}
+
 func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_CaptureServer) error {
 	converted, err := RequestFromProto(req)
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	ctx, release, err := s.coordinator.start(stream.Context(), converted.SessionID, converted.Generation)
+	if err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	defer release()
 	events := make(chan capture.Event, 256)
-	ctx, cancel := context.WithCancel(stream.Context())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -52,6 +76,12 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 		done <- s.Engine.Run(ctx, converted, events)
 	}()
 	batch := make([]*agentv1.PacketEvent, 0, 256)
+	batchBytes := 0
+	maxEventBytes := s.maxEventBytes
+	if maxEventBytes <= 0 {
+		maxEventBytes = defaultMaxCaptureEventBytes
+	}
+	var transportDropped uint64
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	flush := func() error {
@@ -60,6 +90,7 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 		}
 		err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Batch{Batch: &agentv1.PacketBatch{Packets: batch}}})
 		batch = make([]*agentv1.PacketEvent, 0, 256)
+		batchBytes = 0
 		return err
 	}
 	finish := func(sendErr error) error {
@@ -85,6 +116,11 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 				if err := flush(); err != nil {
 					return finish(err)
 				}
+				if transportDropped > 0 && stream.Context().Err() == nil {
+					if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Stats{Stats: StatsToProto(capture.Stats{QueueDropped: transportDropped})}}); err != nil {
+						return finish(err)
+					}
+				}
 				return captureTerminalError(stream.Context(), nil, <-done)
 			}
 			if !seenInfo {
@@ -102,8 +138,24 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 			}
 			switch {
 			case event.Packet != nil:
-				batch = append(batch, PacketToProto(*event.Packet))
-				if len(batch) == 256 {
+				convertedPacket := PacketToProto(*event.Packet)
+				packetEvent := &agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Batch{Batch: &agentv1.PacketBatch{Packets: []*agentv1.PacketEvent{convertedPacket}}}}
+				packetBytes := proto.Size(packetEvent)
+				if packetBytes > maxEventBytes {
+					if err := flush(); err != nil {
+						return finish(err)
+					}
+					transportDropped++
+					continue
+				}
+				if len(batch) > 0 && batchBytes+packetBytes > maxEventBytes {
+					if err := flush(); err != nil {
+						return finish(err)
+					}
+				}
+				batch = append(batch, convertedPacket)
+				batchBytes += packetBytes
+				if len(batch) == 256 || batchBytes == maxEventBytes {
 					if err := flush(); err != nil {
 						return finish(err)
 					}
