@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/kubenetworks/kubecap/internal/cli"
+	_ "k8s.io/client-go/plugin/pkg/client/auth"
 )
 
 func main() {

@@ -82,7 +82,17 @@ RED: golden decode failed on empty DetailsJSON; timestamp/latency tests failed o
 
 GREEN: `go test ./internal/protocol ./internal/ingest ./internal/serverapi` and race tests passed. `TestRunSessionParsesBidirectionalHTTPWithoutSYN` proves actual captured-frame detail persistence, 375 ms matched HTTP latency, and associations. `TestCapturedFrameIngestionProducesAuthorizedProtocolTree` covers real frame → Ingester → authorized API with an absolute source offset. `npm --prefix web test` passed all 47 tests, including polling, reconnect cancellation/reconciliation, and controls; `npm --prefix web run build` passed and dist was refreshed. Browser tests and the Go integration are complementary; no Playwright browser run is claimed.
 
-## Finding 10 and must-fix minors
+## Finding 10 — CLI namespaces, legacy auth, and uninstall: FIXED
+
+Policy forwarding now uses `platformNamespace` (default `kubecap-system`) independently of the policy target `--namespace`. The explicit `--platform-namespace` flag works for all commands; install/status/web/uninstall preserve their historical `--namespace` alias when it is absent. List/apply/delete API authorization still uses the target namespace. Both entrypoints restore `k8s.io/client-go/plugin/pkg/client/auth`, covering legacy kubeconfig providers including OIDC.
+
+After successful Helm uninstall, the CLI deletes only `capturepolicies.kubecap.io` and `capturesessions.kubecap.io`, tolerating already-absent CRDs. Helm failure performs no CRD deletion; cleanup failure is reported rather than claiming success. ClickHouse resources and PVC data are not targeted. CLI output and README distinguish this from standalone Helm's normal `crds/` retention and document automatic forwarding, reconnect reconciliation, and explicit unknown transport loss.
+
+RED: namespace/auth/uninstall focused tests failed on missing controls, and both entrypoints initially returned `no Auth Provider found for name "oidc"`.
+
+GREEN: `go test ./internal/cli ./cmd/kubecap ./cmd/kubectl-cap` and `go test -race` for the same packages passed. The fake API discovery request used only `/api/v1/namespaces/kubecap-system/services/kubecap-server`; both legacy OIDC transports constructed successfully. Fake apiextensions tests proved the two capture CRDs were removed while an unrelated CRD survived, and command tests verified ordering and retained-data output. No real cluster uninstall was run in this increment.
+
+## Must-fix minors
 
 In progress. No completion claim yet.
 

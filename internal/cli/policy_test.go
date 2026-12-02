@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 )
 
 func TestPolicyTokenFile(t *testing.T) {
@@ -35,6 +38,34 @@ func TestPolicyTokenEnvironment(t *testing.T) {
 	got, err := readToken("", " environment-token\n")
 	if err != nil || got != "environment-token" {
 		t.Fatalf("token=%q err=%v", got, err)
+	}
+}
+
+func TestPolicyPortForwardUsesPlatformNamespaceNotTargetNamespace(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"apiVersion":"v1","kind":"Service","metadata":{"name":"kubecap-server","namespace":"kubecap-system"},"spec":{"ports":[]}}`)
+	}))
+	defer server.Close()
+	targetNamespace := "shop"
+	host := server.URL
+	options := &rootOptions{
+		configFlags: &genericclioptions.ConfigFlags{APIServer: &host, Namespace: &targetNamespace},
+		release:     "kubecap", platformNamespace: "kubecap-system",
+	}
+	_, err := startServerPortForward(context.Background(), options, 0)
+	if err == nil || !strings.Contains(err.Error(), "no ports") {
+		t.Fatalf("port-forward error=%v, want bounded Service validation failure", err)
+	}
+	if len(paths) != 1 || paths[0] != "/api/v1/namespaces/kubecap-system/services/kubecap-server" {
+		t.Fatalf("discovery paths=%v, want platform Service only", paths)
+	}
+	command := NewRootCommand("kubecap")
+	flag := command.PersistentFlags().Lookup("platform-namespace")
+	if flag == nil || flag.DefValue != "kubecap-system" {
+		t.Fatalf("platform namespace flag=%#v", flag)
 	}
 }
 
