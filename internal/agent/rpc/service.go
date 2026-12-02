@@ -26,6 +26,7 @@ type Service struct {
 
 	coordinator   streamCoordinator
 	maxEventBytes int
+	flushInterval time.Duration
 }
 
 func (s *Service) GetInfo(ctx context.Context, _ *agentv1.GetInfoRequest) (*agentv1.GetInfoResponse, error) {
@@ -82,24 +83,70 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 		maxEventBytes = defaultMaxCaptureEventBytes
 	}
 	var transportDropped uint64
-	ticker := time.NewTicker(10 * time.Millisecond)
+	var latestEngineStats capture.Stats
+	haveEngineStats := false
+	var lastSentStats capture.Stats
+	haveSentStats := false
+	flushInterval := s.flushInterval
+	if flushInterval <= 0 {
+		flushInterval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Batch{Batch: &agentv1.PacketBatch{Packets: batch}}})
+		if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Batch{Batch: &agentv1.PacketBatch{Packets: batch}}}); err != nil {
+			return err
+		}
 		batch = make([]*agentv1.PacketEvent, 0, 256)
 		batchBytes = 0
-		return err
-	}
-	finish := func(sendErr error) error {
-		cancel()
-		for range events {
-		}
-		return captureTerminalError(stream.Context(), sendErr, <-done)
+		return nil
 	}
 	seenInfo := false
+	finish := func(sendErr error) error {
+		cancel()
+		canSend := sendErr == nil && stream.Context().Err() == nil
+		discarded := uint64(0)
+		if !canSend {
+			discarded += uint64(len(batch))
+			transportDropped += uint64(len(batch))
+			batch = nil
+		}
+		for event := range events {
+			if event.Packet != nil && !canSend {
+				discarded++
+				transportDropped++
+			}
+			if event.Stats != nil {
+				latestEngineStats = *event.Stats
+				haveEngineStats = true
+			}
+		}
+		engineErr := <-done
+		if canSend {
+			if err := flush(); err != nil {
+				sendErr = err
+				canSend = false
+				discarded += uint64(len(batch))
+				transportDropped += uint64(len(batch))
+				batch = nil
+			}
+		}
+		terminalStats := latestEngineStats
+		terminalStats.QueueDropped += transportDropped
+		if canSend && seenInfo && (haveEngineStats || transportDropped > 0) && (!haveSentStats || terminalStats != lastSentStats) {
+			if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Stats{Stats: StatsToProto(terminalStats)}}); err != nil {
+				sendErr = err
+			}
+		}
+		terminalErr := captureTerminalError(stream.Context(), sendErr, engineErr)
+		if discarded > 0 {
+			return status.Error(status.Code(terminalErr), fmt.Sprintf("%v; transport delivery unknown (discarded=%d)", terminalErr, discarded))
+		}
+		return terminalErr
+	}
 	for {
 		select {
 		case <-stream.Context().Done():
@@ -113,15 +160,7 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 					}
 					return captureTerminalError(stream.Context(), nil, engineErr)
 				}
-				if err := flush(); err != nil {
-					return finish(err)
-				}
-				if transportDropped > 0 && stream.Context().Err() == nil {
-					if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Stats{Stats: StatsToProto(capture.Stats{QueueDropped: transportDropped})}}); err != nil {
-						return finish(err)
-					}
-				}
-				return captureTerminalError(stream.Context(), nil, <-done)
+				return finish(nil)
 			}
 			if !seenInfo {
 				if event.Info == nil || event.Packet != nil || event.Stats != nil {
@@ -164,9 +203,15 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 				if err := flush(); err != nil {
 					return finish(err)
 				}
-				if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Stats{Stats: StatsToProto(*event.Stats)}}); err != nil {
+				latestEngineStats = *event.Stats
+				haveEngineStats = true
+				combined := latestEngineStats
+				combined.QueueDropped += transportDropped
+				if err := stream.Send(&agentv1.CaptureEvent{Payload: &agentv1.CaptureEvent_Stats{Stats: StatsToProto(combined)}}); err != nil {
 					return finish(err)
 				}
+				lastSentStats = combined
+				haveSentStats = true
 			}
 		case <-ticker.C:
 			if err := flush(); err != nil {

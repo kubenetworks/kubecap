@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -183,6 +184,30 @@ func TestCaptureBatchExactSerializedBoundaryAndSingleOversize(t *testing.T) {
 	}
 	if terminalStats == nil || terminalStats.QueueDropped != 1 {
 		t.Fatalf("single oversize packet Stats=%v, want one explicit queue drop", terminalStats)
+	}
+}
+
+func TestCanceledCaptureAccountsUndeliveredTransportPackets(t *testing.T) {
+	queued := make(chan struct{})
+	service := Service{flushInterval: time.Hour, Engine: engineFunc(func(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
+		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		for sequence := uint64(1); sequence <= 2; sequence++ {
+			out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: sequence}}
+		}
+		close(queued)
+		<-ctx.Done()
+		return ctx.Err()
+	})}
+	streamContext, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		result <- service.Capture(validProtoRequest(), &directCaptureStream{ctx: streamContext, send: func(*agentv1.CaptureEvent) error { return nil }})
+	}()
+	<-queued
+	cancel()
+	err := <-result
+	if !strings.Contains(err.Error(), "transport delivery unknown") || !strings.Contains(err.Error(), "discarded=2") {
+		t.Fatalf("canceled transport error=%v, want explicit unknown delivery for two discarded packets", err)
 	}
 }
 

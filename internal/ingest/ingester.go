@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +49,10 @@ type Options struct {
 	// OnQueueDrop runs after loss counters change so the controller can expose
 	// Degraded immediately instead of waiting for a later Agent Stats event.
 	OnQueueDrop func()
+	// FinalFlushTimeout enables coordinated producer drain and a live final
+	// ClickHouse write after parent cancellation. Zero retains legacy immediate
+	// cancellation and explicit abandonment accounting.
+	FinalFlushTimeout time.Duration
 }
 
 type Stats struct {
@@ -128,23 +133,28 @@ func (i *Ingester) Stats() Stats {
 }
 
 func (i *Ingester) RunSession(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet) error {
-	return i.runSession(ctx, meta, input, nil, true, nil, nil)
+	return i.runSession(ctx, meta, input, nil, true, nil, nil, 0)
 }
 
 // RunSessionWithStats retains raw storage for compatibility while attributing
 // counters to the caller-owned capture incarnation.
 func (i *Ingester) RunSessionWithStats(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle) error {
-	return i.runSession(ctx, meta, input, stats, true, nil, nil)
+	return i.runSession(ctx, meta, input, stats, true, nil, nil, 0)
 }
 
 // RunSessionWithOptions applies per-incarnation persistence options. Callers
 // migrating from RunSession must explicitly set StoreRaw to retain raw bytes.
 func (i *Ingester) RunSessionWithOptions(ctx context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, options Options) error {
-	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw, options.CancelCapture, options.OnQueueDrop)
+	return i.runSession(ctx, meta, input, options.Stats, options.StoreRaw, options.CancelCapture, options.OnQueueDrop, options.FinalFlushTimeout)
 }
 
-func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc, onQueueDrop func()) error {
+func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetadata, input <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc, onQueueDrop func(), finalFlushTimeout time.Duration) error {
 	ctx, cancel := context.WithCancel(parent)
+	if cancelCapture != nil {
+		var stopOnce sync.Once
+		stop := cancelCapture
+		cancelCapture = func() { stopOnce.Do(stop) }
+	}
 	queue := make(chan capture.Packet, i.config.QueueSize)
 	if i.config.Metrics != nil {
 		i.config.Metrics.SetIngestQueueDepth(meta.SessionID, 0)
@@ -158,6 +168,27 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 			select {
 			case <-ctx.Done():
 				if cancelCapture == nil {
+					return
+				}
+				cancelCapture()
+				if finalFlushTimeout > 0 {
+					for packet := range input {
+						i.received.Add(1)
+						if i.config.Metrics != nil {
+							i.config.Metrics.IngestReceived(1)
+						}
+						if stats != nil {
+							stats.received.Add(1)
+						}
+						select {
+						case queue <- packet:
+						default:
+							i.recordQueueDrop(stats)
+							if onQueueDrop != nil {
+								onQueueDrop()
+							}
+						}
+					}
 					return
 				}
 				cancelled := parent.Err() != nil
@@ -191,7 +222,7 @@ func (i *Ingester) runSession(parent context.Context, meta traffic.SessionMetada
 		}
 	}()
 
-	pending, err := i.consumeBatches(ctx, meta, queue, stats, storeRaw)
+	pending, err := i.consumeBatches(ctx, meta, queue, stats, storeRaw, cancelCapture, finalFlushTimeout)
 	cancelled := parent.Err() != nil
 	if cancelCapture != nil {
 		cancelCapture()
@@ -257,7 +288,7 @@ func (i *Ingester) recordQueueDrop(stats *SessionStatsHandle) {
 	}
 }
 
-func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool) (int, error) {
+func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc, finalFlushTimeout time.Duration) (int, error) {
 	processor := sessionProcessor{
 		reassembler: protocol.NewReassembler(protocol.DefaultPerFlowLimit, protocol.DefaultGlobalLimit),
 		connections: newConnectionTracker(),
@@ -275,7 +306,22 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 		}
 	}()
 
+	draining := false
+	var cancelFlush context.CancelFunc
+	defer func() {
+		if cancelFlush != nil {
+			cancelFlush()
+		}
+	}()
+	startDrain := func() {
+		draining = true
+		cancelCapture()
+		ctx, cancelFlush = context.WithTimeout(context.WithoutCancel(ctx), finalFlushTimeout)
+	}
 	flush := func() error {
+		if !draining && cancelCapture != nil && finalFlushTimeout > 0 && ctx.Err() != nil {
+			startDrain()
+		}
 		if len(packets) == 0 {
 			return nil
 		}
@@ -306,7 +352,10 @@ func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetad
 	for {
 		select {
 		case <-ctx.Done():
-			return len(packets), ctx.Err()
+			if draining || cancelCapture == nil || finalFlushTimeout <= 0 {
+				return len(packets), ctx.Err()
+			}
+			startDrain()
 		case packet, ok := <-queue:
 			if !ok {
 				if err := flush(); err != nil {

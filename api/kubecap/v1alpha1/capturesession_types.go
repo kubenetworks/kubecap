@@ -10,16 +10,20 @@ type CaptureSessionSpec struct {
 }
 
 type CaptureSessionStatus struct {
-	Phase          string             `json:"phase,omitempty"`
-	SessionID      string             `json:"sessionID,omitempty"`
-	AgentName      string             `json:"agentName,omitempty"`
-	CaptureMode    string             `json:"captureMode,omitempty"`
-	FallbackReason string             `json:"fallbackReason,omitempty"`
-	Generation     uint64             `json:"generation,omitempty"`
-	Received       uint64             `json:"received,omitempty"`
-	Written        uint64             `json:"written,omitempty"`
-	Dropped        uint64             `json:"dropped,omitempty"`
-	Conditions     []metav1.Condition `json:"conditions,omitempty"`
+	Phase          string `json:"phase,omitempty"`
+	SessionID      string `json:"sessionID,omitempty"`
+	AgentName      string `json:"agentName,omitempty"`
+	CaptureMode    string `json:"captureMode,omitempty"`
+	FallbackReason string `json:"fallbackReason,omitempty"`
+	Generation     uint64 `json:"generation,omitempty"`
+	Received       uint64 `json:"received,omitempty"`
+	Written        uint64 `json:"written,omitempty"`
+	Dropped        uint64 `json:"dropped,omitempty"`
+	// TransportLossUnknown distinguishes an uncontrolled disconnect from a
+	// reconciled zero-loss capture; numeric counters cannot account for packets
+	// whose terminal Agent delivery was unknowable.
+	TransportLossUnknown bool               `json:"transportLossUnknown,omitempty"`
+	Conditions           []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

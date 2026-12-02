@@ -10,13 +10,13 @@ import (
 	"time"
 )
 
-// shutdownServer uses one budget for HTTP, admin, controller workers, and the
-// ClickHouse connection. All blocking operations remain observable after their
-// goroutines are left to finish, but cannot delay process termination.
+// shutdownServer uses one budget for HTTP, admin, controller/ingestion workers,
+// and the ClickHouse connection. Workers drain and write before Store.Close so
+// no final batch races connection teardown.
 func shutdownServer(application, admin *http.Server, workers *sync.WaitGroup, store io.Closer, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	results := make(chan error, 3)
+	results := make(chan error, 2)
 	operations := 0
 	if application != nil {
 		operations++
@@ -25,10 +25,6 @@ func shutdownServer(application, admin *http.Server, workers *sync.WaitGroup, st
 	if admin != nil {
 		operations++
 		go func() { results <- admin.Shutdown(ctx) }()
-	}
-	if store != nil {
-		operations++
-		go func() { results <- store.Close() }()
 	}
 	var cleanupErr error
 	for range operations {
@@ -43,10 +39,20 @@ func shutdownServer(application, admin *http.Server, workers *sync.WaitGroup, st
 	go func() { workers.Wait(); close(waited) }()
 	select {
 	case <-waited:
-		return cleanupErr
 	case <-ctx.Done():
 		return errors.Join(cleanupErr, fmt.Errorf("Server cleanup exceeded %s waiting for controller workers", timeout))
 	}
+	if store != nil {
+		closed := make(chan error, 1)
+		go func() { closed <- store.Close() }()
+		select {
+		case err := <-closed:
+			cleanupErr = errors.Join(cleanupErr, err)
+		case <-ctx.Done():
+			return errors.Join(cleanupErr, fmt.Errorf("Server cleanup exceeded %s during final ClickHouse close", timeout))
+		}
+	}
+	return cleanupErr
 }
 
 func closeStoreWithin(store io.Closer, timeout time.Duration) error {

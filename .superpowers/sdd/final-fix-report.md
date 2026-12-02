@@ -34,7 +34,17 @@ RED: `go test ./internal/ingest ./internal/controller -run 'TestBoundedQueueDrop
 
 GREEN: the original focused command and `go test ./internal/capture ./internal/agent/libpcap ./internal/agent/rpc ./internal/agent/ebpf ./internal/ingest ./internal/controller` passed. Periodic telemetry is nonblocking while packet backpressure is unchanged; the corrected maximal-rate test advances a full second after the preceding arrival. `go test -race ./internal/capture ./internal/agent/libpcap ./internal/agent/rpc ./internal/agent/ebpf ./internal/ingest ./internal/controller` passed. `docker run ... golang:1.24-bookworm ... go generate ./internal/agent/ebpf` regenerated both objects with Linux clang/LLVM/libbpf headers; compiler loop-unroll warnings were unchanged in the existing filter loops. Kernel execution of the new fractional-refill integration test was not run on macOS and remains NOT VERIFIED here.
 
-## Findings 5–10 and must-fix minors
+## Finding 5 — coordinated termination and terminal loss: FIXED
+
+Controlled Session stops now request `StopCapture` and await Agent engine/RPC cleanup before canceling local stream channels. Manager-root cancellation no longer preempts that acknowledgment. The RPC finish path retains failed batches for accounting, drains queued engine events, reports explicit `transport delivery unknown (discarded=N)` on canceled/failed delivery, folds transport drops into cumulative Stats, and avoids duplicate terminal snapshots. Both engines emit bounded, live-context terminal Stats; eBPF includes kernel packet/byte drop counters before deleting its config map. Uncontrolled stream failures persist `CaptureSession.Status.TransportLossUnknown` across reconnects rather than presenting reconciled zero loss.
+
+Production ingestion uses an opt-in ten-second coordinated drain. It stops and closes the producer once, transfers buffered Agent input with explicit overflow accounting, and writes partial batches with a live deadline even when queue closure wins the cancellation select race. Legacy callers without `FinalFlushTimeout` retain abandonment behavior. Server shutdown stops HTTP/admin, waits for controller/ingestion workers and their final writes, and closes ClickHouse last under the same overall deadline.
+
+RED: the focused Finding 5 run failed on missing `FinalFlushTimeout`, `flushInterval`, and `TransportLossUnknown`; Linux `go test ./internal/agent/ebpf -run TestCaptureEmitsTerminalStatsOnCancellation -v` returned nil terminal Stats. Separate REDs showed manager cancellation before remote drain and discarded libpcap terminal Stats with a full output. Race repetition also reproduced `write ingestion batch: context canceled` when queue closure preceded the cancellation branch.
+
+GREEN: `go test ./internal/ingest ./internal/controller ./internal/agent/rpc ./internal/agent/libpcap ./cmd/kubecap-server` and `go test -race` for the same packages passed. `go test -race ./cmd/kubecap-server -run TestShutdownServerFlushesPendingIngestionWithLiveContextBeforeClose -count=20` passed. Linux container `go test ./internal/agent/ebpf` passed in full. Tests exercise the real RPC finish, ingester, controller stop ordering, and `shutdownServer`; the pending-batch Store is a test double, not a live ClickHouse integration run.
+
+## Findings 6–10 and must-fix minors
 
 In progress. No completion claim yet.
 
