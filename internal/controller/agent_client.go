@@ -20,9 +20,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const DefaultAgentPort = 9443
+const (
+	DefaultAgentPort = 9443
+	// Five minutes covers ordinary scheduling/connection delays and permits up to
+	// five minutes of Server/Agent clock skew with the Agent's future bound.
+	captureStartRequestTTL = 5 * time.Minute
+)
 
 // AgentStream contains the production Info handshake followed by packet and
 // statistics streams. Err is closed with the other channels when the stream is
@@ -143,7 +149,6 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 	if podIP == "" {
 		return AgentStream{}, fmt.Errorf("Agent Pod IP is required")
 	}
-	protoRequest := requestToProto(request)
 	streamContext, cancel := context.WithCancel(ctx)
 	connection, err := grpc.NewClient(
 		net.JoinHostPort(podIP, strconv.Itoa(c.port)),
@@ -169,6 +174,7 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 		_ = connection.Close()
 		return AgentStream{}, &AgentCompatibilityError{ServerVersion: c.version, AgentVersion: agentVersion}
 	}
+	protoRequest := requestToProto(request, time.Now())
 	rpcStream, err := agentClient.Capture(streamContext, protoRequest)
 	if err != nil {
 		cancel()
@@ -367,10 +373,11 @@ func counterDelta(previous, current uint64) uint64 {
 	return current - previous
 }
 
-func requestToProto(request capture.Request) *agentv1.CaptureRequest {
+func requestToProto(request capture.Request, issuedAt time.Time) *agentv1.CaptureRequest {
 	return &agentv1.CaptureRequest{
 		SessionId: request.SessionID, Generation: request.Generation, PodUid: request.PodUID,
-		ContainerId: request.ContainerID, Mode: string(request.Mode), Interface: request.Interface,
+		StartDeadline: timestamppb.New(issuedAt.Add(captureStartRequestTTL)),
+		ContainerId:   request.ContainerID, Mode: string(request.Mode), Interface: request.Interface,
 		Filter: &agentv1.Filter{
 			Protocols:        append([]string(nil), request.Filter.Protocols...),
 			SourceCidrs:      append([]string(nil), request.Filter.SourceCIDRs...),

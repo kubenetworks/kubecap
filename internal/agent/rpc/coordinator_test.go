@@ -12,6 +12,7 @@ import (
 	"github.com/kubenetworks/kubecap/internal/capture"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestStreamCoordinatorBoundsCompletedHistoryAndRejectsDelayedStaleRPCs(t *testing.T) {
@@ -201,6 +202,111 @@ func coordinatorHistoryLength(coordinator *streamCoordinator) int {
 	return len(coordinator.sessions)
 }
 
+func TestCaptureRejectsDelayedStartAfterTombstoneExpiryWithoutAllocatingHistory(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	runs := 0
+	service := Service{Engine: engineFunc(func(_ context.Context, _ capture.Request, out chan<- capture.Event) error {
+		runs++
+		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		return nil
+	})}
+	service.coordinator.now = func() time.Time { return now }
+	request := validProtoRequest()
+	request.StartDeadline = timestamppb.New(now.Add(5 * time.Minute))
+	stream := &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return nil }}
+	if err := service.Capture(request, stream); err != nil {
+		t.Fatalf("fresh Capture: %v", err)
+	}
+
+	now = now.Add(defaultGenerationHistoryRetention + time.Minute)
+	service.coordinator.mu.Lock()
+	service.coordinator.reclaimCompletedLocked(now)
+	service.coordinator.mu.Unlock()
+	if got := coordinatorHistoryLength(&service.coordinator); got != 0 {
+		t.Fatalf("completed history length=%d after expiry, want zero", got)
+	}
+	if err := service.Capture(request, stream); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("delayed Capture error=%v, want DeadlineExceeded", err)
+	}
+	if runs != 1 {
+		t.Fatalf("engine runs=%d after delayed Capture, want only the fresh start", runs)
+	}
+	if got := coordinatorHistoryLength(&service.coordinator); got != 0 {
+		t.Fatalf("expired request allocated %d history entries before rejection", got)
+	}
+
+	freshSuccessor := validProtoRequest()
+	freshSuccessor.Generation = request.Generation + 1
+	freshSuccessor.StartDeadline = timestamppb.New(now.Add(5 * time.Minute))
+	if err := service.Capture(freshSuccessor, stream); err != nil {
+		t.Fatalf("fresh new-generation Capture after reclamation: %v", err)
+	}
+	if runs != 2 {
+		t.Fatalf("engine runs=%d, want fresh initial and successor starts", runs)
+	}
+}
+
+func TestCaptureValidatesStartDeadlineBeforeCoordinatorState(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	runs := 0
+	service := Service{Engine: engineFunc(func(_ context.Context, _ capture.Request, out chan<- capture.Event) error {
+		runs++
+		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		return nil
+	})}
+	service.coordinator.now = func() time.Time { return now }
+	tests := []struct {
+		name     string
+		deadline *timestamppb.Timestamp
+		code     codes.Code
+	}{
+		{name: "missing", code: codes.InvalidArgument},
+		{name: "invalid", deadline: &timestamppb.Timestamp{Seconds: 253402300800}, code: codes.InvalidArgument},
+		{name: "expired", deadline: timestamppb.New(now.Add(-time.Nanosecond)), code: codes.DeadlineExceeded},
+		{name: "unreasonably future", deadline: timestamppb.New(now.Add(10*time.Minute + time.Nanosecond)), code: codes.InvalidArgument},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := validProtoRequest()
+			request.StartDeadline = test.deadline
+			err := service.Capture(request, &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return nil }})
+			if status.Code(err) != test.code {
+				t.Fatalf("Capture error=%v, want %s", err, test.code)
+			}
+			if runs != 0 {
+				t.Fatalf("invalid deadline started engine %d times", runs)
+			}
+			if got := coordinatorHistoryLength(&service.coordinator); got != 0 {
+				t.Fatalf("invalid deadline allocated %d history entries", got)
+			}
+		})
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	request := validProtoRequest()
+	request.StartDeadline = timestamppb.New(now.Add(5 * time.Minute))
+	if err := service.Capture(request, &directCaptureStream{ctx: canceled, send: func(*agentv1.CaptureEvent) error { return nil }}); status.Code(err) != codes.Canceled {
+		t.Fatalf("canceled fresh Capture error=%v, want Canceled", err)
+	}
+	if got := coordinatorHistoryLength(&service.coordinator); got != 0 {
+		t.Fatalf("cancellation allocated %d history entries", got)
+	}
+}
+
+func TestStopCaptureAfterHistoryExpiryDoesNotAllocateOrRevive(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	service := Service{}
+	service.coordinator.now = func() time.Time { return now }
+	_, err := service.StopCapture(context.Background(), &agentv1.StopCaptureRequest{SessionId: "expired", Generation: 1})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("StopCapture error=%v, want FailedPrecondition", err)
+	}
+	if got := coordinatorHistoryLength(&service.coordinator); got != 0 {
+		t.Fatalf("StopCapture allocated %d history entries", got)
+	}
+}
+
 func TestCaptureHistoryCapacityIsResourceExhaustedWithoutEngineStart(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	service := Service{}
@@ -214,6 +320,7 @@ func TestCaptureHistoryCapacityIsResourceExhaustedWithoutEngineStart(t *testing.
 		return nil
 	})
 	request := validProtoRequest()
+	request.StartDeadline = timestamppb.New(now.Add(5 * time.Minute))
 	if err := service.Capture(request, &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return nil }}); err != nil {
 		t.Fatal(err)
 	}
