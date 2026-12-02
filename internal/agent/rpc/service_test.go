@@ -41,7 +41,7 @@ func (fakeEngine) Run(ctx context.Context, r capture.Request, out chan<- capture
 }
 
 func TestCaptureStreamsAndCancels(t *testing.T) {
-	client, cleanup := newBufconnClient(t, Service{Engine: fakeEngine{}})
+	client, cleanup := newBufconnClient(t, &Service{Engine: fakeEngine{}})
 	defer cleanup()
 	ctx, cancel := context.WithCancel(context.Background())
 	stream, err := client.Capture(ctx, validProtoRequest())
@@ -84,7 +84,7 @@ func TestGetInfo(t *testing.T) {
 		EBPF:         true,
 		Libpcap:      true,
 	}
-	client, cleanup := newBufconnClient(t, Service{Host: hostInfoFunc(func(context.Context) (capture.HostInfo, error) {
+	client, cleanup := newBufconnClient(t, &Service{Host: hostInfoFunc(func(context.Context) (capture.HostInfo, error) {
 		return want, nil
 	})})
 	defer cleanup()
@@ -99,7 +99,7 @@ func TestGetInfo(t *testing.T) {
 }
 
 func TestGetInfoProviderFailureIsUnavailable(t *testing.T) {
-	client, cleanup := newBufconnClient(t, Service{Host: hostInfoFunc(func(context.Context) (capture.HostInfo, error) {
+	client, cleanup := newBufconnClient(t, &Service{Host: hostInfoFunc(func(context.Context) (capture.HostInfo, error) {
 		return capture.HostInfo{}, errors.New("host unavailable")
 	})})
 	defer cleanup()
@@ -111,7 +111,7 @@ func TestGetInfoProviderFailureIsUnavailable(t *testing.T) {
 
 func TestCaptureRejectsMalformedRequestWithoutStartingEngine(t *testing.T) {
 	var runs atomic.Int32
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
 		runs.Add(1)
 		return nil
 	})})
@@ -130,7 +130,7 @@ func TestCaptureRejectsMalformedRequestWithoutStartingEngine(t *testing.T) {
 
 func TestCaptureRejectsInvalidModeWithoutStartingEngine(t *testing.T) {
 	var runs atomic.Int32
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
 		runs.Add(1)
 		return nil
 	})})
@@ -150,7 +150,7 @@ func TestCaptureRejectsInvalidModeWithoutStartingEngine(t *testing.T) {
 }
 
 func TestCapturePreservesEventOrderingAndStats(t *testing.T) {
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
 		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
 		out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}}
 		out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 2}}
@@ -209,7 +209,7 @@ func TestCaptureRequiresInfoHandshake(t *testing.T) {
 }
 
 func TestCaptureBatchesAt256Packets(t *testing.T) {
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
 		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
 		for sequence := uint64(1); sequence <= 257; sequence++ {
 			out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: sequence}}
@@ -240,7 +240,7 @@ func TestCaptureBatchesAt256Packets(t *testing.T) {
 
 func TestCaptureFlushesHeldPartialBatchOnTicker(t *testing.T) {
 	releaseEngine := make(chan struct{})
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(ctx context.Context, req capture.Request, out chan<- capture.Event) error {
 		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
 		out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: 1}}
 		select {
@@ -279,7 +279,7 @@ func TestCaptureFlushesHeldPartialBatchOnTicker(t *testing.T) {
 }
 
 func TestCapturePropagatesEngineError(t *testing.T) {
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(context.Context, capture.Request, chan<- capture.Event) error {
 		return errors.New("capture failed")
 	})})
 	defer cleanup()
@@ -296,7 +296,7 @@ func TestCapturePropagatesEngineError(t *testing.T) {
 func TestCaptureCancellationStopsEngine(t *testing.T) {
 	started := make(chan struct{})
 	stopped := make(chan struct{})
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, _ chan<- capture.Event) error {
 		close(started)
 		<-ctx.Done()
 		close(stopped)
@@ -774,11 +774,11 @@ func validProtoRequest() *agentv1.CaptureRequest {
 	}
 }
 
-func newBufconnClient(t *testing.T, service Service) (agentv1.AgentClient, func()) {
+func newBufconnClient(t *testing.T, service *Service) (agentv1.AgentClient, func()) {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
-	agentv1.RegisterAgentServer(server, &service)
+	agentv1.RegisterAgentServer(server, service)
 	go func() {
 		_ = server.Serve(listener)
 	}()

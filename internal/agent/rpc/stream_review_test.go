@@ -255,7 +255,7 @@ func TestStopCaptureAcknowledgesEngineCleanup(t *testing.T) {
 
 func TestCaptureLargeSnapshotsUseDefaultGRPCReceiveLimit(t *testing.T) {
 	const packetCount = 100
-	client, cleanup := newBufconnClient(t, Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
+	client, cleanup := newBufconnClient(t, &Service{Engine: engineFunc(func(_ context.Context, req capture.Request, out chan<- capture.Event) error {
 		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeLibpcap, LinkType: 1}}
 		for sequence := uint64(1); sequence <= packetCount; sequence++ {
 			out <- capture.Event{Packet: &capture.Packet{SessionID: req.SessionID, Generation: req.Generation, Sequence: sequence, Data: make([]byte, 65535)}}

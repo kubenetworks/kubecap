@@ -163,6 +163,27 @@ func (s *fixtureStore) StreamRaw(_ context.Context, filter clickhouse.PacketFilt
 	return nil
 }
 
+func (s *fixtureStore) StreamExport(_ context.Context, filter clickhouse.PacketFilter, emit func(clickhouse.ExportRecord) error) error {
+	s.mu.Lock()
+	selected := s.selected(clickhouse.PacketFilter{Namespace: filter.Namespace, SessionID: filter.SessionID, Generation: filter.Generation, From: filter.From, To: filter.To})
+	rawByKey := make(map[traffic.PacketKey]traffic.RawPacket, len(s.raw))
+	for _, raw := range s.raw {
+		rawByKey[raw.Key] = raw
+	}
+	s.mu.Unlock()
+	for _, record := range selected {
+		record := clickhouse.ExportRecord{Packet: record}
+		if raw, exists := rawByKey[record.Packet.Key]; exists {
+			raw.Data = append([]byte(nil), raw.Data...)
+			record.Raw = &raw
+		}
+		if err := emit(record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type browserHub struct {
 	mu          sync.Mutex
 	subscribers map[int]chan traffic.LiveEvent
