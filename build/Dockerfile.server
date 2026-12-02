@@ -5,7 +5,8 @@ COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG GOPROXY
-ARG KUBECAP_VERSION=dev
+ARG KUBECAP_VERSION
+RUN test -n "${KUBECAP_VERSION}" || { printf '%s\n' 'KUBECAP_VERSION is required; use the chart appVersion or explicit dev' >&2; exit 1; }
 RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/kubenetworks/kubecap/internal/buildinfo.Version=${KUBECAP_VERSION}" -o /out/kubecap-server ./cmd/kubecap-server
 
 FROM gcr.io/distroless/static-debian12:nonroot
