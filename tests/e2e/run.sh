@@ -598,6 +598,12 @@ else
   env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     kind create cluster --name "$CLUSTER_NAME" --config "$ROOT/tests/e2e/kind-config.yaml" --wait 120s
 fi
+# Kubernetes Localhost profiles must be installed by an administrator on each
+# node. Kind's disposable nodes receive the same reviewed chart file directly.
+kind get nodes --name "$CLUSTER_NAME" | while read -r node; do
+  docker cp "$ROOT/charts/kubecap/files/kubecap-agent-seccomp.json" "$node:/tmp/kubecap-agent-seccomp.json"
+  docker exec "$node" sh -c 'mkdir -p /var/lib/kubelet/seccomp/kubecap && cp /tmp/kubecap-agent-seccomp.json /var/lib/kubelet/seccomp/kubecap/kubecap-agent.json && rm /tmp/kubecap-agent-seccomp.json'
+done
 kind get kubeconfig --name "$CLUSTER_NAME" >"$ARTIFACTS/kubeconfig"
 chmod 600 "$ARTIFACTS/kubeconfig"
 export KUBECONFIG=$ARTIFACTS/kubeconfig

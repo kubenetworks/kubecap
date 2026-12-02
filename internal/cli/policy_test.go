@@ -269,6 +269,9 @@ func TestPolicyApplyAndDeleteSendCSRFAndOrigin(t *testing.T) {
 	var mutations []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/auth/token" {
+			if r.Header.Get("Origin") != serverURL(r) {
+				t.Errorf("CLI login Origin=%q, want %q", r.Header.Get("Origin"), serverURL(r))
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"identity": "alice", "csrfToken": "csrf-value"})
 			return
 		}

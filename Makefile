@@ -23,4 +23,5 @@ helm-test:
 	bash charts/kubecap/tests/render_test.sh
 
 e2e:
-	bash hack/e2e/run.sh
+	test -x tests/e2e/run.sh
+	bash tests/e2e/run.sh

@@ -282,9 +282,11 @@ func (c *policyClient) request(ctx context.Context, method, path, namespace stri
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	if method != http.MethodGet && path != "/api/v1/auth/token" {
+	if method != http.MethodGet {
 		request.Header.Set("Origin", c.base.Scheme+"://"+c.base.Host)
-		request.Header.Set("X-CSRF-Token", c.csrf)
+		if path != "/api/v1/auth/token" {
+			request.Header.Set("X-CSRF-Token", c.csrf)
+		}
 	}
 	if len(c.secureLoopbackCookies) != 0 {
 		jarCookies := map[string]bool{}

@@ -31,6 +31,8 @@ spec:
           securityContext:
             runAsUser: 0
             privileged: {{ .Values.agent.privileged }}
+            seccompProfile:
+{{ toYaml .Values.agent.seccompProfile | nindent 14 }}
             capabilities:
               add:
                 {{- range .Values.agent.capabilities }}
