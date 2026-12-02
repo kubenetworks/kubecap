@@ -143,6 +143,35 @@ func TestStreamCoordinatorCanceledSuccessorKeepsCleanupAndStaleOrdering(t *testi
 	thirdRelease()
 }
 
+type cancelOnSecondErrContext struct {
+	context.Context
+	calls int
+}
+
+func (c *cancelOnSecondErrContext) Err() error {
+	c.calls++
+	if c.calls == 2 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestStreamCoordinatorCancellationDoesNotAllocatePermanentEmptyHistory(t *testing.T) {
+	coordinator := streamCoordinator{historyCapacity: 1}
+	parent := &cancelOnSecondErrContext{Context: context.Background()}
+	if _, _, err := coordinator.start(parent, "canceled", 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation race error=%v", err)
+	}
+	if got := coordinatorHistoryLength(&coordinator); got != 0 {
+		t.Fatalf("cancellation left %d permanent empty history entries", got)
+	}
+	if _, release, err := coordinator.start(context.Background(), "new", 1); err != nil {
+		t.Fatalf("cancellation consumed capacity permanently: %v", err)
+	} else {
+		release()
+	}
+}
+
 func TestStreamCoordinatorConcurrentCompletionIsBounded(t *testing.T) {
 	coordinator := streamCoordinator{historyCapacity: 32, historyRetention: time.Hour}
 	var wait sync.WaitGroup
