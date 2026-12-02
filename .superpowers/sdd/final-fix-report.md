@@ -54,7 +54,15 @@ RED: the Finding 6 focused run failed on missing shared-budget APIs/configuratio
 
 GREEN: `go test ./internal/protocol ./internal/ingest ./internal/auth ./internal/serverapi` passed, including cross-Session pressure/reclamation, production metrics, never-revisited fake-clock expiry, capacity, and pre-TokenReview throttle tests. `go test -race ./internal/protocol ./internal/ingest ./internal/auth ./internal/serverapi` passed. The complete existing API security suite passed after the Router changes.
 
-## Findings 7–10 and must-fix minors
+## Finding 7 — timestamp-based ClickHouse TTL: FIXED
+
+Packets and raw payloads now use `TTL eventTime + ...`; protocol messages use `TTL messageTimestamp + ...`. The same columns are carried through all three `ALTER TABLE ... MODIFY TTL` statements. `PARTITION BY eventDate` remains unchanged. This prevents 23:59:59 records from becoming TTL-eligible at the following midnight.
+
+RED: `go test ./internal/storage/clickhouse -run TestMigrateCreatesConfiguredTTLBeforeAlter -v` failed on every CREATE and ALTER with the former `eventDate` TTL.
+
+GREEN: `go test ./internal/storage/clickhouse` passed. Real ClickHouse 25.8 `go test -tags=integration ./internal/storage/clickhouse -run TestMigrateTTLAndOrderKeys -v` passed initial and changed-TTL migration, timestamp expressions, daily partitions, and order keys. The test required the active Colima `DOCKER_HOST`, an isolated Docker config, and `TESTCONTAINERS_RYUK_DISABLED=true` because the macOS socket cannot be bind-mounted into Ryuk; the test terminated its own container successfully.
+
+## Findings 8–10 and must-fix minors
 
 In progress. No completion claim yet.
 

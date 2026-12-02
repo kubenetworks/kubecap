@@ -629,12 +629,12 @@ func TestMigrateTTLAndOrderKeys(t *testing.T) {
 	assertMigration := func(metadataHours, rawHours int) {
 		t.Helper()
 		tables := []struct {
-			name, orderKey string
-			ttlHours       int
+			name, orderKey, timestamp string
+			ttlHours                  int
 		}{
-			{"packets", "sessionID, generation, sequence", metadataHours},
-			{"packet_payloads", "sessionID, generation, sequence", rawHours},
-			{"protocol_messages", "sessionID, generation, flowID, messageSequence", metadataHours},
+			{"packets", "sessionID, generation, sequence", "eventTime", metadataHours},
+			{"packet_payloads", "sessionID, generation, sequence", "eventTime", rawHours},
+			{"protocol_messages", "sessionID, generation, flowID, messageSequence", "messageTimestamp", metadataHours},
 		}
 		for _, table := range tables {
 			var createQuery, orderKey string
@@ -647,7 +647,7 @@ func TestMigrateTTLAndOrderKeys(t *testing.T) {
 				fmt.Sprintf("toIntervalHour(%d)", table.ttlHours), fmt.Sprintf("INTERVAL %d HOUR", table.ttlHours))
 			for _, fragment := range []string{
 				"ENGINE = ReplacingMergeTree", "PARTITION BY eventDate",
-				fmt.Sprintf("TTL eventDate + INTERVAL %d HOUR", table.ttlHours),
+				fmt.Sprintf("TTL %s + INTERVAL %d HOUR", table.timestamp, table.ttlHours),
 			} {
 				if !strings.Contains(normalized, fragment) {
 					t.Errorf("%s schema %q does not contain %q", table.name, normalized, fragment)

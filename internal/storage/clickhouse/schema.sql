@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS packets (
 ) ENGINE = ReplacingMergeTree
 PARTITION BY eventDate
 ORDER BY (sessionID, generation, sequence)
-TTL eventDate + INTERVAL 168 HOUR DELETE;
+TTL eventTime + INTERVAL 168 HOUR DELETE;
 
 CREATE TABLE IF NOT EXISTS packet_payloads (
     eventTime DateTime64(9, 'UTC'),
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS packet_payloads (
 ) ENGINE = ReplacingMergeTree
 PARTITION BY eventDate
 ORDER BY (sessionID, generation, sequence)
-TTL eventDate + INTERVAL 24 HOUR DELETE;
+TTL eventTime + INTERVAL 24 HOUR DELETE;
 
 CREATE TABLE IF NOT EXISTS protocol_messages (
     messageTimestamp DateTime64(9, 'UTC'),
@@ -66,4 +66,4 @@ CREATE TABLE IF NOT EXISTS protocol_messages (
 ) ENGINE = ReplacingMergeTree
 PARTITION BY eventDate
 ORDER BY (sessionID, generation, flowID, messageSequence)
-TTL eventDate + INTERVAL 168 HOUR DELETE;
+TTL messageTimestamp + INTERVAL 168 HOUR DELETE;

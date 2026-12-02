@@ -103,16 +103,16 @@ func (s *Store) Migrate(ctx context.Context, metadataTTL, rawTTL time.Duration) 
 		}
 	}
 	alterations := []struct {
-		table string
-		hours int64
+		table, timestamp string
+		hours            int64
 	}{
-		{table: "packets", hours: metadataHours},
-		{table: "packet_payloads", hours: rawHours},
-		{table: "protocol_messages", hours: metadataHours},
+		{table: "packets", timestamp: "eventTime", hours: metadataHours},
+		{table: "packet_payloads", timestamp: "eventTime", hours: rawHours},
+		{table: "protocol_messages", timestamp: "messageTimestamp", hours: metadataHours},
 	}
 	for _, alteration := range alterations {
-		statement := fmt.Sprintf("ALTER TABLE %s MODIFY TTL eventDate + INTERVAL %d HOUR DELETE",
-			alteration.table, alteration.hours)
+		statement := fmt.Sprintf("ALTER TABLE %s MODIFY TTL %s + INTERVAL %d HOUR DELETE",
+			alteration.table, alteration.timestamp, alteration.hours)
 		if err := s.conn.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("update %s TTL: %w", alteration.table, err)
 		}
