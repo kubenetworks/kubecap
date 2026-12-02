@@ -19,6 +19,7 @@ import (
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	"github.com/kubenetworks/kubecap/internal/auth"
+	"github.com/kubenetworks/kubecap/internal/buildinfo"
 	"github.com/kubenetworks/kubecap/internal/controller"
 	"github.com/kubenetworks/kubecap/internal/ingest"
 	"github.com/kubenetworks/kubecap/internal/observability"
@@ -145,7 +146,7 @@ func run(parent context.Context, listen string) (result error) {
 	}
 	agentClient, err := controller.NewAgentClient(controller.AgentClientConfig{
 		CAPath: filepath.Join(tlsDir, "ca.crt"), CertPath: filepath.Join(tlsDir, "client.crt"), KeyPath: filepath.Join(tlsDir, "client.key"),
-		Port: agentPort, Metrics: metrics, Version: environmentDefault("KUBECAP_VERSION", "dev"),
+		Port: agentPort, Metrics: metrics, Version: buildinfo.VersionFromEnvironment(),
 	})
 	if err != nil {
 		return err

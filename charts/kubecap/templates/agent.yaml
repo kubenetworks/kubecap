@@ -42,6 +42,8 @@ spec:
             - name: grpc
               containerPort: {{ .Values.agent.port }}
           env:
+            - name: KUBECAP_VERSION
+              value: {{ include "kubecap.releaseVersion" . | quote }}
             - name: NODE_NAME
               valueFrom:
                 fieldRef:

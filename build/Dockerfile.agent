@@ -4,7 +4,8 @@ COPY go.mod go.sum ./
 COPY . .
 ARG TARGETARCH
 ARG GOPROXY
-RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/kubecap-agent ./cmd/kubecap-agent
+ARG KUBECAP_VERSION=dev
+RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/kubenetworks/kubecap/internal/buildinfo.Version=${KUBECAP_VERSION}" -o /out/kubecap-agent ./cmd/kubecap-agent
 
 FROM debian:bookworm-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tcpdump util-linux iproute2 && rm -rf /var/lib/apt/lists/*

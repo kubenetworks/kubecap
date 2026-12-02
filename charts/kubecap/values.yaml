@@ -1,3 +1,6 @@
+# Empty uses Chart.yaml appVersion for both endpoints. Override only when the
+# deployed images intentionally carry a different, compatible release identity.
+releaseVersion: ""
 server:
   replicas: 1
   image:

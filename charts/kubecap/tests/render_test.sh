@@ -13,9 +13,10 @@ helm template kubecap "$CHART" --namespace kubecap-system \
   --set clickhouse.embedded.enabled=true --set agent.privileged=true >"$TMP/embedded.yaml"
 helm template kubecap "$CHART" --namespace kubecap-system \
   --set clickhouse.dsn=tcp://clickhouse.database.svc:19000 \
-  --set server.service.port=18080 --set server.adminPort=19090 --set agent.port=19443 >"$TMP/custom.yaml"
+  --set server.service.port=18080 --set server.adminPort=19090 --set agent.port=19443 \
+  --set releaseVersion=2.0.0 >"$TMP/custom.yaml"
 
-python3 - "$TMP/external.yaml" "$TMP/embedded.yaml" "$TMP/custom.yaml" "$CHART/files/kubecap-agent-seccomp.json" <<'PY'
+python3 - "$TMP/external.yaml" "$TMP/embedded.yaml" "$TMP/custom.yaml" "$CHART/files/kubecap-agent-seccomp.json" "$CHART/Chart.yaml" <<'PY'
 import json
 import sys
 import yaml
@@ -48,6 +49,10 @@ assert server_container["resources"] == {
     "limits": {"cpu": "1", "memory": "1Gi"},
 }
 server_env = {item["name"]: item for item in server_container["env"]}
+with open(sys.argv[5], encoding="utf-8") as stream:
+    app_version = str(yaml.safe_load(stream)["appVersion"])
+assert app_version != "dev"
+assert server_env["KUBECAP_VERSION"]["value"] == app_version
 assert server_env["INGEST_QUEUE_SIZE"]["value"] == "10000"
 assert server_env["CLICKHOUSE_BATCH_SIZE"]["value"] == "5000"
 assert server_env["CLICKHOUSE_BATCH_INTERVAL"]["value"] == "500ms"
@@ -68,6 +73,8 @@ assert agent_pod["hostPID"] is True
 assert agent_pod["hostNetwork"] is True
 assert agent_pod["nodeSelector"]["kubernetes.io/os"] == "linux"
 agent_container = container(agent, "agent")
+agent_env = {item["name"]: item for item in agent_container["env"]}
+assert agent_env["KUBECAP_VERSION"]["value"] == app_version
 expected_caps = ["SYS_ADMIN", "SYS_PTRACE", "NET_RAW", "NET_ADMIN", "BPF", "PERFMON", "SYS_RESOURCE", "IPC_LOCK"]
 assert agent_container["securityContext"]["capabilities"]["add"] == expected_caps
 assert agent_container["securityContext"]["privileged"] is False
@@ -135,7 +142,10 @@ custom_server = container(one(custom, "Deployment", "kubecap-server"), "server")
 assert custom_server["args"] == ["--listen=:18080"]
 custom_server_env = {item["name"]: item for item in custom_server["env"]}
 assert custom_server_env["AGENT_PORT"]["value"] == "19443"
+assert custom_server_env["KUBECAP_VERSION"]["value"] == "2.0.0"
 custom_agent = container(one(custom, "DaemonSet", "kubecap-agent"), "agent")
+custom_agent_env = {item["name"]: item for item in custom_agent["env"]}
+assert custom_agent_env["KUBECAP_VERSION"]["value"] == "2.0.0"
 assert custom_agent["args"] == ["--listen=:19443"]
 custom_policy = one(custom, "NetworkPolicy", "kubecap-server")
 custom_ingress = {port["port"] for rule in custom_policy["spec"]["ingress"] for port in rule.get("ports", [])}

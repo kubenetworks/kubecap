@@ -5,7 +5,8 @@ COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG GOPROXY
-RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/kubecap-server ./cmd/kubecap-server
+ARG KUBECAP_VERSION=dev
+RUN GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/kubenetworks/kubecap/internal/buildinfo.Version=${KUBECAP_VERSION}" -o /out/kubecap-server ./cmd/kubecap-server
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/kubecap-server /usr/local/bin/kubecap-server
