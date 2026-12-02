@@ -37,8 +37,6 @@ spec:
             - name: metrics
               containerPort: {{ .Values.server.adminPort }}
           env:
-            - name: KUBECAP_VERSION
-              value: {{ include "kubecap.releaseVersion" . | quote }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

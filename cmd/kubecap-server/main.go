@@ -147,7 +147,7 @@ func run(parent context.Context, listen string) (result error) {
 	}
 	agentClient, err := controller.NewAgentClient(controller.AgentClientConfig{
 		CAPath: filepath.Join(tlsDir, "ca.crt"), CertPath: filepath.Join(tlsDir, "client.crt"), KeyPath: filepath.Join(tlsDir, "client.key"),
-		Port: agentPort, Metrics: metrics, Version: buildinfo.VersionFromEnvironment(),
+		Port: agentPort, Metrics: metrics, Version: buildinfo.LinkedVersion(),
 	})
 	if err != nil {
 		return err

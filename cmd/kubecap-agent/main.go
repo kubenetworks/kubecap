@@ -59,7 +59,7 @@ func run(ctx context.Context, listen string) error {
 	engine := agent.Composite{EBPF: ebpfEngine, Libpcap: libpcapEngine, Capabilities: capture.Capabilities{EBPF: btfErr == nil, Libpcap: hasLibpcap}}
 	kernel, _ := exec.CommandContext(ctx, "uname", "-r").Output()
 	service := &agentrpc.Service{Engine: engine, Host: hostInfo{value: capture.HostInfo{
-		Version: buildinfo.VersionFromEnvironment(), Node: os.Getenv("NODE_NAME"), Kernel: strings.TrimSpace(string(kernel)),
+		Version: buildinfo.LinkedVersion(), Node: os.Getenv("NODE_NAME"), Kernel: strings.TrimSpace(string(kernel)),
 		Architecture: runtime.GOARCH, BTF: btfErr == nil, EBPF: btfErr == nil, Libpcap: hasLibpcap,
 	}}}
 	server, err := agentrpc.NewServer(service, filepath.Join(tlsDir, "ca.crt"), filepath.Join(tlsDir, "tls.crt"), filepath.Join(tlsDir, "tls.key"))

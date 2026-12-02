@@ -699,16 +699,20 @@ func TestAgentClientNegotiatesVersionBeforeCapture(t *testing.T) {
 }
 
 func TestAgentClientHandshakesSharedReleaseAndRejectsMixedMajor(t *testing.T) {
-	t.Setenv("KUBECAP_VERSION", "0.1.0")
+	originalVersion := buildinfo.Version
+	buildinfo.Version = "0.1.0"
+	t.Cleanup(func() { buildinfo.Version = originalVersion })
+	// A stale deployment override must not relabel either actual binary.
+	t.Setenv("KUBECAP_VERSION", "9.9.9")
 	pki := newControllerPKI(t)
 	engine := agentEngineFunc(func(_ context.Context, _ capture.Request, events chan<- capture.Event) error {
 		events <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
 		return nil
 	})
-	matchingPort := startControllerAgentWithVersion(t, pki, agentrpc.AgentURI, engine, buildinfo.VersionFromEnvironment())
+	matchingPort := startControllerAgentWithVersion(t, pki, agentrpc.AgentURI, engine, buildinfo.LinkedVersion())
 	client, err := NewAgentClient(AgentClientConfig{
 		CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath,
-		Port: matchingPort, Version: buildinfo.VersionFromEnvironment(),
+		Port: matchingPort, Version: buildinfo.LinkedVersion(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -732,7 +736,7 @@ func TestAgentClientHandshakesSharedReleaseAndRejectsMixedMajor(t *testing.T) {
 	mixedPort := startControllerAgentWithVersion(t, pki, agentrpc.AgentURI, engine, "1.0.0")
 	mixedClient, err := NewAgentClient(AgentClientConfig{
 		CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath,
-		Port: mixedPort, Version: buildinfo.VersionFromEnvironment(),
+		Port: mixedPort, Version: buildinfo.LinkedVersion(),
 	})
 	if err != nil {
 		t.Fatal(err)
