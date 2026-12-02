@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+RELEASE_VERSION=${KUBECAP_VERSION:-$("$ROOT/hack/release-version.sh")}
 CLUSTER_NAME=${KUBECAP_E2E_CLUSTER_NAME:-kubecap-e2e}
 ARTIFACTS=${KUBECAP_E2E_ARTIFACTS:-$(mktemp -d "${TMPDIR:-/tmp}/kubecap-e2e.XXXXXX")}
 KEEP=${KUBECAP_E2E_KEEP:-0}
@@ -101,8 +102,8 @@ if [[ $PERFORMANCE == 1 ]]; then
 fi
 
 if [[ $SKIP_BUILD != 1 ]]; then
-  docker build --platform "linux/$(go env GOARCH)" --build-arg GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} -f "$ROOT/build/Dockerfile.server" -t kubecap-server:test "$ROOT"
-  docker build --platform "linux/$(go env GOARCH)" --build-arg GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} -f "$ROOT/build/Dockerfile.agent" -t kubecap-agent:test "$ROOT"
+  docker build --platform "linux/$(go env GOARCH)" --build-arg GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} --build-arg KUBECAP_VERSION="$RELEASE_VERSION" -f "$ROOT/build/Dockerfile.server" -t kubecap-server:test "$ROOT"
+  docker build --platform "linux/$(go env GOARCH)" --build-arg GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} --build-arg KUBECAP_VERSION="$RELEASE_VERSION" -f "$ROOT/build/Dockerfile.agent" -t kubecap-agent:test "$ROOT"
 fi
 
 WORKLOAD_SRC=$(mktemp -d "${TMPDIR:-/tmp}/kubecap-workload.XXXXXX")

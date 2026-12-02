@@ -23,6 +23,7 @@ import (
 	agentv1 "github.com/kubenetworks/kubecap/api/agent/v1"
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
 	agentrpc "github.com/kubenetworks/kubecap/internal/agent/rpc"
+	"github.com/kubenetworks/kubecap/internal/buildinfo"
 	"github.com/kubenetworks/kubecap/internal/capture"
 	"github.com/kubenetworks/kubecap/internal/ingest"
 	"github.com/kubenetworks/kubecap/internal/traffic"
@@ -694,6 +695,55 @@ func TestAgentClientNegotiatesVersionBeforeCapture(t *testing.T) {
 	}
 	if captures.Load() != 0 {
 		t.Fatalf("incompatible Agent started %d captures", captures.Load())
+	}
+}
+
+func TestAgentClientHandshakesSharedReleaseAndRejectsMixedMajor(t *testing.T) {
+	t.Setenv("KUBECAP_VERSION", "0.1.0")
+	pki := newControllerPKI(t)
+	engine := agentEngineFunc(func(_ context.Context, _ capture.Request, events chan<- capture.Event) error {
+		events <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF, LinkType: 1}}
+		return nil
+	})
+	matchingPort := startControllerAgentWithVersion(t, pki, agentrpc.AgentURI, engine, buildinfo.VersionFromEnvironment())
+	client, err := NewAgentClient(AgentClientConfig{
+		CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath,
+		Port: matchingPort, Version: buildinfo.VersionFromEnvironment(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.Capture(context.Background(), "127.0.0.1", validAgentRequest())
+	if err != nil {
+		t.Fatalf("identical chart releases did not negotiate: %v", err)
+	}
+	if stream.Info.Mode != capture.ModeEBPF {
+		t.Fatalf("matching handshake Info=%#v", stream.Info)
+	}
+	select {
+	case err, ok := <-stream.Err:
+		if ok {
+			t.Fatalf("matching handshake terminal error=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("matching handshake stream did not terminate")
+	}
+
+	mixedPort := startControllerAgentWithVersion(t, pki, agentrpc.AgentURI, engine, "1.0.0")
+	mixedClient, err := NewAgentClient(AgentClientConfig{
+		CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath,
+		Port: mixedPort, Version: buildinfo.VersionFromEnvironment(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mixedClient.Capture(context.Background(), "127.0.0.1", validAgentRequest())
+	var incompatible *AgentCompatibilityError
+	if !errors.As(err, &incompatible) {
+		t.Fatalf("mixed release error=%v, want AgentCompatibilityError", err)
+	}
+	if incompatible.ServerVersion != "0.1.0" || incompatible.AgentVersion != "1.0.0" {
+		t.Fatalf("mixed release identities=%#v", incompatible)
 	}
 }
 

@@ -1,5 +1,7 @@
 .PHONY: test test-integration build-cli build-images generate-bpf helm-test e2e
 
+VERSION ?= $(shell ./hack/release-version.sh)
+
 test:
 	go test ./...
 
@@ -12,8 +14,8 @@ build-cli:
 	CGO_ENABLED=0 go build -o bin/kubectl-cap ./cmd/kubectl-cap
 
 build-images:
-	docker build -f build/Dockerfile.server -t kubecap-server:test .
-	docker build -f build/Dockerfile.agent -t kubecap-agent:test .
+	docker build --build-arg KUBECAP_VERSION=$(VERSION) -f build/Dockerfile.server -t kubecap-server:test .
+	docker build --build-arg KUBECAP_VERSION=$(VERSION) -f build/Dockerfile.agent -t kubecap-agent:test .
 
 generate-bpf:
 	go generate ./internal/agent/ebpf
