@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Go unit and race tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Unit tests
+        run: go test ./... -count=1
+      - name: Race tests
+        run: go test -race ./... -count=1 -timeout=15m
+      - name: Vet
+        run: go vet ./...
+
+  integration:
+    name: ClickHouse integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check Docker
+        run: docker info
+      - name: Run real-container integration tests
+        run: go test -tags=integration ./... -count=1 -timeout=20m
+
+  web:
+    name: Web unit, build, and browser tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: true
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked dependencies
+        run: npm --prefix web ci
+      - name: Web unit tests
+        run: npm --prefix web test -- --run
+      - name: Production build and embedded-artifact check
+        run: |
+          npm --prefix web run build
+          git diff --exit-code -- web/dist
+      - name: Install Chromium
+        run: npx --prefix web playwright install --with-deps chromium
+      - name: Browser end-to-end tests
+        run: npm --prefix web run test:e2e
+      - name: Prepare browser diagnostics
+        if: always()
+        run: |
+          if [[ -d web/playwright-report ]]; then cp -a web/playwright-report /tmp/kubecap-playwright-report; fi
+          if [[ -d web/test-results ]]; then cp -a web/test-results /tmp/kubecap-playwright-results; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-test-diagnostics
+          path: |
+            /tmp/kubecap-playwright-report
+            /tmp/kubecap-playwright-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  e2e:
+    name: Three-node Kind end-to-end tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      KUBECAP_E2E_ARTIFACTS: /tmp/kubecap-e2e-ci
+      KUBECAP_E2E_CLUSTER_NAME: kubecap-e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install Kind and kubectl without creating a cluster
+        uses: helm/kind-action@v1.12.0
+        with:
+          install_only: true
+          version: v0.30.0
+      - uses: azure/setup-helm@v4.3.1
+        with:
+          version: v3.18.4
+      - name: Install packet capture reader
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes tcpdump
+      - name: Check Docker
+        run: docker info
+      - name: Run Kind functional and security suite
+        run: bash tests/e2e/run.sh
+      - name: Prepare non-secret e2e diagnostics
+        if: always()
+        run: |
+          mkdir -p /tmp/kubecap-e2e-report
+          if [[ -d "$KUBECAP_E2E_ARTIFACTS/logs" ]]; then
+            cp -a "$KUBECAP_E2E_ARTIFACTS/logs" /tmp/kubecap-e2e-report/
+          fi
+          for file in "$KUBECAP_E2E_ARTIFACTS"/*.txt "$KUBECAP_E2E_ARTIFACTS"/*.json "$KUBECAP_E2E_ARTIFACTS"/*resources.yaml; do
+            [[ -f $file ]] && cp "$file" /tmp/kubecap-e2e-report/
+          done
+          # Never upload kubeconfig, private keys, bearer tokens, or captured PCAP payloads.
+          rm -f /tmp/kubecap-e2e-report/kubeconfig /tmp/kubecap-e2e-report/*.pem
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kind-e2e-diagnostics
+          path: /tmp/kubecap-e2e-report
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove Kind cluster
+        if: always()
+        run: kind delete cluster --name "$KUBECAP_E2E_CLUSTER_NAME"
