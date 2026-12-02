@@ -65,7 +65,14 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 	}
 	ctx, release, err := s.coordinator.start(stream.Context(), converted.SessionID, converted.Generation)
 	if err != nil {
-		return status.Error(codes.FailedPrecondition, err.Error())
+		code := codes.FailedPrecondition
+		switch {
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			code = contextCode(err)
+		case errors.Is(err, errGenerationHistoryFull):
+			code = codes.ResourceExhausted
+		}
+		return status.Error(code, err.Error())
 	}
 	defer release()
 	events := make(chan capture.Event, 256)
