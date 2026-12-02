@@ -233,6 +233,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const [gapMessage, setGapMessage] = useState(initialGap?.type === 'gap' ? `Live data gap after sequence ${initialGap.lastSequence}; recovering over HTTP…` : '');
   const [lastGap, setLastGap] = useState<Extract<LiveEvent, { type: 'gap' }> | null>(initialGap?.type === 'gap' ? initialGap : null);
   const [exportPending, setExportPending] = useState(false);
+  const exportRequest = useRef(0);
   const [exportMessage, setExportMessage] = useState('');
   const [exportFrom, setExportFrom] = useState(() => inputTime(new Date(Date.now() - 15 * 60_000)));
   const [exportTo, setExportTo] = useState(() => inputTime(new Date()));
@@ -466,8 +467,15 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     void querySnapshot({ ...appliedFilters, namespace: activeNamespace, session: session || undefined, limit: 200 });
   }, [activeNamespace, appliedFilters, auth, preview, querySnapshot, session]);
 
+  function invalidateExport() {
+    exportRequest.current += 1;
+    setExportPending(false);
+    setExportMessage('');
+  }
+
   function invalidateAuthorizedState() {
     authGeneration.current += 1;
+    invalidateExport();
     detailRequest.current += 1;
     queryGeneration.current += 1;
     resourceRequest.current += 1;
@@ -493,8 +501,6 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     setSessions([]);
     setWorkloads([]);
     setPolicies([]);
-    setExportPending(false);
-    setExportMessage('');
   }
 
   async function handleLogin(token: string) {
@@ -540,7 +546,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       setPolicies([]);
       setMessages([]);
       setMessageError('');
-      setExportMessage('');
+      invalidateExport();
     }
     setActiveNamespace(nextNamespace);
     setAppliedFilters(draftFilter(draft));
@@ -595,6 +601,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     event.preventDefault();
     if (!auth || !session) return;
     const generation = authGeneration.current;
+    const request = ++exportRequest.current;
     setExportPending(true);
     setExportMessage('');
     try {
@@ -605,7 +612,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         namespace: activeNamespace, session, generation: appliedFilters.generation,
         from: from.toISOString(), to: to.toISOString(),
       }, auth.csrfToken);
-      if (generation !== authGeneration.current) return;
+      if (generation !== authGeneration.current || request !== exportRequest.current) return;
       const href = URL.createObjectURL(result.blob);
       const anchor = document.createElement('a');
       anchor.href = href;
@@ -623,13 +630,13 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         ? `PCAP export ready with warnings: ${warnings.join('; ')}. The download contains only available authorized raw packets.`
         : 'PCAP export ready. The download includes only authorized raw packets.');
     } catch (cause) {
-      if (generation === authGeneration.current) {
+      if (generation === authGeneration.current && request === exportRequest.current) {
         setExportMessage(cause instanceof ApiError && cause.status === 403
           ? 'PCAP export requires viewpayload permission.'
           : `PCAP export failed: ${errorText(cause)}`);
       }
     } finally {
-      if (generation === authGeneration.current) setExportPending(false);
+      if (generation === authGeneration.current && request === exportRequest.current) setExportPending(false);
     }
   }
 
@@ -671,7 +678,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         <form className="filter-panel" onSubmit={applyFilters}>
           <div className="filter-primary">
             <label>Namespace<input value={namespace} onChange={(event) => setNamespace(event.target.value)} required /></label>
-            <label>Capture session<select data-testid="capture-session" value={session} onChange={(event) => { setSession(event.target.value); setSelected(null); }}>
+            <label>Capture session<select data-testid="capture-session" value={session} onChange={(event) => { invalidateExport(); setSession(event.target.value); setSelected(null); }}>
               <option value="">All sessions (live off)</option>
               {session && !sessions.some((item) => item.status.sessionID === session) && <option value={session}>{session}</option>}
               {sessions.filter((item) => item.status.sessionID).map((item) => <option key={item.metadata.name} value={item.status.sessionID}>{item.metadata.name} · {item.status.sessionID}</option>)}
