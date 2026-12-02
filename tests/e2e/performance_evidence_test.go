@@ -702,6 +702,63 @@ func (e *clusterEnv) IngestQueueCapacity(t *testing.T) int {
 	return 10000
 }
 
+func kernelMatrixDocument(t *testing.T) string {
+	t.Helper()
+	_, filename, _, _ := runtime.Caller(0)
+	root := filepath.Join(filepath.Dir(filename), "..", "..")
+	data, err := os.ReadFile(filepath.Join(root, "tests", "e2e", "kernel-matrix.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestKernelMatrixKindProcedureSelectsExistingCaptureTests(t *testing.T) {
+	document := kernelMatrixDocument(t)
+	if strings.Contains(document, "TestForcedEBPFAndLibpcapCapture") {
+		t.Fatal("kernel matrix selects a nonexistent combined capture test")
+	}
+	selection := "-run 'TestEBPFCapturesHTTPDNSTCPAndUDP|TestForcedLibpcapCapture'"
+	if !strings.Contains(document, selection) {
+		t.Fatalf("kernel matrix does not select the existing forced-eBPF/libpcap tests %s", selection)
+	}
+}
+
+func TestKernelMatrixProcedureRejectsNoTestsToRun(t *testing.T) {
+	document := kernelMatrixDocument(t)
+	const opening = "```bash\n"
+	start := strings.Index(document, opening)
+	if start < 0 {
+		t.Fatal("kernel matrix has no bash procedure")
+	}
+	procedure := document[start+len(opening):]
+	end := strings.Index(procedure, "```")
+	if end < 0 {
+		t.Fatal("kernel matrix bash procedure is not terminated")
+	}
+	procedure = procedure[:end]
+	artifacts := t.TempDir()
+	procedurePath := filepath.Join(artifacts, "procedure.sh")
+	if err := os.WriteFile(procedurePath, []byte(procedure), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(artifacts, "bin")
+	if err := os.Mkdir(fakeBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeGo := "#!/bin/sh\nprintf 'testing: warning: no tests to run\\nPASS\\nok example [no tests to run]\\n'\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte(fakeGo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("bash", procedurePath)
+	command.Dir = artifacts
+	command.Env = append(os.Environ(), "PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	output, err := command.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "kernel-matrix command ran no tests") {
+		t.Fatalf("successful no-op selection was not rejected: error=%v output=%s", err, output)
+	}
+}
+
 func TestPerformanceWrapperDispositionRequiresEligibleAcceptanceAndOverload(t *testing.T) {
 	_, filename, _, _ := runtime.Caller(0)
 	script := filepath.Join(filepath.Dir(filename), "run.sh")
@@ -712,9 +769,10 @@ func TestPerformanceWrapperDispositionRequiresEligibleAcceptanceAndOverload(t *t
 		want       string
 	}{
 		{name: "smoke", want: "NOT VERIFIED"},
-		{name: "failed acceptance", acceptance: `{"acceptancePass":false}`, overload: `{"overloadPass":true}`, want: "NOT VERIFIED"},
-		{name: "failed overload", acceptance: `{"acceptancePass":true}`, overload: `{"overloadPass":false}`, want: "NOT VERIFIED"},
-		{name: "eligible pass", acceptance: `{"acceptancePass":true}`, overload: `{"overloadPass":true}`, want: "PASS"},
+		{name: "failed acceptance", acceptance: `{"acceptancePass":false}`, overload: `{"overloadEligible":true,"overloadPass":true}`, want: "NOT VERIFIED"},
+		{name: "failed overload", acceptance: `{"acceptancePass":true}`, overload: `{"overloadEligible":true,"overloadPass":false}`, want: "NOT VERIFIED"},
+		{name: "nondefault but otherwise passing overload", acceptance: `{"acceptancePass":true}`, overload: `{"overloadEligible":false,"overloadPass":true,"requestedOverloadDuration":"20s","requestedOverloadPPS":50000}`, want: "NOT VERIFIED"},
+		{name: "eligible pass", acceptance: `{"acceptancePass":true}`, overload: `{"overloadEligible":true,"overloadPass":true,"requestedOverloadDuration":"1m30s","requestedOverloadPPS":50000}`, want: "PASS"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			artifacts := t.TempDir()

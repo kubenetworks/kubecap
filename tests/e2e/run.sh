@@ -24,6 +24,7 @@ performance_disposition() {
     printf 'PASS\n'
   elif [[ -f $ARTIFACTS/performance-acceptance.json && -f $ARTIFACTS/performance-overload.json ]] &&
     grep -Eq '"acceptancePass"[[:space:]]*:[[:space:]]*true' "$ARTIFACTS/performance-acceptance.json" &&
+    grep -Eq '"overloadEligible"[[:space:]]*:[[:space:]]*true' "$ARTIFACTS/performance-overload.json" &&
     grep -Eq '"overloadPass"[[:space:]]*:[[:space:]]*true' "$ARTIFACTS/performance-overload.json"; then
     printf 'PASS\n'
   else
