@@ -177,3 +177,43 @@ GREEN: all 55 Vitest tests passed across seven files. `npm --prefix web run buil
 - To avoid external network stalls, the Kind builds used a read-only local proxy over the host's existing Go module cache and the previously downloaded identical pinned ingress-nginx v1.12.1 manifest. No test duration, rate, workload, assertion, or acceptance gate was changed. Earlier stopped/download-failed setup attempts are not counted as passes. The successful Kind runs cleaned up their clusters; the functional evidence directory and targeted screenshot/JSON were preserved before cleanup.
 
 All requested kernel-matrix rows other than the executed arm64 Linux 6.8 Kind path remain NOT VERIFIED. Wireshark GUI/CLI remains NOT VERIFIED; only tcpdump was executed. The real ClickHouse integration package and real-cluster uninstall were not rerun in this final increment, so no new result is claimed for them. No B/C/D implementation is included.
+
+## Integration defect remediation — Capture replay, linked identity, export invalidation
+
+The clean base was `c555b0cb51988b621684507c34a9f5bb878fc3fb`. Implementation increments are `8dd02e1` (Capture start deadlines), `a9e64e4` (authoritative linked identity), `13198a2` (export epochs), and `ca50bde` (e2e fallback-image identity).
+
+### Delayed Capture revival after tombstone expiry: FIXED
+
+Versioned `CaptureRequest` protobuf field 14 is a `google.protobuf.Timestamp` Server-issued start deadline. The controller creates it with `time.Now()` only after the GetInfo compatibility handshake and immediately before the Capture RPC. Its five-minute TTL and the Agent's ten-minute maximum-future bound provide a documented clock-synchronization requirement of less than five minutes in either direction. The Agent rejects missing, malformed, expired, and unreasonably-future deadlines before request conversion or coordinator lookup/allocation. An expired delayed start therefore cannot recreate a reclaimed Session; fresh and newer-generation starts retain the existing monotonic arbitration, ten-minute bounded tombstones, capacity refusal, and cancellation behavior. StopCapture remains deadline-free because it cannot create state; unknown/expired Sessions still return FailedPrecondition without allocating history.
+
+RED: the new replay/deadline tests initially did not compile because `StartDeadline` was absent. After regenerating the bindings, the delayed request restarted the completed engine and returned nil instead of DeadlineExceeded; missing/invalid/expired/future cases consulted stale state, and cancellation left history. The controller conversion test was RED on the missing issuance API and TTL.
+
+GREEN: focused replay/deadline/stop/controller tests and real matching mTLS Capture handshakes passed. Full `go test ./internal/agent/rpc ./internal/controller` and `go test -race` for both packages passed. `go run github.com/bufbuild/buf/cmd/buf@v1.47.2 generate` refreshed the committed protobuf binding in place.
+
+### Release identity describes actual binaries: FIXED
+
+`buildinfo.LinkedVersion()` now returns only the ldflags-linked value; runtime `KUBECAP_VERSION` is ignored by both production entrypoints. Helm no longer injects `KUBECAP_VERSION`, and the chart's `releaseVersion` deployment knob/helper was removed. Docker still requires an explicit build argument. Make and the e2e entrypoint inject Chart.appVersion `0.1.0` by default and honor explicit build-time overrides. The secondary invalid-eBPF Agent image now receives the same e2e ldflags identity rather than depending on a Helm runtime override.
+
+RED: the linked-identity test failed because the environment-aware API replaced the linked value. Helm assertions failed on the injected Server identity. After removing it, the real functional run RED at `TestAutoFallsBackToLibpcap`: the replacement Agent had actually been linked as `dev`, exposing the old harness's hidden reliance on runtime relabeling. A chart/build assertion for that secondary binary was also RED before `ca50bde`.
+
+GREEN: buildinfo and actual mTLS matching/mixed-major tests passed, with a false runtime environment value present. Helm lint/render assertions cover cached/default tags and independently overridden `cached-old`/`independent-new` tags, require no runtime identity variable, and verify both normal and fallback e2e build identities. All four production entrypoints built. The subsequent clean Kind fallback test passed in 6.89 seconds.
+
+On the preserved Kind cluster, a real Agent image linked as `1.0.0` produced `Ready=False`, `reason=AgentIncompatible` on both target Sessions with the exact message `incompatible Agent version "1.0.0"; Server version "0.1.0-e2e" requires the same release major`. Restoring the matching Agent returned both Sessions to `Ready=True` while the Server deliberately carried runtime `KUBECAP_VERSION=9.9.9`, proving the false environment identity was ignored. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.rUePxX/mixed-release.json` and `linked-release.json`.
+
+### In-flight browser exports are epoch-invalidated: FIXED
+
+A dedicated export request epoch is captured for every export and incremented by centralized login/logout identity invalidation, namespace changes, and explicit Session selection. Success, error, and finally paths all require both the auth generation and export epoch. Stale completions cannot create/click a download, set a message, or change pending state; a newer current export remains independent. API payload permission, CSRF, and Server-side authorization code was not changed.
+
+RED: six delayed success/failure cases were run across namespace, Session, and logout. The namespace and Session success cases created stale object URLs; their failure cases repopulated `PCAP export failed` after the transition. All four were RED before the fix; the existing logout auth guard passed its two cases.
+
+GREEN: all six cases plus old-identity relogin and current PCAP warning/download coverage passed. Full Vitest passed 61/61 across seven files. TypeScript/Vite production build passed and refreshed `web/dist`; both production-Router Playwright flows passed, including authorized PCAP and viewpayload denial behavior.
+
+### Integration verification evidence
+
+- `go test ./...`, `go vet ./...`, and full `go test -race ./...` passed. Focused changed-package race tests also passed. `make helm-test`, all four entrypoint builds, and `git diff --check` passed.
+- Clean default functional/security `tests/e2e/run.sh` passed all selected tests in 266.512 seconds with a non-chart `KUBECAP_VERSION=0.1.0-e2e` build override. This includes rollout, eBPF HTTP/DNS/TCP/UDP, forced libpcap, real fallback, hostNetwork rejection, raw-disabled/mixed-link exports, RBAC/CLI, HTTPS forwarding, Agent restart/TC cleanup, ClickHouse recovery, and tcpdump PCAP reading. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e.rUePxX`.
+- The earlier unreachable-proxy setup attempt and the functional attempt with the development-linked fallback Agent are not counted as passes. Only the clean 266.512-second run is functional evidence. The local read-only module proxy and previously downloaded pinned ingress manifest changed no test duration, workload, assertion, or acceptance gate.
+- Full default acceptance+overload passed in 2051.538 seconds on three-node Kind arm64 Linux 6.8. Acceptance was eligible/PASS for the full 30m0.000476025s measurement: 8,769,006 live samples and equal ClickHouse accepted delta, zero normal-load drops, zero WebSocket gaps/read errors/future-dated samples, live p95 511.650917ms, maximum Server RSS 160,157,696 bytes, and no post-warmup monotonic growth. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e-final-fixes.LXF0hX/performance-acceptance.json`.
+- Overload was eligible/PASS at requested 90 seconds/50,000 pps, with Agent queue=1,434, ingestion queue=259, ingestion write=27,265, outage drop delta=27,524, total drops=28,958, and matching independent/API/UI counters. Evidence: `/var/folders/p5/5yk3txnn3td6jb095qq42k0m0000gn/T/kubecap-e2e-final-fixes.LXF0hX/performance-overload.json`. Overload has no live recorder, so its zero live fields are not live-overload proof. The harness printed overall `PASS` and cleaned up its cluster.
+
+Kernel-matrix rows other than the executed arm64 Linux 6.8 Kind path remain NOT VERIFIED. Wireshark GUI/CLI remains NOT VERIFIED; tcpdump successfully read the functional PCAP. The real ClickHouse integration package and real-cluster uninstall were not rerun in this increment, so no new result is claimed for them.
