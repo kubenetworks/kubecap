@@ -54,6 +54,33 @@ func TestSubjectAccessReviewUsesCorePodsAndIdentityGroups(t *testing.T) {
 	}
 }
 
+func TestResourceAuthorizationUsesCompleteAttributesAndSeparateCacheEntries(t *testing.T) {
+	var reviews []*authorizationv1.ResourceAttributes
+	client := subjectAccessReviewClient(func(review *authorizationv1.SubjectAccessReview) (*authorizationv1.SubjectAccessReview, error) {
+		attributes := review.Spec.ResourceAttributes
+		reviews = append(reviews, attributes)
+		review.Status.Allowed = attributes.Group == "apps" && attributes.Resource == "deployments" && attributes.Verb == "list"
+		return review, nil
+	})
+	a := NewAuthorizer(client)
+	identity := Identity{Username: "alice"}
+	allowed, err := a.AllowedResource(context.Background(), identity, ResourceAccess{Namespace: "shop", Group: "apps", Resource: "deployments", Verb: "list"})
+	if err != nil || !allowed {
+		t.Fatalf("apps list allowed=%v err=%v", allowed, err)
+	}
+	allowed, err = a.AllowedResource(context.Background(), identity, ResourceAccess{Namespace: "shop", Resource: "pods", Verb: "list"})
+	if err != nil || allowed {
+		t.Fatalf("core list reused apps decision: allowed=%v err=%v", allowed, err)
+	}
+	allowed, err = a.AllowedResource(context.Background(), identity, ResourceAccess{Namespace: "shop", Group: "apps", Resource: "deployments", Verb: "list"})
+	if err != nil || !allowed || len(reviews) != 2 {
+		t.Fatalf("resource cache did not reuse exact key: allowed=%v err=%v reviews=%d", allowed, err, len(reviews))
+	}
+	if reviews[0].Namespace != "shop" || reviews[0].Group != "apps" || reviews[0].Resource != "deployments" || reviews[0].Verb != "list" {
+		t.Fatalf("incomplete SAR attributes: %#v", reviews[0])
+	}
+}
+
 func TestAuthorizationCacheKeyIncludesGroups(t *testing.T) {
 	var calls atomic.Int32
 	client := subjectAccessReviewClient(func(review *authorizationv1.SubjectAccessReview) (*authorizationv1.SubjectAccessReview, error) {

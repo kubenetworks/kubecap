@@ -245,6 +245,40 @@ func TestWorkloadsAndSessionsRequireNamespaceAuthorization(t *testing.T) {
 	}
 }
 
+func TestWorkloadListingFailsClosedBeforeBackendOnAppsDenial(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		key  string
+	}{
+		{name: "deployment list", key: "shop/list/apps/deployments"},
+		{name: "deployment get", key: "shop/get/apps/deployments"},
+		{name: "statefulset list", key: "shop/list/apps/statefulsets"},
+		{name: "statefulset get", key: "shop/get/apps/statefulsets"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			at := newAPITest(t)
+			delete(at.allowed, test.key)
+			kube := &countingListClient{Client: at.kube}
+			at.handler = NewRouter(Dependencies{
+				Authenticator:  at.authenticator,
+				Authorizer:     at.authorizer,
+				Kubernetes:     kube,
+				Metrics:        observability.NewMetrics(prometheus.NewRegistry()),
+				AllowedOrigins: []string{testOrigin},
+			})
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/workloads?namespace=shop", nil)
+			req.AddCookie(at.cookie(t, "alice"))
+			rr := at.serve(req)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("status=%d body=%s, want 403", rr.Code, rr.Body.String())
+			}
+			if kube.lists.Load() != 0 {
+				t.Fatalf("denied apps access reached %d backend lists", kube.lists.Load())
+			}
+		})
+	}
+}
+
 func TestWebSocketQueueMetricTracksRealHubBacklog(t *testing.T) {
 	registry := prometheus.NewPedanticRegistry()
 	hub := ingest.NewHub(1)

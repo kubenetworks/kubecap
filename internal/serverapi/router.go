@@ -155,7 +155,11 @@ func requestPrincipal(req *http.Request) principal {
 }
 
 func (r *Router) authorize(w http.ResponseWriter, req *http.Request, namespace string, verb auth.Verb) bool {
-	if namespace == "" {
+	return r.authorizeResource(w, req, auth.ResourceAccess{Namespace: namespace, Resource: "pods", Verb: string(verb)})
+}
+
+func (r *Router) authorizeResource(w http.ResponseWriter, req *http.Request, access auth.ResourceAccess) bool {
+	if access.Namespace == "" {
 		writeError(w, http.StatusBadRequest, "namespace is required")
 		return false
 	}
@@ -163,7 +167,7 @@ func (r *Router) authorize(w http.ResponseWriter, req *http.Request, namespace s
 		writeError(w, http.StatusServiceUnavailable, "authorization unavailable")
 		return false
 	}
-	allowed, err := r.deps.Authorizer.Allowed(req.Context(), requestPrincipal(req).identity, namespace, verb)
+	allowed, err := r.deps.Authorizer.AllowedResource(req.Context(), requestPrincipal(req).identity, access)
 	if err != nil {
 		r.deps.Metrics.SARDenied()
 		writeError(w, http.StatusServiceUnavailable, "authorization check unavailable")
