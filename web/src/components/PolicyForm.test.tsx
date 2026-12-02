@@ -31,6 +31,30 @@ it('submits rate limits and structured CIDR and port filters', async () => {
   }));
 });
 
+it.each(['empty', 'zero'])('omits %s rate fields so finite Server defaults apply', async (value) => {
+  const user = userEvent.setup();
+  const submit = vi.fn().mockResolvedValue(undefined);
+  const { unmount } = render(<PolicyForm namespace="shop" onSubmit={submit} />);
+  const packets = screen.getByLabelText(/max packets \/ second/i);
+  const bytes = screen.getByLabelText(/max bytes \/ second/i);
+  expect(packets).toHaveAttribute('placeholder', '1000 packets/s (finite default)');
+  expect(bytes).toHaveAttribute('placeholder', '1048576 bytes/s (finite default)');
+  expect(screen.queryByText(/unlimited/i)).not.toBeInTheDocument();
+  expect(screen.getByText(/leave both rate limits empty or zero/i)).toHaveTextContent('1000');
+  await user.type(screen.getByLabelText(/^policy name/i), `defaulted-${value}`);
+  await user.type(screen.getByLabelText(/workload name/i), 'web');
+  if (value !== 'empty') {
+    await user.type(packets, value);
+    await user.type(bytes, value);
+  }
+  await user.click(screen.getByRole('button', { name: /create policy/i }));
+  expect(submit).toHaveBeenCalledTimes(1);
+  const policy = submit.mock.calls[0][0];
+  expect(policy.spec).not.toHaveProperty('maxPacketsPerSecond');
+  expect(policy.spec).not.toHaveProperty('maxBytesPerSecond');
+  unmount();
+});
+
 it('creates a typed capture policy with workload and capture settings', async () => {
   const user = userEvent.setup();
   const submit = vi.fn().mockResolvedValue(undefined);

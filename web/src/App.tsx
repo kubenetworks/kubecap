@@ -291,6 +291,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
 
   const visiblePackets = paused ? pausedView : packets;
   const selectedSession = sessions.find((item) => item.status.sessionID === session);
+  const selectedReady = selectedSession?.status.conditions?.find((condition) => condition.type === 'Ready');
   const pausedCount = useMemo(() => {
     if (!paused) return 0;
     const visible = new Set(pausedView.map(packetKey));
@@ -489,6 +490,9 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     setQueryError('');
     setMessages([]);
     setMessageError('');
+    setSessions([]);
+    setWorkloads([]);
+    setPolicies([]);
     setExportPending(false);
     setExportMessage('');
   }
@@ -526,7 +530,18 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   function applyFilters(event: FormEvent) {
     event.preventDefault();
     const nextNamespace = namespace.trim();
-    if (nextNamespace !== activeNamespace) setSession('');
+    if (nextNamespace !== activeNamespace) {
+      // Invalidate the old namespace before any deferred response can repopulate
+      // its Session health, workload, policy, message, or export details.
+      resourceRequest.current += 1;
+      setSession('');
+      setSessions([]);
+      setWorkloads([]);
+      setPolicies([]);
+      setMessages([]);
+      setMessageError('');
+      setExportMessage('');
+    }
     setActiveNamespace(nextNamespace);
     setAppliedFilters(draftFilter(draft));
     detailRequest.current += 1;
@@ -664,13 +679,21 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
             <button type="submit">Apply filters</button>
           </div>
           <div className="live-controls"><span className={`live-indicator ${liveStatus}`}>{paused ? 'Live paused' : `Live ${liveStatus}`}</span><button type="button" className="secondary" disabled={!session} onClick={togglePause}>{paused ? 'Resume live' : 'Pause live'}</button></div>
-          {selectedSession && <div className="session-counters" aria-label="Session counters">
-            <span>Phase <output data-testid="session-phase">{selectedSession.status.phase ?? ''}</output></span>
-            <span>Generation <output data-testid="session-generation">{selectedSession.status.generation ?? 0}</output></span>
-            <span>Received <output data-testid="session-received">{selectedSession.status.received ?? 0}</output></span>
-            <span>Written <output data-testid="session-written">{selectedSession.status.written ?? 0}</output></span>
-            <span>Dropped <output data-testid="session-dropped">{selectedSession.status.dropped ?? 0}</output></span>
-          </div>}
+          {selectedSession && <section className="session-health" aria-label="Session health">
+            <div className="session-counters" aria-label="Session counters">
+              <span>Phase <output data-testid="session-phase">{selectedSession.status.phase ?? ''}</output></span>
+              <span>Generation <output data-testid="session-generation">{selectedSession.status.generation ?? 0}</output></span>
+              <span>Capture mode <output data-testid="session-capture-mode">{selectedSession.status.captureMode || 'Unknown'}</output></span>
+              <span>Received <output data-testid="session-received">{selectedSession.status.received ?? 0}</output></span>
+              <span>Written <output data-testid="session-written">{selectedSession.status.written ?? 0}</output></span>
+              <span>Dropped <output data-testid="session-dropped">{selectedSession.status.dropped ?? 0}</output></span>
+            </div>
+            {selectedSession.status.transportLossUnknown && <p className="warning" role="alert" data-testid="session-transport-loss">Transport loss unknown: terminal delivery was not reconciled; counters do not prove complete delivery.</p>}
+            {selectedSession.status.fallbackReason && <p className="warning" data-testid="session-fallback">Capture fallback: {selectedSession.status.fallbackReason}</p>}
+            {selectedReady && <p className={selectedReady.status === 'True' ? 'hint' : 'error'} role={selectedReady.status === 'True' ? 'status' : 'alert'} data-testid="session-ready">
+              Ready {selectedReady.status}{selectedReady.reason ? ` · ${selectedReady.reason}` : ''}{selectedReady.message ? `: ${selectedReady.message}` : ''}
+            </p>}
+          </section>}
           <div className="filter-grid">
             <label>Protocol<input value={draft.protocol} onChange={(event) => setDraft({ ...draft, protocol: event.target.value })} placeholder="TCP" /></label>
             <label>Summary contains<input value={draft.q} onChange={(event) => setDraft({ ...draft, q: event.target.value })} placeholder="GET /health" /></label>

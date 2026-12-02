@@ -37,8 +37,8 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
   const [destinationCIDRs, setDestinationCIDRs] = useState('');
   const [sourcePorts, setSourcePorts] = useState('');
   const [destinationPorts, setDestinationPorts] = useState('');
-  const [maxPackets, setMaxPackets] = useState(0);
-  const [maxBytes, setMaxBytes] = useState(0);
+  const [maxPackets, setMaxPackets] = useState('');
+  const [maxBytes, setMaxBytes] = useState('');
   const [snapLen, setSnapLen] = useState(2048);
   const [storeRaw, setStoreRaw] = useState(true);
   const [pending, setPending] = useState(false);
@@ -61,6 +61,8 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
     setPending(true);
     const sourceCIDRList = listValues(sourceCIDRs);
     const destinationCIDRList = listValues(destinationCIDRs);
+    const packetLimit = maxPackets.trim() === '' ? 0 : Number(maxPackets);
+    const byteLimit = maxBytes.trim() === '' ? 0 : Number(maxBytes);
     const policy: PolicyInput = {
       metadata: { name: name.trim(), namespace },
       spec: {
@@ -77,8 +79,8 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
         bpfFilter: '',
         snapLen,
         storeRaw,
-        ...(maxPackets > 0 ? { maxPacketsPerSecond: maxPackets } : {}),
-        ...(maxBytes > 0 ? { maxBytesPerSecond: maxBytes } : {}),
+        ...(packetLimit > 0 ? { maxPacketsPerSecond: packetLimit } : {}),
+        ...(byteLimit > 0 ? { maxBytesPerSecond: byteLimit } : {}),
       },
     };
     try {
@@ -130,12 +132,13 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
         <label>Destination ports
           <input value={destinationPorts} onChange={(event) => setDestinationPorts(event.target.value)} placeholder="53, 8000-8001" />
         </label>
-        <label>Max packets / second (0 unlimited)
-          <input type="number" min="0" value={maxPackets} onChange={(event) => setMaxPackets(Number(event.target.value))} />
+        <label>Max packets / second (optional)
+          <input type="number" min="0" value={maxPackets} placeholder="1000 packets/s (finite default)" onChange={(event) => setMaxPackets(event.target.value)} />
         </label>
-        <label>Max bytes / second (0 unlimited)
-          <input type="number" min="0" value={maxBytes} onChange={(event) => setMaxBytes(Number(event.target.value))} />
+        <label>Max bytes / second (optional)
+          <input type="number" min="0" value={maxBytes} placeholder="1048576 bytes/s (finite default)" onChange={(event) => setMaxBytes(event.target.value)} />
         </label>
+        <p className="hint rate-limit-help">Leave both rate limits empty or zero to omit them and use the finite Server defaults: 1000 packets/s and 1048576 bytes/s. Zero never disables throttling.</p>
         <label>Snap length
           <input type="number" min="0" value={snapLen} onChange={(event) => setSnapLen(Number(event.target.value))} required />
         </label>

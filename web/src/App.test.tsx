@@ -106,6 +106,103 @@ it('renders the selected Session received, written and dropped counters', async 
   expect(screen.getByTestId('session-generation')).toHaveTextContent('7');
 });
 
+it('persistently exposes unknown transport loss instead of trusting balanced counters', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listSessions: vi.fn().mockResolvedValue([{
+      metadata: { name: 'web-pod', namespace: 'shop' },
+      status: {
+        sessionID: 's', generation: 7, phase: 'Degraded', captureMode: 'ebpf',
+        received: 100, written: 100, dropped: 0, transportLossUnknown: true,
+        conditions: [{ type: 'Ready', status: 'False', reason: 'AgentTransportLossUnknown', message: 'Agent disconnected before terminal delivery was acknowledged' }],
+      },
+    }]),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'valid-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-transport-loss')).toHaveTextContent(/transport loss unknown/i);
+  expect(screen.getByTestId('session-transport-loss')).toHaveTextContent(/counters do not prove complete delivery/i);
+  expect(screen.getByTestId('session-ready')).toHaveTextContent('AgentTransportLossUnknown');
+  expect(screen.getByTestId('session-ready')).toHaveTextContent('Agent disconnected before terminal delivery was acknowledged');
+  expect(screen.getByTestId('session-capture-mode')).toHaveTextContent('ebpf');
+});
+
+it('renders actual fallback capture mode and reason', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listSessions: vi.fn().mockResolvedValue([{
+      metadata: { name: 'web-pod', namespace: 'shop' },
+      status: {
+        sessionID: 's', phase: 'Running', captureMode: 'libpcap', fallbackReason: 'eBPF unavailable: BTF is not present',
+        conditions: [{ type: 'Ready', status: 'True', reason: 'CaptureRunning', message: 'Capturing with libpcap' }],
+      },
+    }]),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'valid-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-capture-mode')).toHaveTextContent('libpcap');
+  expect(screen.getByTestId('session-fallback')).toHaveTextContent('eBPF unavailable: BTF is not present');
+  expect(screen.getByTestId('session-ready')).toHaveTextContent('CaptureRunning');
+});
+
+it('renders actionable Ready failure text', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listSessions: vi.fn().mockResolvedValue([{
+      metadata: { name: 'web-pod', namespace: 'shop' },
+      status: {
+        sessionID: 's', phase: 'Failed', captureMode: 'libpcap',
+        conditions: [{ type: 'Ready', status: 'False', reason: 'CaptureFailed', message: 'tcpdump exited: permission denied' }],
+      },
+    }]),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'valid-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-ready')).toHaveTextContent('CaptureFailed');
+  expect(screen.getByTestId('session-ready')).toHaveTextContent('tcpdump exited: permission denied');
+});
+
+it('invalidates Session health on namespace, logout, and identity changes', async () => {
+  const user = userEvent.setup();
+  let identity = 'alice';
+  const client = makeClient({
+    login: vi.fn().mockImplementation(async (token: string) => {
+      identity = token;
+      return { identity, groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: 'csrf-token' };
+    }),
+    listSessions: vi.fn().mockImplementation(async (namespace: string) => {
+      if (identity === 'bob') return [];
+      return [{
+        metadata: { name: 'web-pod', namespace },
+        status: {
+          sessionID: namespace === 'shop' ? 's' : 'other-s', phase: 'Failed', transportLossUnknown: namespace === 'shop',
+          conditions: [{ type: 'Ready', status: 'False', reason: namespace === 'shop' ? 'AgentTransportLossUnknown' : 'CaptureFailed', message: namespace === 'shop' ? 'old namespace unknown delivery' : 'old identity capture failure' }],
+        },
+      }];
+    }),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'alice');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-transport-loss')).toBeInTheDocument();
+  await user.clear(screen.getByLabelText(/^namespace$/i));
+  await user.type(screen.getByLabelText(/^namespace$/i), 'other');
+  await user.click(screen.getByRole('button', { name: /apply filters/i }));
+  expect(screen.queryByTestId('session-transport-loss')).not.toBeInTheDocument();
+  expect(screen.queryByText('old namespace unknown delivery')).not.toBeInTheDocument();
+  expect(await screen.findByTestId('session-ready')).toHaveTextContent('old identity capture failure');
+  await user.click(screen.getByRole('button', { name: /sign out/i }));
+  expect(screen.queryByText('old identity capture failure')).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'bob');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByText(/signed in as bob/i)).toBeInTheDocument();
+  expect(screen.queryByText('old identity capture failure')).not.toBeInTheDocument();
+  expect(screen.queryByTestId('session-ready')).not.toBeInTheDocument();
+});
+
 it('polls existing Session counters and workload state', async () => {
   const user = userEvent.setup();
   const client = makeClient({
