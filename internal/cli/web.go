@@ -54,7 +54,7 @@ func (f *localForward) URL() (string, error) {
 	return "http://127.0.0.1:" + strconv.Itoa(int(ports[0].Local)), nil
 }
 
-func startServerPortForward(ctx context.Context, options *rootOptions, localPort int) (*localForward, error) {
+func startServerPortForward(ctx context.Context, options *rootOptions, localPort int, namespaceOverride ...string) (*localForward, error) {
 	config, err := options.configFlags.ToRESTConfig()
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
@@ -63,7 +63,10 @@ func startServerPortForward(ctx context.Context, options *rootOptions, localPort
 	if err != nil {
 		return nil, fmt.Errorf("create Kubernetes client: %w", err)
 	}
-	namespace := *options.configFlags.Namespace
+	namespace := options.platformNamespace
+	if len(namespaceOverride) != 0 && namespaceOverride[0] != "" {
+		namespace = namespaceOverride[0]
+	}
 	serviceName := options.release + "-server"
 	service, err := client.CoreV1().Services(namespace).Get(ctx, serviceName, metav1.GetOptions{})
 	if err != nil {
@@ -163,7 +166,7 @@ func newWebCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use: "web", Short: "Open the web UI through a localhost-only port-forward", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			forward, err := startServerPortForward(command.Context(), options, localPort)
+			forward, err := startServerPortForward(command.Context(), options, localPort, options.platformNamespaceFor(command))
 			if err != nil {
 				return err
 			}

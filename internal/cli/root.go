@@ -16,15 +16,16 @@ import (
 )
 
 type rootOptions struct {
-	configFlags *genericclioptions.ConfigFlags
-	release     string
+	configFlags       *genericclioptions.ConfigFlags
+	release           string
+	platformNamespace string
 }
 
 // NewRootCommand constructs either binary's root; all commands share Kubernetes
 // client flags and the same embedded chart.
 func NewRootCommand(use string) *cobra.Command {
 	namespace := "kubecap-system"
-	options := &rootOptions{configFlags: genericclioptions.NewConfigFlags(true)}
+	options := &rootOptions{configFlags: genericclioptions.NewConfigFlags(true), platformNamespace: namespace}
 	options.configFlags.Namespace = &namespace
 	root := &cobra.Command{
 		Use: use, Short: "Operate the KubeCAP capture platform",
@@ -32,13 +33,26 @@ func NewRootCommand(use string) *cobra.Command {
 	}
 	options.configFlags.AddFlags(root.PersistentFlags())
 	root.PersistentFlags().StringVar(&options.release, "release", "kubecap", "Helm release name")
+	root.PersistentFlags().StringVar(&options.platformNamespace, "platform-namespace", namespace, "Namespace of the KubeCAP release and port-forward Service")
 	root.AddCommand(newInstallCommand(options), newStatusCommand(options), newUninstallCommand(options), newWebCommand(options), newPolicyCommand(options))
 	return root
 }
 
+func (o *rootOptions) platformNamespaceFor(command *cobra.Command) string {
+	if command.Flags().Changed("platform-namespace") {
+		return o.platformNamespace
+	}
+	// Preserve the original platform-only commands' --namespace behavior.
+	// Policy commands never call this helper and always use platformNamespace.
+	if command.Flags().Changed("namespace") {
+		return *o.configFlags.Namespace
+	}
+	return o.platformNamespace
+}
+
 func (o *rootOptions) helmConfiguration(command *cobra.Command) (*action.Configuration, error) {
 	configuration := new(action.Configuration)
-	if err := configuration.Init(o.configFlags, *o.configFlags.Namespace, "", func(format string, args ...any) {
+	if err := configuration.Init(o.configFlags, o.platformNamespaceFor(command), "", func(format string, args ...any) {
 		fmt.Fprintf(command.ErrOrStderr(), format+"\n", args...)
 	}); err != nil {
 		return nil, fmt.Errorf("initialize Kubernetes client: %w", err)

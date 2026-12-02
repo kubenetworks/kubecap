@@ -103,7 +103,7 @@ kubectl -n shop rollout status deployment/web
 kubectl -n shop get capturesessions -o wide
 ```
 
-Select the active Session in the UI. The old UID becomes completed and the replacement Pod receives its own Session; live analysis follows the selected new Session. Agent/API reconnection does not backfill packets that were not received.
+Select the active Session in the UI. The old UID becomes completed and the replacement Pod receives its own Session; live analysis follows the selected new Session. WebSocket reconnect performs bounded, generation-aware HTTP reconciliation of persisted packets. If terminal Agent transport delivery cannot be reconciled after an uncontrolled disconnect, Session status sets `transportLossUnknown` instead of claiming zero loss.
 
 ### Export PCAP
 
@@ -113,7 +113,7 @@ With raw storage enabled, select a Session and time range in the UI and choose P
 tcpdump -nn -r kubecap-session.pcap
 ```
 
-Export requires `viewpayload`; `viewtraffic` receives redacted details and cannot export raw packets. Raw-disabled captures retain metadata/messages but return HTTP 409 when no raw packets exist. A range containing different link types returns HTTP 409; narrow it to one capture generation. Coverage headers report missing and truncated packets. No text summary is appended to the PCAP body.
+Export requires `viewpayload`; `viewtraffic` receives redacted details and cannot export raw packets. Raw-disabled captures retain metadata/messages but return HTTP 409 when no raw packets exist. A range containing different metadata or raw link types returns HTTP 409; narrow it to one capture generation. The UI persistently reports missing-packet and truncation warnings after download. Export is assembled from one metadata/raw snapshot before HTTP success is committed, and no text summary is appended to the PCAP body.
 
 ## Standalone Helm installation
 
@@ -132,7 +132,7 @@ helm upgrade --install kubecap charts/kubecap \
   --set clickhouse.credentialsSecret=clickhouse-credentials
 ```
 
-The credentials Secret contains `username` and `password` keys. The chart refuses Server replica counts other than one. Embedded ClickHouse uses a StatefulSet and PVC; uninstalling the Helm release does not delete StatefulSet-created PVC data or CRDs. Review and migrate retained data explicitly.
+The credentials Secret contains `username` and `password` keys. The chart refuses Server replica counts other than one. Embedded ClickHouse uses a StatefulSet and PVC. Standalone `helm uninstall` follows Helm's normal `crds/` retention behavior. `kubecap uninstall` additionally deletes only `capturepolicies.kubecap.io` and `capturesessions.kubecap.io` after successful release removal, removing stale capture intent without deleting ClickHouse resources or StatefulSet-created PVC data. Review and migrate retained data explicitly.
 
 Useful operations:
 
@@ -159,12 +159,12 @@ helm upgrade --install kubecap charts/kubecap --namespace kubecap-system \
 
 The chart sets the allowed origin to `https://kubecap.example.com` and marks cookies Secure for the TLS-terminating proxy path. It rejects `ingress.tls=false`. The default NetworkPolicy admits web traffic from conventional ingress-nginx namespace/Pod labels; set `networkPolicy.ingressNamespaceSelector`, `ingressPodSelector`, or `allowCIDRs` for another topology.
 
-When the target policy namespace differs from the platform namespace, a direct Server URL avoids ambiguity in CLI list/delete port-forwarding. For a privately signed Server certificate, add `--certificate-authority /path/to/ca.pem`; that flag is used for both Kubernetes and the direct policy Server connection.
+For policy commands, `--namespace` is always the capture target and `--platform-namespace` selects the port-forward Service (default `kubecap-system`). Install, status, web, and uninstall also accept the new flag; their historical `--namespace` usage remains an alias when the explicit platform flag is absent. Direct Server URLs need no port-forward; for a privately signed Server certificate, add `--certificate-authority /path/to/ca.pem`, which is used for both Kubernetes and the direct policy Server connection.
 
 ```bash
-bin/kubecap policy list --server https://kubecap.example.com \
+bin/kubecap policy list --platform-namespace kubecap-system \
   --namespace shop --token-file /tmp/kubecap-analyst.token
-bin/kubecap policy delete web --server https://kubecap.example.com \
+bin/kubecap policy delete web --platform-namespace kubecap-system \
   --namespace shop --token-file /tmp/kubecap-capture.token
 ```
 
