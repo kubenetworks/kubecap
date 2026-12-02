@@ -178,5 +178,14 @@ assert 19443 in custom_egress
 print("Helm render assertions passed")
 PY
 
+for dockerfile in "$ROOT/build/Dockerfile.server" "$ROOT/build/Dockerfile.agent"; do
+  grep -q '^ARG KUBECAP_VERSION$' "$dockerfile"
+  grep -q 'KUBECAP_VERSION is required; use the chart appVersion or explicit dev' "$dockerfile"
+  if grep -q '^ARG KUBECAP_VERSION=' "$dockerfile"; then
+    printf '%s silently defaults to a development identity\n' "$dockerfile" >&2
+    exit 1
+  fi
+done
+
 grep -q "single-replica" "$CHART/templates/NOTES.txt"
 grep -q "not highly available" "$CHART/templates/NOTES.txt"
