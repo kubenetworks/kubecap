@@ -59,6 +59,10 @@ func (c *streamCoordinator) start(parent context.Context, sessionID string, gene
 		}
 		now := c.clock()()
 		c.reclaimCompletedLocked(now)
+		if err := parent.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, nil, err
+		}
 		state := c.sessions[sessionID]
 		if state == nil {
 			if len(c.sessions) >= c.capacity() {
@@ -72,10 +76,6 @@ func (c *streamCoordinator) start(parent context.Context, sessionID string, gene
 			latest := state.latest
 			c.mu.Unlock()
 			return nil, nil, fmt.Errorf("%w: capture generation %d is stale; latest is %d", errStaleGeneration, generation, latest)
-		}
-		if err := parent.Err(); err != nil {
-			c.mu.Unlock()
-			return nil, nil, err
 		}
 		state.latest = generation
 		announced = true
