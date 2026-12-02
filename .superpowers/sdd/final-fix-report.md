@@ -18,7 +18,15 @@ RED evidence: generation/framing tests initially failed on missing `Service.maxE
 
 GREEN evidence: focused tests passed for libpcap-to-libpcap and eBPF-to-libpcap cleanup ordering, equal/delayed stale rejection, exact-boundary batches, single-oversize Stats, 100 x 65535-byte packets over default-limit gRPC, stop acknowledgment, and visible incompatibility. `go test ./internal/agent/rpc ./internal/agent ./internal/controller ./cmd/kubecap-server` and `go test -race ./internal/agent/rpc ./internal/controller` passed. `go run github.com/bufbuild/buf/cmd/buf@v1.47.2 generate` refreshed committed bindings in place.
 
-## Findings 3–10 and must-fix minors
+## Finding 3 — generation-aware complete bounded recovery: FIXED
+
+Hub gaps now retain sorted per-generation inclusive ranges. Compaction includes every drained packet/batch and any earlier drained gap, plus the current undelivered chunk. The single-range fields and legacy `lastSequence` remain compatible, while WebSocket JSON adds generation/from/through/ranges. Browser recovery filters by `(sessionID, generation, sequence)` with inclusive endpoints, merges bounded pages into at most 5,000 pending canonical keys, bounds live recovery buffering to the same window, and converts an overflowing 16-gap queue into a complete all-generation Session reconciliation instead of dropping recovery work. Partial-page retry privacy and numeric queue ordering are preserved.
+
+RED evidence: new Go tests failed on missing generation/range fields; browser tests failed to recover packet 41, multi-generation ranges, and the former sequence-999 boundary.
+
+GREEN evidence: focused Hub/WebSocket tests passed; all 25 `web/src/App.test.tsx` tests passed, including multi-generation and six-page/6,000-packet recovery with a 5,000-packet result window. `go test ./internal/ingest ./internal/serverapi`, `go test -race ./internal/ingest ./internal/serverapi`, and `npm --prefix web run build` passed; `web/dist` was refreshed.
+
+## Findings 4–10 and must-fix minors
 
 In progress. No completion claim yet.
 

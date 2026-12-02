@@ -45,8 +45,19 @@ type RawPacket struct {
 	Data           []byte
 }
 
+type GapRange struct {
+	Generation                    uint64
+	FromSequence, ThroughSequence uint64
+}
+
 type Gap struct {
-	SessionID    string
+	SessionID string
+	// Generation and the inclusive sequence fields describe a single-generation
+	// gap. Ranges preserves every generation when compaction spans a rollover.
+	Generation                     uint64
+	FirstSequence, ThroughSequence uint64
+	Ranges                         []GapRange
+	// LastSequence remains a compatibility alias for ThroughSequence.
 	LastSequence uint64
 }
 

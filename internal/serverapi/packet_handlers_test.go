@@ -351,7 +351,7 @@ func TestWebSocketSendsRedactedPacketsAndJSONGaps(t *testing.T) {
 		Key: traffic.PacketKey{SessionID: "s", Generation: 1, Sequence: 2}, SrcIP: "10.0.0.1", DstIP: "10.0.0.2",
 		DetailsJSON: `{"body":"websocket-body-secret","headers":{"Authorization":"Bearer websocket-header-secret"}}`,
 	}}
-	at.hub.events <- traffic.LiveEvent{Gap: &traffic.Gap{SessionID: "s", LastSequence: 8}}
+	at.hub.events <- traffic.LiveEvent{Gap: &traffic.Gap{SessionID: "s", Generation: 7, FirstSequence: 6, ThroughSequence: 8, LastSequence: 8}}
 	server := httptest.NewServer(at.handler)
 	defer server.Close()
 	target := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/live?namespace=shop&session=s"
@@ -374,11 +374,14 @@ func TestWebSocketSendsRedactedPacketsAndJSONGaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gap struct {
-		Type         string `json:"type"`
-		SessionID    string `json:"sessionID"`
-		LastSequence uint64 `json:"lastSequence"`
+		Type            string `json:"type"`
+		SessionID       string `json:"sessionID"`
+		Generation      uint64 `json:"generation"`
+		FirstSequence   uint64 `json:"fromSequence"`
+		ThroughSequence uint64 `json:"throughSequence"`
+		LastSequence    uint64 `json:"lastSequence"`
 	}
-	if err := json.Unmarshal(gapJSON, &gap); err != nil || gap.Type != "gap" || gap.SessionID != "s" || gap.LastSequence != 8 {
+	if err := json.Unmarshal(gapJSON, &gap); err != nil || gap.Type != "gap" || gap.SessionID != "s" || gap.Generation != 7 || gap.FirstSequence != 6 || gap.ThroughSequence != 8 || gap.LastSequence != 8 {
 		t.Fatalf("gap event=%s err=%v", gapJSON, err)
 	}
 }

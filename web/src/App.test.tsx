@@ -50,6 +50,35 @@ it('recovers packets after the last acknowledged sequence over authorized HTTP',
   expect(await screen.findByText('GET /live HTTP/1.1')).toBeInTheDocument();
 });
 
+it('recovers the inclusive drained range without crossing generations', async () => {
+  const recovered = [41, 42].map((sequence) => ({ ...packet, id: `g7-${sequence}`, sequence, summary: `generation 7 packet ${sequence}` }));
+  const client = makeClient({ listPackets: vi.fn().mockResolvedValue({ packets: [
+    ...recovered,
+    { ...packet, id: 'g7-43', sequence: 43, summary: 'outside range' },
+    { ...packet, id: 'g8-41', generation: 8, sequence: 41, summary: 'wrong generation' },
+  ] }) });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', generation: 7, fromSequence: 41, throughSequence: 42, lastSequence: 42 }]} />);
+  expect(await screen.findByText('generation 7 packet 41')).toBeInTheDocument();
+  expect(screen.getByText('generation 7 packet 42')).toBeInTheDocument();
+  expect(screen.queryByText('outside range')).not.toBeInTheDocument();
+  expect(screen.queryByText('wrong generation')).not.toBeInTheDocument();
+});
+
+it('recovers all ranges from a generation-aware compacted gap', async () => {
+  const client = makeClient({ listPackets: vi.fn().mockResolvedValue({ packets: [
+    { ...packet, id: 'g7-1', sequence: 1, summary: 'first generation recovered' },
+    { ...packet, id: 'g7-2', sequence: 2, summary: 'first generation outside' },
+    { ...packet, id: 'g8-2', generation: 8, sequence: 2, summary: 'second generation recovered' },
+  ] }) });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 2, ranges: [
+    { generation: 7, fromSequence: 1, throughSequence: 1 },
+    { generation: 8, fromSequence: 2, throughSequence: 2 },
+  ] }]} />);
+  expect(await screen.findByText('first generation recovered')).toBeInTheDocument();
+  expect(await screen.findByText('second generation recovered')).toBeInTheDocument();
+  expect(screen.queryByText('first generation outside')).not.toBeInTheDocument();
+});
+
 it('renders the selected Session received, written and dropped counters', async () => {
   const user = userEvent.setup();
   const client = makeClient({
@@ -180,7 +209,7 @@ it('queues a newer gap that arrives during HTTP recovery', async () => {
 
 type Page = { packets: Packet[]; nextCursor?: string };
 
-it('exhausts recovery cursors with fixed bounds and buffers live events until success', async () => {
+it('exhausts recovery cursors with bounded pending packets and buffers live events until success', async () => {
   let receive: ((event: LiveEvent) => void) | undefined;
   let resolveSecond!: (page: Page) => void;
   const existing = Array.from({ length: 1001 }, (_, sequence) => ({
@@ -194,7 +223,7 @@ it('exhausts recovery cursors with fixed bounds and buffers live events until su
       .mockResolvedValueOnce({ packets: [] }),
     connectLive: vi.fn((_namespace, _session, onEvent) => { receive = onEvent; return () => undefined; }),
   });
-  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', lastSequence: 1000 }]} />);
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', generation: 7, fromSequence: 999, throughSequence: 1000, lastSequence: 1000 }]} />);
   await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(2));
   act(() => receive?.({ type: 'packet', packet: live }));
   expect(screen.queryByRole('row', { name: /live during recovery/ })).not.toBeInTheDocument();
@@ -209,7 +238,27 @@ it('exhausts recovery cursors with fixed bounds and buffers live events until su
   expect(calls[1][0].to).toBe(calls[0][0].to);
   expect(calls[2][0].from).toBe(calls[0][0].from);
   expect(calls[2][0].to).toBe(calls[0][0].to);
-  expect(screen.queryByRole('row', { name: /existing 999/ })).not.toBeInTheDocument();
+  expect(screen.getByRole('row', { name: /existing 999/ })).toBeInTheDocument();
+});
+
+it('bounds long recovery to the newest canonical packet window', async () => {
+  const pages = Array.from({ length: 6 }, (_, page) => ({
+    packets: Array.from({ length: 1000 }, (_, offset) => {
+      const sequence = page * 1000 + offset;
+      return { ...packet, id: `long-${sequence}`, sequence, summary: `long recovery ${sequence}` };
+    }),
+    nextCursor: page === 5 ? undefined : `page-${page + 1}`,
+  }));
+  const client = makeClient();
+  // Use an explicit page queue so cursor completion, not mock call indexing, drives recovery.
+  let page = 0;
+  client.listPackets = vi.fn(() => Promise.resolve(pages[page++]));
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[{ type: 'gap', sessionID: 's', generation: 7, fromSequence: 0, throughSequence: 5999, lastSequence: 5999 }]} />);
+  expect(await screen.findByText(/recovered live data gap after sequence 5999: 5000 packets loaded/i)).toBeInTheDocument();
+  await waitFor(() => expect(client.listPackets).toHaveBeenCalledTimes(6));
+  expect(screen.getByRole('table', { name: /captured packets/i })).toHaveAttribute('aria-rowcount', '5001');
+  expect(screen.getByText('long recovery 1000')).toBeInTheDocument();
+  expect(screen.queryByText('long recovery 0')).not.toBeInTheDocument();
 });
 
 it('keeps retry state and partial rows private when a later recovery page fails', async () => {

@@ -64,11 +64,11 @@ func TestHubGapBoundaryIdentifiesUndeliveredPacket(t *testing.T) {
 	h.Publish(testLivePacket("s", 41))
 	h.Publish(testLivePacket("s", 42))
 	event := receiveLiveEvent(t, events)
-	if event.Gap == nil || event.Gap.LastSequence != 42 {
-		t.Fatalf("gap = %#v, want undelivered boundary sequence 42", event.Gap)
+	if event.Gap == nil || event.Gap.Generation != 1 || event.Gap.FirstSequence != 41 || event.Gap.ThroughSequence != 42 || event.Gap.LastSequence != 42 {
+		t.Fatalf("gap = %#v, want generation 1 inclusive range 41 through 42", event.Gap)
 	}
-	// Consumers must recover sequence 42 inclusively and deduplicate it if live
-	// delivery also provides the same canonical packet.
+	// Consumers recover both the drained packet and the current packet, and
+	// deduplicate either one if live delivery also provides the same full key.
 }
 
 func TestHubBoundsClientRegistrations(t *testing.T) {
@@ -159,6 +159,24 @@ func TestHubPublishBatchBoundsBurstsWithoutGap(t *testing.T) {
 	}
 }
 
+func TestHubGapRetainsDrainedGapAndSeparatesGenerations(t *testing.T) {
+	h := NewHub(1)
+	events, cancel := h.Subscribe("s", 1)
+	defer cancel()
+	h.Publish(testLivePacket("s", 1))
+	h.Publish(testLivePacket("s", 2))
+	secondGeneration := testLivePacket("s", 1)
+	secondGeneration.Key.Generation = 2
+	h.Publish(secondGeneration)
+	gap := receiveLiveEvent(t, events).Gap
+	if gap == nil || len(gap.Ranges) != 2 {
+		t.Fatalf("gap=%#v, want two generation ranges", gap)
+	}
+	if gap.Ranges[0].Generation != 1 || gap.Ranges[0].FromSequence != 1 || gap.Ranges[0].ThroughSequence != 2 || gap.Ranges[1].Generation != 2 || gap.Ranges[1].FromSequence != 1 || gap.Ranges[1].ThroughSequence != 1 {
+		t.Fatalf("generation ranges=%#v", gap.Ranges)
+	}
+}
+
 func TestHubPublishBatchRetainsFullQueueGapAndLaterPackets(t *testing.T) {
 	h := NewHub(1)
 	events, cancel := h.Subscribe("s", 2)
@@ -169,8 +187,8 @@ func TestHubPublishBatchRetainsFullQueueGapAndLaterPackets(t *testing.T) {
 	}
 	h.PublishBatch(packets)
 	gap := receiveLiveEvent(t, events)
-	if gap.Gap == nil || gap.Gap.LastSequence != 3*traffic.LiveBatchSize {
-		t.Fatalf("full batch queue did not retain exact gap: %#v", gap)
+	if gap.Gap == nil || gap.Gap.FirstSequence != 1 || gap.Gap.ThroughSequence != 3*traffic.LiveBatchSize || gap.Gap.LastSequence != 3*traffic.LiveBatchSize {
+		t.Fatalf("full batch queue did not retain inclusive drained-batch gap: %#v", gap)
 	}
 	last := receiveLiveEvent(t, events)
 	if len(last.Batch) != 2 || last.Batch[0].Key.Sequence != 3*traffic.LiveBatchSize+1 || last.Batch[1].Key.Sequence != 3*traffic.LiveBatchSize+2 {

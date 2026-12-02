@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"sort"
 	"sync"
 
 	"github.com/kubenetworks/kubecap/internal/traffic"
@@ -130,17 +131,17 @@ func (h *Hub) PublishBatch(packets []traffic.PacketRecord) {
 				default:
 				}
 
+				var drained []traffic.LiveEvent
 			drain:
 				for {
 					select {
-					case <-client.events:
+					case event := <-client.events:
+						drained = append(drained, event)
 					default:
 						break drain
 					}
 				}
-				gap := traffic.LiveEvent{Gap: &traffic.Gap{
-					SessionID: sessionID, LastSequence: records[end-1].Key.Sequence,
-				}}
+				gap := traffic.LiveEvent{Gap: compactGap(sessionID, drained, chunk)}
 				select {
 				case client.events <- gap:
 				default:
@@ -155,4 +156,63 @@ func (h *Hub) PublishBatch(packets []traffic.PacketRecord) {
 		h.mu.Lock()
 	}
 	h.mu.Unlock()
+}
+
+func compactGap(sessionID string, drained []traffic.LiveEvent, current []traffic.PacketRecord) *traffic.Gap {
+	byGeneration := make(map[uint64]traffic.GapRange)
+	include := func(key traffic.PacketKey) {
+		rangeForGeneration, ok := byGeneration[key.Generation]
+		if !ok {
+			byGeneration[key.Generation] = traffic.GapRange{Generation: key.Generation, FromSequence: key.Sequence, ThroughSequence: key.Sequence}
+			return
+		}
+		rangeForGeneration.FromSequence = min(rangeForGeneration.FromSequence, key.Sequence)
+		rangeForGeneration.ThroughSequence = max(rangeForGeneration.ThroughSequence, key.Sequence)
+		byGeneration[key.Generation] = rangeForGeneration
+	}
+	includeGap := func(gap *traffic.Gap) {
+		if len(gap.Ranges) == 0 {
+			through := gap.ThroughSequence
+			if through == 0 {
+				through = gap.LastSequence
+			}
+			include(traffic.PacketKey{SessionID: gap.SessionID, Generation: gap.Generation, Sequence: gap.FirstSequence})
+			include(traffic.PacketKey{SessionID: gap.SessionID, Generation: gap.Generation, Sequence: through})
+			return
+		}
+		for _, lost := range gap.Ranges {
+			include(traffic.PacketKey{SessionID: gap.SessionID, Generation: lost.Generation, Sequence: lost.FromSequence})
+			include(traffic.PacketKey{SessionID: gap.SessionID, Generation: lost.Generation, Sequence: lost.ThroughSequence})
+		}
+	}
+	for _, event := range drained {
+		switch {
+		case event.Packet != nil:
+			include(event.Packet.Key)
+		case len(event.Batch) != 0:
+			for _, packet := range event.Batch {
+				include(packet.Key)
+			}
+		case event.Gap != nil:
+			includeGap(event.Gap)
+		}
+	}
+	for _, packet := range current {
+		include(packet.Key)
+	}
+	ranges := make([]traffic.GapRange, 0, len(byGeneration))
+	for _, lost := range byGeneration {
+		ranges = append(ranges, lost)
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Generation < ranges[j].Generation })
+	gap := &traffic.Gap{SessionID: sessionID, Ranges: ranges}
+	for _, lost := range ranges {
+		gap.LastSequence = max(gap.LastSequence, lost.ThroughSequence)
+	}
+	if len(ranges) == 1 {
+		gap.Generation = ranges[0].Generation
+		gap.FirstSequence = ranges[0].FromSequence
+		gap.ThroughSequence = ranges[0].ThroughSequence
+	}
+	return gap
 }

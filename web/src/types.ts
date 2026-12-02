@@ -27,9 +27,23 @@ export interface Packet {
   rawBase64?: string;
 }
 
+export interface GapRange {
+  generation: number;
+  fromSequence: number;
+  throughSequence: number;
+}
+
 export type LiveEvent =
   | { type: 'packet'; packet: Packet }
-  | { type: 'gap'; sessionID: string; lastSequence: number };
+  | {
+      type: 'gap';
+      sessionID: string;
+      lastSequence: number;
+      generation?: number;
+      fromSequence?: number;
+      throughSequence?: number;
+      ranges?: GapRange[];
+    };
 
 export type LiveWireEvent = LiveEvent | { type: 'batch'; packets: Packet[] };
 
