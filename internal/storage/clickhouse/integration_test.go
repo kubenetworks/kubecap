@@ -686,9 +686,12 @@ func openTestStore(t *testing.T) *Store {
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "clickhouse/clickhouse-server:25.8",
-			ExposedPorts: []string{"9000/tcp"},
+			ExposedPorts: []string{"9000/tcp", "8123/tcp"},
 			Env:          map[string]string{"CLICKHOUSE_SKIP_USER_SETUP": "1"},
-			WaitingFor:   wait.ForListeningPort("9000/tcp").WithStartupTimeout(60 * time.Second),
+			WaitingFor: wait.ForAll(
+				wait.ForListeningPort("9000/tcp"),
+				wait.ForHTTP("/ping").WithPort("8123/tcp"),
+			).WithStartupTimeout(120 * time.Second),
 		},
 		Started: true,
 	})
