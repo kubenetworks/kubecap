@@ -157,6 +157,47 @@ func TestAuthorizationCacheExpiresAfterThirtySeconds(t *testing.T) {
 	}
 }
 
+func TestAuthorizationCacheSweepsNeverRevisitedEntriesAndBoundsUsers(t *testing.T) {
+	now := time.Unix(1000, 0)
+	a := NewAuthorizer(fakeAuthorizationClient(map[string]bool{}))
+	a.now = func() time.Time { return now }
+	a.maxEntries = 3
+	a.maxPerUser = 2
+	for _, namespace := range []string{"one", "two", "three"} {
+		allowed, err := a.Allowed(context.Background(), Identity{Username: "alice"}, namespace, VerbViewTraffic)
+		if err != nil || allowed {
+			t.Fatalf("namespace %s allowed=%v err=%v, want fresh denial", namespace, allowed, err)
+		}
+	}
+	a.mu.Lock()
+	count := len(a.cache)
+	a.mu.Unlock()
+	if count != 2 {
+		t.Fatalf("per-user cache entries=%d, want bounded 2", count)
+	}
+	now = now.Add(authorizationCacheTTL + time.Second)
+	allowed, err := a.Allowed(context.Background(), Identity{Username: "bob"}, "fresh", VerbViewTraffic)
+	if err != nil || allowed {
+		t.Fatalf("bob allowed=%v err=%v, want fresh denial", allowed, err)
+	}
+	a.mu.Lock()
+	count = len(a.cache)
+	_, retainedAlice := a.cache[authorizationKey{user: "alice", namespace: "one", resource: "pods", verb: string(VerbViewTraffic)}]
+	a.mu.Unlock()
+	if retainedAlice || count != 1 {
+		t.Fatalf("expired SAR entries retained=%v total=%d", retainedAlice, count)
+	}
+	for _, namespace := range []string{"four", "five", "six"} {
+		_, _ = a.Allowed(context.Background(), Identity{Username: "bob"}, namespace, VerbViewTraffic)
+	}
+	a.mu.Lock()
+	count = len(a.cache)
+	a.mu.Unlock()
+	if count > 3 {
+		t.Fatalf("global SAR cache entries=%d, want at most 3", count)
+	}
+}
+
 func TestAuthorizationErrorsFailClosedAndAreNotCached(t *testing.T) {
 	var calls atomic.Int32
 	client := subjectAccessReviewClient(func(review *authorizationv1.SubjectAccessReview) (*authorizationv1.SubjectAccessReview, error) {

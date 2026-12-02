@@ -8,6 +8,7 @@ import (
 	"time"
 
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	"github.com/kubenetworks/kubecap/internal/auth"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -40,8 +41,18 @@ func (r *Router) login(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "login body must contain one JSON object")
 		return
 	}
+	if !r.allowLogin(req.RemoteAddr) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "too many login attempts; retry later")
+		return
+	}
 	session, identity, err := r.deps.Authenticator.Login(req.Context(), input.Token)
 	if err != nil {
+		if errors.Is(err, auth.ErrSessionCapacity) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "session capacity reached; retry later")
+			return
+		}
 		r.deps.Metrics.TokenReviewDenied()
 		r.deps.Audit.LoginFailure("", "")
 		writeError(w, http.StatusUnauthorized, "token authentication failed")
@@ -54,11 +65,13 @@ func (r *Router) login(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.csrfMu.Lock()
-	now := time.Now()
-	for id, record := range r.csrf {
-		if !now.Before(record.expires) {
-			delete(r.csrf, id)
-		}
+	r.sweepCSRFLocked(r.now())
+	if len(r.csrf) >= r.maxCSRF {
+		r.csrfMu.Unlock()
+		r.deps.Authenticator.Sessions.Delete(session)
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "session capacity reached; retry later")
+		return
 	}
 	r.csrf[session] = csrfRecord{token: csrf, expires: identity.Expires}
 	r.csrfMu.Unlock()

@@ -36,6 +36,9 @@ type Config struct {
 	QueueSize, BatchSize int
 	BatchInterval        time.Duration
 	Metrics              Metrics
+	// ReassemblyBudget is Server-owned. Production uses one 512 MiB ledger;
+	// tests may inject a smaller budget without sharing flow identity maps.
+	ReassemblyBudget *protocol.ReservationBudget
 }
 
 // Options controls one capture incarnation. Stats remains caller-owned; StoreRaw
@@ -109,9 +112,10 @@ func (c *packetCounters) snapshot() Stats {
 }
 
 type Ingester struct {
-	writer BatchWriter
-	hub    *Hub
-	config Config
+	writer           BatchWriter
+	hub              *Hub
+	config           Config
+	reassemblyBudget *protocol.ReservationBudget
 	packetCounters
 }
 
@@ -125,7 +129,12 @@ func NewIngester(writer BatchWriter, hub *Hub, config Config) *Ingester {
 	if config.BatchInterval <= 0 {
 		config.BatchInterval = defaultBatchInterval
 	}
-	return &Ingester{writer: writer, hub: hub, config: config}
+	budget := config.ReassemblyBudget
+	if budget == nil {
+		metrics, _ := config.Metrics.(protocol.ReservationMetrics)
+		budget = protocol.NewReservationBudget(protocol.DefaultGlobalLimit, metrics)
+	}
+	return &Ingester{writer: writer, hub: hub, config: config, reassemblyBudget: budget}
 }
 
 func (i *Ingester) Stats() Stats {
@@ -288,11 +297,16 @@ func (i *Ingester) recordQueueDrop(stats *SessionStatsHandle) {
 	}
 }
 
-func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc, finalFlushTimeout time.Duration) (int, error) {
-	processor := sessionProcessor{
-		reassembler: protocol.NewReassembler(protocol.DefaultPerFlowLimit, protocol.DefaultGlobalLimit),
+func (i *Ingester) newSessionProcessor() sessionProcessor {
+	return sessionProcessor{
+		reassembler: protocol.NewReassemblerWithBudget(protocol.DefaultPerFlowLimit, i.reassemblyBudget),
 		connections: newConnectionTracker(),
 	}
+}
+
+func (i *Ingester) consumeBatches(ctx context.Context, meta traffic.SessionMetadata, queue <-chan capture.Packet, stats *SessionStatsHandle, storeRaw bool, cancelCapture context.CancelFunc, finalFlushTimeout time.Duration) (int, error) {
+	processor := i.newSessionProcessor()
+	defer processor.reassembler.Close()
 	packets := make([]traffic.PacketRecord, 0, i.config.BatchSize)
 	raw := make([]traffic.RawPacket, 0, i.config.BatchSize)
 	var messages []traffic.ProtocolMessage

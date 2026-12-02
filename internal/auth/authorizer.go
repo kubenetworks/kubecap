@@ -21,7 +21,11 @@ const (
 	VerbViewPayload Verb = "viewpayload"
 )
 
-const authorizationCacheTTL = 30 * time.Second
+const (
+	authorizationCacheTTL          = 30 * time.Second
+	defaultMaxAuthorizationEntries = 4096
+	defaultMaxAuthorizationPerUser = 512
+)
 
 // SubjectAccessReviewClient is the subset of the Kubernetes authorization API
 // used to check namespace-scoped Pod access.
@@ -53,14 +57,19 @@ type authorizationEntry struct {
 // Authorizer performs and briefly caches SubjectAccessReviews. API failures are
 // never converted into allow decisions or cached as denials.
 type Authorizer struct {
-	client SubjectAccessReviewClient
-	mu     sync.Mutex
-	cache  map[authorizationKey]authorizationEntry
-	now    func() time.Time
+	client     SubjectAccessReviewClient
+	mu         sync.Mutex
+	cache      map[authorizationKey]authorizationEntry
+	now        func() time.Time
+	maxEntries int
+	maxPerUser int
 }
 
 func NewAuthorizer(client SubjectAccessReviewClient) *Authorizer {
-	return &Authorizer{client: client, cache: make(map[authorizationKey]authorizationEntry), now: time.Now}
+	return &Authorizer{
+		client: client, cache: make(map[authorizationKey]authorizationEntry), now: time.Now,
+		maxEntries: defaultMaxAuthorizationEntries, maxPerUser: defaultMaxAuthorizationPerUser,
+	}
 }
 
 func encodeAuthorizationGroups(groups []string) string {
@@ -92,6 +101,7 @@ func (a *Authorizer) AllowedResource(ctx context.Context, identity Identity, acc
 	}
 	now := a.now()
 	a.mu.Lock()
+	a.sweepExpiredLocked(now)
 	entry, ok := a.cache[key]
 	a.mu.Unlock()
 	if ok && now.Before(entry.expires) {
@@ -118,7 +128,35 @@ func (a *Authorizer) AllowedResource(ctx context.Context, identity Identity, acc
 	}
 	allowed := review.Status.Allowed && !review.Status.Denied
 	a.mu.Lock()
-	a.cache[key] = authorizationEntry{allowed: allowed, expires: a.now().Add(authorizationCacheTTL)}
+	now = a.now()
+	a.sweepExpiredLocked(now)
+	if a.hasCapacityLocked(key) {
+		a.cache[key] = authorizationEntry{allowed: allowed, expires: now.Add(authorizationCacheTTL)}
+	}
 	a.mu.Unlock()
 	return allowed, nil
+}
+
+func (a *Authorizer) sweepExpiredLocked(now time.Time) {
+	for key, entry := range a.cache {
+		if !now.Before(entry.expires) {
+			delete(a.cache, key)
+		}
+	}
+}
+
+func (a *Authorizer) hasCapacityLocked(key authorizationKey) bool {
+	if _, exists := a.cache[key]; exists {
+		return true
+	}
+	if len(a.cache) >= a.maxEntries {
+		return false
+	}
+	perUser := 0
+	for cached := range a.cache {
+		if cached.user == key.user {
+			perUser++
+		}
+	}
+	return perUser < a.maxPerUser
 }

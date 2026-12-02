@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -67,12 +68,14 @@ func (w *recordingWriter) snapshot() []writtenBatch {
 }
 
 type recordingIngestMetrics struct {
-	mu       sync.Mutex
-	received uint64
-	written  uint64
-	dropped  map[string]uint64
-	depth    int
-	maxDepth int
+	mu               sync.Mutex
+	received         uint64
+	written          uint64
+	dropped          map[string]uint64
+	depth            int
+	maxDepth         int
+	reassemblyMemory int64
+	reassemblyLimits map[string]int
 }
 
 func (m *recordingIngestMetrics) IngestReceived(count uint64) {
@@ -102,6 +105,20 @@ func (m *recordingIngestMetrics) SetIngestQueueDepth(_ string, depth int) {
 	m.mu.Unlock()
 }
 
+func (m *recordingIngestMetrics) SetReassemblyMemory(bytes int64) {
+	m.mu.Lock()
+	m.reassemblyMemory = bytes
+	m.mu.Unlock()
+}
+func (m *recordingIngestMetrics) ReassemblyLimit(resource string) {
+	m.mu.Lock()
+	if m.reassemblyLimits == nil {
+		m.reassemblyLimits = make(map[string]int)
+	}
+	m.reassemblyLimits[resource]++
+	m.mu.Unlock()
+}
+
 func TestIngesterReportsIndependentCountersAndActualQueueDepth(t *testing.T) {
 	metrics := &recordingIngestMetrics{}
 	writer := &recordingWriter{}
@@ -118,6 +135,31 @@ func TestIngesterReportsIndependentCountersAndActualQueueDepth(t *testing.T) {
 	defer metrics.mu.Unlock()
 	if metrics.received != 2 || metrics.written != 2 || metrics.depth != 0 || metrics.maxDepth < 1 || metrics.maxDepth > 2 || len(metrics.dropped) != 0 {
 		t.Fatalf("ingestion metrics received=%d written=%d depth=%d max=%d drops=%v", metrics.received, metrics.written, metrics.depth, metrics.maxDepth, metrics.dropped)
+	}
+}
+
+func TestIngesterUsesSharedProductionReassemblyBudgetAndMetrics(t *testing.T) {
+	metrics := &recordingIngestMetrics{}
+	budget := protocol.NewReservationBudget(40, metrics)
+	i := NewIngester(&recordingWriter{}, nil, Config{ReassemblyBudget: budget})
+	first := i.newSessionProcessor()
+	second := i.newSessionProcessor()
+	first.reassembler.Accept(20, 100, bytes.Repeat([]byte{'a'}, 30), 1, false)
+	second.reassembler.Accept(20, 100, bytes.Repeat([]byte{'b'}, 30), 2, false)
+	if first.reassembler == second.reassembler || budget.Used() != 30 {
+		t.Fatal("ingestion did not pair Session-local flows with the shared budget")
+	}
+	metrics.mu.Lock()
+	memory := metrics.reassemblyMemory
+	limit := metrics.reassemblyLimits["memory"]
+	metrics.mu.Unlock()
+	if memory != 30 || limit != 1 {
+		t.Fatalf("ingestion reassembly metrics memory=%d limits=%d, want 30/1", memory, limit)
+	}
+	first.reassembler.Close()
+	second.reassembler.Close()
+	if budget.Used() != 0 {
+		t.Fatalf("Session cleanup retained %d shared bytes", budget.Used())
 	}
 }
 

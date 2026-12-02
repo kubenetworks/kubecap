@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,9 +24,14 @@ import (
 )
 
 const (
-	sessionCookieName = "kubecap_session"
-	csrfCookieName    = "kubecap_csrf"
-	csrfHeaderName    = "X-CSRF-Token"
+	sessionCookieName   = "kubecap_session"
+	csrfCookieName      = "kubecap_csrf"
+	csrfHeaderName      = "X-CSRF-Token"
+	maxCSRFSessions     = 4096
+	maxLoginPeers       = 1024
+	loginWindow         = time.Minute
+	defaultLoginPerPeer = 10
+	defaultLoginGlobal  = 100
 )
 
 type ExportCoverage = clickhouse.ExportCoverage
@@ -64,15 +70,28 @@ type Dependencies struct {
 }
 
 type Router struct {
-	deps   Dependencies
-	mux    *http.ServeMux
-	csrfMu sync.Mutex
-	csrf   map[string]csrfRecord
+	deps    Dependencies
+	mux     *http.ServeMux
+	csrfMu  sync.Mutex
+	csrf    map[string]csrfRecord
+	now     func() time.Time
+	maxCSRF int
+
+	loginMu       sync.Mutex
+	loginAttempts map[string]loginAttemptWindow
+	loginTotal    loginAttemptWindow
+	loginPerPeer  int
+	loginGlobal   int
 }
 
 type csrfRecord struct {
 	token   string
 	expires time.Time
+}
+
+type loginAttemptWindow struct {
+	started time.Time
+	count   int
 }
 
 type principal struct {
@@ -83,6 +102,10 @@ type principal struct {
 type contextKey struct{}
 
 func NewRouter(dependencies Dependencies) http.Handler {
+	return withStatic(newRouter(dependencies))
+}
+
+func newRouter(dependencies Dependencies) *Router {
 	if dependencies.Metrics == nil {
 		dependencies.Metrics = observability.NewMetrics(prometheus.NewRegistry())
 	}
@@ -92,7 +115,12 @@ func NewRouter(dependencies Dependencies) http.Handler {
 	if dependencies.LiveQueueSize <= 0 {
 		dependencies.LiveQueueSize = 256
 	}
-	r := &Router{deps: dependencies, mux: http.NewServeMux(), csrf: make(map[string]csrfRecord)}
+	r := &Router{
+		deps: dependencies, mux: http.NewServeMux(), csrf: make(map[string]csrfRecord),
+		now: time.Now, maxCSRF: maxCSRFSessions,
+		loginAttempts: make(map[string]loginAttemptWindow),
+		loginPerPeer:  defaultLoginPerPeer, loginGlobal: defaultLoginGlobal,
+	}
 	if hub, ok := dependencies.Hub.(interface {
 		SetQueueDepthCallback(func(string, int))
 	}); ok {
@@ -101,7 +129,7 @@ func NewRouter(dependencies Dependencies) http.Handler {
 		})
 	}
 	r.routes()
-	return withStatic(r)
+	return r
 }
 
 func (r *Router) routes() {
@@ -126,6 +154,46 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	r.mux.ServeHTTP(w, req)
+}
+
+func (r *Router) allowLogin(remoteAddress string) bool {
+	peer := remoteAddress
+	if host, _, err := net.SplitHostPort(remoteAddress); err == nil {
+		peer = host
+	}
+	if peer == "" {
+		peer = "unknown"
+	}
+	now := r.now()
+	r.loginMu.Lock()
+	defer r.loginMu.Unlock()
+	for address, window := range r.loginAttempts {
+		if !now.Before(window.started.Add(loginWindow)) {
+			delete(r.loginAttempts, address)
+		}
+	}
+	if !now.Before(r.loginTotal.started.Add(loginWindow)) {
+		r.loginTotal = loginAttemptWindow{started: now}
+	}
+	peerWindow, exists := r.loginAttempts[peer]
+	if !exists || !now.Before(peerWindow.started.Add(loginWindow)) {
+		peerWindow = loginAttemptWindow{started: now}
+	}
+	if r.loginTotal.count >= r.loginGlobal || peerWindow.count >= r.loginPerPeer || !exists && len(r.loginAttempts) >= maxLoginPeers {
+		return false
+	}
+	peerWindow.count++
+	r.loginTotal.count++
+	r.loginAttempts[peer] = peerWindow
+	return true
+}
+
+func (r *Router) sweepCSRFLocked(now time.Time) {
+	for id, record := range r.csrf {
+		if !now.Before(record.expires) {
+			delete(r.csrf, id)
+		}
+	}
 }
 
 func (r *Router) authenticate(next http.Handler) http.Handler {
@@ -216,11 +284,10 @@ func (r *Router) requireCSRF(w http.ResponseWriter, req *http.Request) bool {
 	}
 	p := requestPrincipal(req)
 	r.csrfMu.Lock()
+	now := r.now()
+	r.sweepCSRFLocked(now)
 	record, ok := r.csrf[p.sessionID]
-	valid := ok && time.Now().Before(record.expires) && subtle.ConstantTimeCompare([]byte(record.token), []byte(header)) == 1
-	if ok && !time.Now().Before(record.expires) {
-		delete(r.csrf, p.sessionID)
-	}
+	valid := ok && subtle.ConstantTimeCompare([]byte(record.token), []byte(header)) == 1
 	r.csrfMu.Unlock()
 	if !valid {
 		writeError(w, http.StatusForbidden, "CSRF token is invalid")

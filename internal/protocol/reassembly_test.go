@@ -121,6 +121,45 @@ func TestReassemblyGlobalCapAccountsForUniqueBytesOnly(t *testing.T) {
 	}
 }
 
+type reassemblyMetricsRecorder struct {
+	memory int64
+	limits map[string]int
+}
+
+func (m *reassemblyMetricsRecorder) SetReassemblyMemory(bytes int64) { m.memory = bytes }
+func (m *reassemblyMetricsRecorder) ReassemblyLimit(resource string) {
+	if m.limits == nil {
+		m.limits = make(map[string]int)
+	}
+	m.limits[resource]++
+}
+
+func TestSessionReassemblersShareAndReclaimOneReservationBudget(t *testing.T) {
+	metrics := &reassemblyMetricsRecorder{}
+	budget := NewReservationBudget(40, metrics)
+	first := NewReassemblerWithBudget(128, budget)
+	second := NewReassemblerWithBudget(128, budget)
+	first.Accept(20, 100, bytes.Repeat([]byte{'a'}, 30), 1, false)
+	second.Accept(20, 100, bytes.Repeat([]byte{'b'}, 30), 2, false)
+	if first.flows[20] == nil || second.flows[20] == nil || first.flows[20] == second.flows[20] {
+		t.Fatal("Session-qualified flow maps were shared or collided")
+	}
+	if first.used != 30 || second.used != 0 || !second.flows[20].disabled || budget.Used() != 30 {
+		t.Fatalf("shared pressure first=%d second=%d budget=%d", first.used, second.used, budget.Used())
+	}
+	if metrics.memory != 30 || metrics.limits["memory"] == 0 {
+		t.Fatalf("production pressure metrics memory=%d limits=%v", metrics.memory, metrics.limits)
+	}
+	first.Close()
+	if budget.Used() != 0 || metrics.memory != 0 {
+		t.Fatalf("Session close retained global reservations: budget=%d metric=%d", budget.Used(), metrics.memory)
+	}
+	second.Close()
+	if budget.Used() != 0 {
+		t.Fatalf("disabled Session close changed budget below zero: %d", budget.Used())
+	}
+}
+
 func TestReassemblyExpiresIdleFlowsAndReleasesGlobalBytes(t *testing.T) {
 	r := NewReassembler(128, 128)
 	now := time.Unix(1000, 0)

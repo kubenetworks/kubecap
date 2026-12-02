@@ -3,10 +3,18 @@ package auth
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 )
+
+const (
+	defaultMaxSessions        = 4096
+	defaultMaxSessionsPerUser = 128
+)
+
+var ErrSessionCapacity = errors.New("session capacity reached; retry after an existing session expires")
 
 type sessionRecord struct {
 	identity Identity
@@ -20,6 +28,8 @@ type SessionStore struct {
 	sessions        map[string]sessionRecord
 	defaultLifetime time.Duration
 	now             func() time.Time
+	maxEntries      int
+	maxPerUser      int
 }
 
 func NewSessionStore(defaultLifetime time.Duration) *SessionStore {
@@ -27,6 +37,8 @@ func NewSessionStore(defaultLifetime time.Duration) *SessionStore {
 		sessions:        make(map[string]sessionRecord),
 		defaultLifetime: defaultLifetime,
 		now:             time.Now,
+		maxEntries:      defaultMaxSessions,
+		maxPerUser:      defaultMaxSessionsPerUser,
 	}
 }
 
@@ -50,6 +62,13 @@ func (s *SessionStore) Put(identity Identity) (string, error) {
 	identity.Expires = expires
 	identity = cloneIdentity(identity)
 
+	s.mu.Lock()
+	s.sweepExpiredLocked(now)
+	capacity := s.hasCapacityLocked(identity.Username)
+	s.mu.Unlock()
+	if !capacity {
+		return "", ErrSessionCapacity
+	}
 	for {
 		random := make([]byte, 32)
 		if _, err := rand.Read(random); err != nil {
@@ -61,6 +80,11 @@ func (s *SessionStore) Put(identity Identity) (string, error) {
 			s.mu.Unlock()
 			continue
 		}
+		s.sweepExpiredLocked(now)
+		if !s.hasCapacityLocked(identity.Username) {
+			s.mu.Unlock()
+			return "", ErrSessionCapacity
+		}
 		s.sessions[session] = sessionRecord{identity: identity, expires: expires}
 		s.mu.Unlock()
 		return session, nil
@@ -71,15 +95,33 @@ func (s *SessionStore) Put(identity Identity) (string, error) {
 func (s *SessionStore) Get(session string) (Identity, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepExpiredLocked(s.now())
 	record, ok := s.sessions[session]
 	if !ok {
 		return Identity{}, false
 	}
-	if !s.now().Before(record.expires) {
-		delete(s.sessions, session)
-		return Identity{}, false
-	}
 	return cloneIdentity(record.identity), true
+}
+
+func (s *SessionStore) sweepExpiredLocked(now time.Time) {
+	for id, record := range s.sessions {
+		if !now.Before(record.expires) {
+			delete(s.sessions, id)
+		}
+	}
+}
+
+func (s *SessionStore) hasCapacityLocked(username string) bool {
+	if len(s.sessions) >= s.maxEntries {
+		return false
+	}
+	perUser := 0
+	for _, record := range s.sessions {
+		if record.identity.Username == username {
+			perUser++
+		}
+	}
+	return perUser < s.maxPerUser
 }
 
 func (s *SessionStore) Delete(session string) {
