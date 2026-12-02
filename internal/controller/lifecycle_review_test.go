@@ -3,16 +3,22 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	agentv1 "github.com/kubenetworks/kubecap/api/agent/v1"
 	kubecapv1 "github.com/kubenetworks/kubecap/api/kubecap/v1alpha1"
+	agentrpc "github.com/kubenetworks/kubecap/internal/agent/rpc"
 	"github.com/kubenetworks/kubecap/internal/capture"
 	"github.com/kubenetworks/kubecap/internal/ingest"
 	"github.com/kubenetworks/kubecap/internal/traffic"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -459,6 +465,293 @@ type sessionIngesterFunc func(context.Context, traffic.SessionMetadata, <-chan c
 
 func (f sessionIngesterFunc) RunSessionWithOptions(ctx context.Context, metadata traffic.SessionMetadata, input <-chan capture.Packet, options ingest.Options) error {
 	return f(ctx, metadata, input, options)
+}
+
+func TestAgentStreamStopPreservesDiscardedDataResult(t *testing.T) {
+	pki := newControllerPKI(t)
+	batchBlocked := make(chan struct{})
+	stopCalled := make(chan struct{})
+	var stopOnce sync.Once
+	engine := agentEngineFunc(func(ctx context.Context, request capture.Request, events chan<- capture.Event) error {
+		events <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		events <- capture.Event{Packet: &capture.Packet{SessionID: request.SessionID, Generation: request.Generation, Sequence: 1}}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	service := &agentrpc.Service{Engine: engine, Host: hostInfoProviderFunc(func(context.Context) (capture.HostInfo, error) {
+		return capture.HostInfo{Version: "dev", EBPF: true, Libpcap: true}, nil
+	})}
+	port := startControllerAgentService(t, pki, agentrpc.AgentURI, service,
+		grpc.ChainUnaryInterceptor(func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if info.FullMethod == agentv1.Agent_StopCapture_FullMethodName {
+				stopOnce.Do(func() { close(stopCalled) })
+			}
+			return handler(ctx, request)
+		}),
+		grpc.ChainStreamInterceptor(func(server any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if info.FullMethod != agentv1.Agent_Capture_FullMethodName {
+				return handler(server, stream)
+			}
+			return handler(server, &discardOnStopStream{ServerStream: stream, batchBlocked: batchBlocked, stopCalled: stopCalled})
+		}),
+	)
+	client, err := NewAgentClient(AgentClientConfig{CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.Capture(context.Background(), "127.0.0.1", validAgentRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-batchBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Agent did not block with a queued packet batch")
+	}
+	stopContext, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopCancel()
+	if err := stream.Stop(stopContext); err != nil {
+		t.Fatalf("StopCapture cleanup error=%v", err)
+	}
+	select {
+	case err := <-stream.Err:
+		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "injected batch send failure") || !strings.Contains(err.Error(), "transport delivery unknown (discarded=1)") {
+			t.Fatalf("controlled-stop terminal error=%v, want genuine send failure and explicit discarded data", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controlled stop discarded the Agent terminal delivery result")
+	}
+}
+
+type discardOnStopStream struct {
+	grpc.ServerStream
+	batchBlocked chan struct{}
+	stopCalled   <-chan struct{}
+	once         sync.Once
+}
+
+func (s *discardOnStopStream) SendMsg(message any) error {
+	event, _ := message.(*agentv1.CaptureEvent)
+	if event != nil && event.GetBatch() != nil {
+		s.once.Do(func() { close(s.batchBlocked) })
+		<-s.stopCalled
+		return status.Error(codes.Unavailable, "injected batch send failure")
+	}
+	return s.ServerStream.SendMsg(message)
+}
+
+func TestPreInfoStopUsesRemoteCleanupAndPersistsUnknownLoss(t *testing.T) {
+	policy, pod, session := testSessionResources()
+	agentPod := testAgentPod("agent-a", "node-a", true)
+	agentPod.Status.PodIP = "127.0.0.1"
+	c, _ := newControllerClient(t, policy, pod, session, agentPod)
+
+	infoBlocked := make(chan struct{})
+	queued := make(chan struct{})
+	engineCanceled := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	stopCalled := make(chan struct{})
+	captureCanceled := make(chan struct{})
+	var stopOnce sync.Once
+	engine := agentEngineFunc(func(ctx context.Context, request capture.Request, events chan<- capture.Event) error {
+		events <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		for sequence := uint64(1); sequence <= 2; sequence++ {
+			events <- capture.Event{Packet: &capture.Packet{SessionID: request.SessionID, Generation: request.Generation, Sequence: sequence}}
+		}
+		close(queued)
+		<-ctx.Done()
+		close(engineCanceled)
+		<-releaseCleanup
+		return ctx.Err()
+	})
+	service := &agentrpc.Service{Engine: engine, Host: hostInfoProviderFunc(func(context.Context) (capture.HostInfo, error) {
+		return capture.HostInfo{Version: "dev", EBPF: true, Libpcap: true}, nil
+	})}
+	pki := newControllerPKI(t)
+	port := startControllerAgentService(t, pki, agentrpc.AgentURI, service,
+		grpc.ChainUnaryInterceptor(func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if info.FullMethod == agentv1.Agent_StopCapture_FullMethodName {
+				select {
+				case <-captureCanceled:
+					t.Error("local Capture was canceled before remote StopCapture")
+				default:
+				}
+				stop := request.(*agentv1.StopCaptureRequest)
+				if stop.SessionId != session.Status.SessionID || stop.Generation != 1 {
+					t.Errorf("StopCapture identity=%s/%d", stop.SessionId, stop.Generation)
+				}
+				stopOnce.Do(func() { close(stopCalled) })
+			}
+			return handler(ctx, request)
+		}),
+		grpc.ChainStreamInterceptor(func(server any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if info.FullMethod != agentv1.Agent_Capture_FullMethodName {
+				return handler(server, stream)
+			}
+			return handler(server, &preInfoBlockingStream{ServerStream: stream, infoBlocked: infoBlocked, stopCalled: stopCalled, captureCanceled: captureCanceled})
+		}),
+	)
+	client, err := NewAgentClient(AgentClientConfig{CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciler, cancel := newTestSessionReconciler(t, c, client, nil)
+	defer cancel()
+	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-infoBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not reach the blocked initial Info receive")
+	}
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Agent did not queue capture packets behind initial Info")
+	}
+	if err := c.Delete(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	reconcileDone := make(chan error, 1)
+	go func() {
+		_, err := reconciler.Reconcile(context.Background(), sessionRequest(session))
+		reconcileDone <- err
+	}()
+	select {
+	case <-stopCalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pre-Info stop did not issue StopCapture")
+	}
+	select {
+	case <-engineCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopCapture did not cancel the pre-Info engine")
+	}
+	select {
+	case err := <-reconcileDone:
+		t.Fatalf("stop returned before remote engine cleanup acknowledgment: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseCleanup)
+	select {
+	case err := <-reconcileDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controlled pre-Info stop did not finish")
+	}
+	got := readSession(t, c, session)
+	if got.Status.Phase != phaseCompleted || !got.Status.TransportLossUnknown {
+		t.Fatalf("pre-Info terminal status=%#v, want Completed with persistent unknown transport loss", got.Status)
+	}
+}
+
+type preInfoBlockingStream struct {
+	grpc.ServerStream
+	infoBlocked     chan struct{}
+	stopCalled      <-chan struct{}
+	captureCanceled chan struct{}
+	infoOnce        sync.Once
+	cancelOnce      sync.Once
+}
+
+func (s *preInfoBlockingStream) SendMsg(message any) error {
+	event, _ := message.(*agentv1.CaptureEvent)
+	if event != nil && event.GetInfo() != nil {
+		s.infoOnce.Do(func() { close(s.infoBlocked) })
+		select {
+		case <-s.stopCalled:
+			return status.Error(codes.Canceled, "initial Info withheld until controlled stop")
+		case <-s.Context().Done():
+			s.cancelOnce.Do(func() { close(s.captureCanceled) })
+			return s.Context().Err()
+		}
+	}
+	return s.ServerStream.SendMsg(message)
+}
+
+func TestInitialCaptureFailureAfterIssuanceCleansUpAndPersistsUnknownLoss(t *testing.T) {
+	policy, pod, session := testSessionResources()
+	c, _ := newControllerClient(t, policy, pod, session, testAgentPod("agent-a", "node-a", true))
+	cleanup := make(chan struct{}, 1)
+	agent := &fakeAgentClient{handler: func(ctx context.Context, _ string, _ capture.Request, call int) (AgentStream, error) {
+		if call > 1 {
+			return blockingAgentStream(ctx, capture.Info{Mode: capture.ModeEBPF}), nil
+		}
+		return AgentStream{Stop: func(context.Context) error {
+			cleanup <- struct{}{}
+			return nil
+		}}, errors.New("receive initial Agent Info: transport delivery unknown (discarded=1)")
+	}}
+	reconciler, cancel := newTestSessionReconciler(t, c, agent, nil)
+	defer cancel()
+	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		return agent.requestCount() >= 2 && readSession(t, c, session).Status.Phase == phaseRunning
+	})
+	select {
+	case <-cleanup:
+	default:
+		t.Fatal("initial setup failure did not attempt remote Agent cleanup")
+	}
+	if got := readSession(t, c, session); !got.Status.TransportLossUnknown {
+		t.Fatal("reconnected Session silently reconciled an initial post-issuance failure")
+	}
+}
+
+func TestControlledStopPreservesTerminalDeliveryFailures(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		terminalErr error
+		stopErr     error
+		wantUnknown bool
+	}{
+		{name: "Agent discarded data", terminalErr: status.Error(codes.Canceled, "context canceled; transport delivery unknown (discarded=2)"), wantUnknown: true},
+		{name: "genuine stream failure", terminalErr: status.Error(codes.Unavailable, "connection reset before terminal delivery"), wantUnknown: true},
+		{name: "expected cancellation", terminalErr: status.Error(codes.Canceled, "context canceled"), wantUnknown: false},
+		{name: "wrapped local cancellation", terminalErr: fmt.Errorf("receive Agent capture event: %w", context.Canceled), wantUnknown: false},
+		{name: "joined cancellation and cleanup failure", terminalErr: errors.Join(context.Canceled, errors.New("detach filter failed")), wantUnknown: true},
+		{name: "no cleanup acknowledgment", terminalErr: status.Error(codes.Canceled, "context canceled"), stopErr: errors.New("StopCapture unavailable"), wantUnknown: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			policy, pod, session := testSessionResources()
+			c, _ := newControllerClient(t, policy, pod, session, testAgentPod("agent-a", "node-a", true))
+			agent := &fakeAgentClient{handler: func(context.Context, string, capture.Request, int) (AgentStream, error) {
+				packets := make(chan capture.Packet)
+				stats := make(chan capture.Stats)
+				errs := make(chan error, 1)
+				stream := AgentStream{Info: capture.Info{Mode: capture.ModeEBPF}, Packets: packets, Stats: stats, Err: errs}
+				stream.Stop = func(context.Context) error {
+					errs <- test.terminalErr
+					close(packets)
+					close(stats)
+					close(errs)
+					return test.stopErr
+				}
+				return stream, nil
+			}}
+			reconciler, cancel := newTestSessionReconciler(t, c, agent, nil)
+			defer cancel()
+			if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return readSession(t, c, session).Status.Phase == phaseRunning })
+			if err := c.Delete(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+				t.Fatal(err)
+			}
+			got := readSession(t, c, session)
+			if got.Status.Phase != phaseCompleted || got.Status.TransportLossUnknown != test.wantUnknown {
+				t.Fatalf("controlled-stop status phase=%q transportLossUnknown=%v, want Completed/%v (terminal error: %v)", got.Status.Phase, got.Status.TransportLossUnknown, test.wantUnknown, test.terminalErr)
+			}
+		})
+	}
 }
 
 func TestManagerCancellationStillRequestsRemoteDrainBeforeStreamCancellation(t *testing.T) {

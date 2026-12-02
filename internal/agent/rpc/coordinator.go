@@ -38,6 +38,7 @@ type streamCoordinator struct {
 type sessionGeneration struct {
 	latest      uint64
 	active      *activeGeneration
+	pending     *activeGeneration
 	completedAt time.Time
 }
 
@@ -48,9 +49,13 @@ type activeGeneration struct {
 }
 
 func (c *streamCoordinator) start(parent context.Context, sessionID string, generation uint64) (context.Context, func(), error) {
-	announced := false
+	var pending *activeGeneration
+	pendingContext := parent
 	for {
-		if err := parent.Err(); err != nil {
+		if err := pendingContext.Err(); err != nil {
+			if pending != nil {
+				c.abandonPending(sessionID, pending)
+			}
 			return nil, nil, err
 		}
 		c.mu.Lock()
@@ -59,8 +64,11 @@ func (c *streamCoordinator) start(parent context.Context, sessionID string, gene
 		}
 		now := c.clock()()
 		c.reclaimCompletedLocked(now)
-		if err := parent.Err(); err != nil {
+		if err := pendingContext.Err(); err != nil {
 			c.mu.Unlock()
+			if pending != nil {
+				c.abandonPending(sessionID, pending)
+			}
 			return nil, nil, err
 		}
 		state := c.sessions[sessionID]
@@ -72,13 +80,21 @@ func (c *streamCoordinator) start(parent context.Context, sessionID string, gene
 			state = &sessionGeneration{}
 			c.sessions[sessionID] = state
 		}
-		if !announced && generation <= state.latest || announced && generation != state.latest {
+		if pending == nil && generation <= state.latest || pending != nil && (generation != state.latest || state.pending != pending) {
 			latest := state.latest
 			c.mu.Unlock()
+			if pending != nil {
+				c.abandonPending(sessionID, pending)
+			}
 			return nil, nil, fmt.Errorf("%w: capture generation %d is stale; latest is %d", errStaleGeneration, generation, latest)
 		}
-		state.latest = generation
-		announced = true
+		if pending == nil {
+			state.latest = generation
+			nextContext, cancel := context.WithCancel(parent)
+			pendingContext = nextContext
+			pending = &activeGeneration{generation: generation, cancel: cancel, done: make(chan struct{})}
+			state.pending = pending
+		}
 		if state.active != nil {
 			active := state.active
 			active.cancel()
@@ -86,19 +102,30 @@ func (c *streamCoordinator) start(parent context.Context, sessionID string, gene
 			select {
 			case <-active.done:
 				continue
-			case <-parent.Done():
-				return nil, nil, parent.Err()
+			case <-pendingContext.Done():
+				c.abandonPending(sessionID, pending)
+				return nil, nil, pendingContext.Err()
 			}
 		}
-		ctx, cancel := context.WithCancel(parent)
-		active := &activeGeneration{generation: generation, cancel: cancel, done: make(chan struct{})}
+		if err := pendingContext.Err(); err != nil {
+			c.mu.Unlock()
+			c.abandonPending(sessionID, pending)
+			return nil, nil, err
+		}
+		// Activation and StopCapture linearize here: Stop either sees this pending
+		// generation and cancels it before this point, or sees it active and waits
+		// for the Capture handler to release the engine.
+		active := pending
 		state.active = active
+		state.pending = nil
 		state.completedAt = time.Time{}
+		ctx := pendingContext
+		pending = nil
 		c.mu.Unlock()
 		var once sync.Once
 		release := func() {
 			once.Do(func() {
-				cancel()
+				active.cancel()
 				c.mu.Lock()
 				if state.active == active {
 					state.active = nil
@@ -115,6 +142,19 @@ func (c *streamCoordinator) start(parent context.Context, sessionID string, gene
 	}
 }
 
+func (c *streamCoordinator) abandonPending(sessionID string, pending *activeGeneration) {
+	pending.cancel()
+	c.mu.Lock()
+	if state := c.sessions[sessionID]; state != nil && state.pending == pending {
+		state.pending = nil
+		if state.active == nil {
+			state.completedAt = c.clock()()
+		}
+	}
+	close(pending.done)
+	c.mu.Unlock()
+}
+
 func (c *streamCoordinator) stop(ctx context.Context, sessionID string, generation uint64) error {
 	c.mu.Lock()
 	state := c.sessions[sessionID]
@@ -128,23 +168,45 @@ func (c *streamCoordinator) stop(ctx context.Context, sessionID string, generati
 		return fmt.Errorf("%w: capture generation %d is stale; latest is %d", errStaleGeneration, generation, latest)
 	}
 	active := state.active
+	pending := state.pending
+	if pending != nil {
+		pending.cancel()
+	}
+	if active != nil {
+		active.cancel()
+	}
 	c.mu.Unlock()
+	for _, completion := range []chan struct{}{pendingDone(pending), activeDone(active)} {
+		if completion == nil {
+			continue
+		}
+		select {
+		case <-completion:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func pendingDone(pending *activeGeneration) chan struct{} {
+	if pending == nil {
+		return nil
+	}
+	return pending.done
+}
+
+func activeDone(active *activeGeneration) chan struct{} {
 	if active == nil {
 		return nil
 	}
-	active.cancel()
-	select {
-	case <-active.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return active.done
 }
 
 func (c *streamCoordinator) reclaimCompletedLocked(now time.Time) {
 	retention := c.retention()
 	for sessionID, state := range c.sessions {
-		if state.active != nil || state.completedAt.IsZero() {
+		if state.active != nil || state.pending != nil || state.completedAt.IsZero() {
 			continue
 		}
 		expiresAt := state.completedAt.Add(retention)

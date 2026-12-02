@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import App from './App';
 import { ApiError, type AnalyzerClient, type PCAPExport } from './api';
-import type { LiveEvent, Packet } from './types';
+import type { LiveEvent, Packet, PolicyResource } from './types';
 
 const packet: Packet = {
   id: 'czo3Ojk',
@@ -236,6 +236,87 @@ it('refreshes Sessions immediately after policy creation', async () => {
   expect(await screen.findByText(/web-capture created/i)).toBeInTheDocument();
   expect(await screen.findByTestId('session-received')).toHaveTextContent('5');
   expect(vi.mocked(client.listSessions).mock.calls.length).toBeGreaterThanOrEqual(2);
+});
+
+it.each([
+  { transition: 'namespace switch', succeeds: true },
+  { transition: 'namespace switch', succeeds: false },
+  { transition: 'namespace round trip', succeeds: true },
+  { transition: 'namespace round trip', succeeds: false },
+  { transition: 'logout/relogin', succeeds: true },
+  { transition: 'logout/relogin', succeeds: false },
+])('invalidates deferred policy creation on $transition when success=$succeeds', async ({ transition, succeeds }) => {
+  const user = userEvent.setup();
+  let identity = 'alice';
+  let resolveCreate!: (resource: PolicyResource) => void;
+  let rejectCreate!: (cause: Error) => void;
+  const createdPolicy: PolicyResource = {
+    metadata: { name: 'stale-policy', namespace: 'shop' },
+    spec: { workloadRef: { kind: 'Deployment', name: 'web' } },
+  };
+  const client = makeClient({
+    login: vi.fn().mockImplementation(async (token: string) => {
+      identity = token;
+      return { identity, groups: [], expires: '2027-01-01T00:00:00Z', csrfToken: `${identity}-csrf` };
+    }),
+    listSessions: vi.fn().mockImplementation(async (namespace: string) => {
+      if (identity !== 'alice' || namespace !== 'shop') return [];
+      return [{ metadata: { name: 'stale-pod', namespace: 'shop' }, status: { sessionID: 'stale-session', received: 99 } }];
+    }),
+    createPolicy: vi.fn(() => new Promise<PolicyResource>((resolve, reject) => {
+      resolveCreate = resolve;
+      rejectCreate = reject;
+    })),
+  });
+  render(<App client={client} initialNamespace="shop" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'alice');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  const policyForm = within(document.querySelector('.policy-form') as HTMLElement);
+  await user.type(policyForm.getByLabelText(/^policy name$/i), 'stale-policy');
+  await user.type(policyForm.getByLabelText(/^workload name$/i), 'web');
+  await user.click(screen.getByRole('button', { name: /create policy/i }));
+  await waitFor(() => expect(client.createPolicy).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ namespace: 'shop' }) }), 'alice-csrf'));
+
+  if (transition.startsWith('namespace')) {
+    await user.clear(screen.getByLabelText(/^namespace$/i));
+    await user.type(screen.getByLabelText(/^namespace$/i), 'other');
+    await user.click(screen.getByRole('button', { name: /apply filters/i }));
+    await waitFor(() => expect(client.listSessions).toHaveBeenCalledWith('other'));
+    if (transition === 'namespace round trip') {
+      await user.clear(screen.getByLabelText(/^namespace$/i));
+      await user.type(screen.getByLabelText(/^namespace$/i), 'shop');
+      await user.click(screen.getByRole('button', { name: /apply filters/i }));
+      await waitFor(() => expect(client.listSessions).toHaveBeenCalledWith('shop'));
+    }
+  } else {
+    await user.click(screen.getByRole('button', { name: /sign out/i }));
+    await user.type(screen.getByLabelText(/kubernetes token/i), 'bob');
+    await user.click(screen.getByRole('button', { name: /sign in/i }));
+    expect(await screen.findByText(/signed in as bob/i)).toBeInTheDocument();
+    await waitFor(() => expect(client.listSessions).toHaveBeenCalledWith('shop'));
+  }
+  if (transition !== 'namespace round trip') {
+    expect(screen.queryByTestId('session-received')).not.toBeInTheDocument();
+  }
+  const sessionCallsBefore = vi.mocked(client.listSessions).mock.calls.length;
+  const workloadCallsBefore = vi.mocked(client.listWorkloads).mock.calls.length;
+  const policyCallsBefore = vi.mocked(client.listPolicies).mock.calls.length;
+
+  await act(async () => {
+    if (succeeds) resolveCreate(createdPolicy);
+    else rejectCreate(new Error('stale policy creation failure'));
+  });
+  expect(vi.mocked(client.listSessions).mock.calls.length).toBe(sessionCallsBefore);
+  expect(vi.mocked(client.listWorkloads).mock.calls.length).toBe(workloadCallsBefore);
+  expect(vi.mocked(client.listPolicies).mock.calls.length).toBe(policyCallsBefore);
+  expect(screen.queryByText(/stale-policy created/i)).not.toBeInTheDocument();
+  expect(screen.queryByText(/stale policy creation failure/i)).not.toBeInTheDocument();
+  if (transition !== 'namespace round trip') {
+    expect(screen.queryByTestId('session-received')).not.toBeInTheDocument();
+  }
+  if (transition.startsWith('namespace')) {
+    expect(screen.getByRole('button', { name: /create policy/i })).toBeEnabled();
+  }
 });
 
 it('refreshes authorized Sessions when policy listing is view-only denied', async () => {

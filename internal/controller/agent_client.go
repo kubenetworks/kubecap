@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	agentv1 "github.com/kubenetworks/kubecap/api/agent/v1"
@@ -40,11 +42,17 @@ type AgentStream struct {
 	Err     <-chan error
 	// Stop requests controlled remote cleanup and returns only after the Agent
 	// acknowledges that the predecessor engine has terminated.
-	Stop func(context.Context) error
+	Stop AgentStopFunc
 }
 
+type AgentStopFunc func(context.Context) error
+
+// AgentStopRegistrar publishes the controlled-stop handle immediately before
+// Capture RPC issuance, before the initial Info receive can block.
+type AgentStopRegistrar func(AgentStopFunc)
+
 type AgentClient interface {
-	Capture(context.Context, string, capture.Request) (AgentStream, error)
+	Capture(context.Context, string, capture.Request, ...AgentStopRegistrar) (AgentStream, error)
 }
 
 type AgentStreamMetrics interface {
@@ -139,7 +147,7 @@ func NewAgentClient(config AgentClientConfig) (AgentClient, error) {
 	return &grpcAgentClient{tlsConfig: tlsConfig, port: port, metrics: config.Metrics, version: version}, nil
 }
 
-func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request capture.Request) (AgentStream, error) {
+func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request capture.Request, registrars ...AgentStopRegistrar) (AgentStream, error) {
 	if err := capture.ValidateRequest(request); err != nil {
 		return AgentStream{}, err
 	}
@@ -175,31 +183,45 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 		return AgentStream{}, &AgentCompatibilityError{ServerVersion: c.version, AgentVersion: agentVersion}
 	}
 	protoRequest := requestToProto(request, time.Now())
+	var stopOnce sync.Once
+	var stopResult error
+	stop := func(stopContext context.Context) error {
+		stopOnce.Do(func() {
+			stopResult = c.stopCapture(stopContext, podIP, request)
+			// Remote release is always attempted before local stream teardown.
+			cancel()
+			_ = connection.Close()
+		})
+		return stopResult
+	}
+	if len(registrars) > 0 && registrars[0] != nil {
+		registrars[0](stop)
+	}
+	failAfterIssuance := func(captureErr error) (AgentStream, error) {
+		stopContext, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if stopErr := stop(stopContext); stopErr != nil {
+			captureErr = errors.Join(captureErr, stopErr)
+		}
+		return AgentStream{Stop: stop}, captureErr
+	}
 	rpcStream, err := agentClient.Capture(streamContext, protoRequest)
 	if err != nil {
-		cancel()
-		_ = connection.Close()
-		return AgentStream{}, fmt.Errorf("start Agent capture: %w", err)
+		return failAfterIssuance(fmt.Errorf("start Agent capture: %w", err))
 	}
 	first, err := rpcStream.Recv()
 	if err != nil {
-		cancel()
-		_ = connection.Close()
-		return AgentStream{}, fmt.Errorf("receive initial Agent Info: %w", err)
+		return failAfterIssuance(fmt.Errorf("receive initial Agent Info: %w", err))
 	}
 	if first == nil || first.GetInfo() == nil {
-		cancel()
-		_ = connection.Close()
-		return AgentStream{}, fmt.Errorf("first Agent capture event must be Info")
+		return failAfterIssuance(fmt.Errorf("first Agent capture event must be Info"))
 	}
 	info := infoFromProto(first.GetInfo())
 	packets := make(chan capture.Packet, 256)
 	stats := make(chan capture.Stats, 16)
 	errorsChannel := make(chan error, 1)
 	go pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel, c.metrics)
-	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel, Stop: func(stopContext context.Context) error {
-		return c.stopCapture(stopContext, podIP, request)
-	}}, nil
+	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel, Stop: stop}, nil
 }
 
 func (c *grpcAgentClient) stopCapture(ctx context.Context, podIP string, request capture.Request) error {
@@ -216,6 +238,49 @@ func (c *grpcAgentClient) stopCapture(ctx context.Context, podIP string, request
 		return fmt.Errorf("acknowledge Agent capture stop: %w", err)
 	}
 	return nil
+}
+
+func contextCancellationOnly(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !contextCancellationOnly(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return contextCancellationOnly(wrapped.Unwrap())
+	}
+	return err == context.Canceled || err == context.DeadlineExceeded
+}
+
+func expectedAgentCancellation(err error) bool {
+	if err == nil || strings.Contains(err.Error(), "transport delivery unknown") {
+		return false
+	}
+	if contextCancellationOnly(err) {
+		return true
+	}
+	var grpcError interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &grpcError) || grpcError.GRPCStatus() == nil {
+		return false
+	}
+	terminal := grpcError.GRPCStatus()
+	if terminal.Code() != codes.Canceled && terminal.Code() != codes.DeadlineExceeded {
+		return false
+	}
+	// The Agent uses these canonical messages only after its finish path has
+	// accounted for discarded delivery. Other canceled RPC/protocol results are
+	// not proof that every captured packet reached the controller.
+	return terminal.Message() == context.Canceled.Error() || terminal.Message() == context.DeadlineExceeded.Error()
 }
 
 func pumpAgentStream(
@@ -245,7 +310,7 @@ func pumpAgentStream(
 		if err != nil {
 			code := status.Code(err)
 			cancellation := err == io.EOF || code == codes.Canceled || code == codes.DeadlineExceeded
-			if ctx.Err() != nil && cancellation {
+			if ctx.Err() != nil && cancellation && expectedAgentCancellation(err) {
 				terminalErr = ctx.Err()
 			} else if err != io.EOF {
 				// A real terminal RPC result is more precise than a concurrent
