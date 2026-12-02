@@ -153,19 +153,28 @@ func TestMigrateCreatesConfiguredTTLBeforeAlter(t *testing.T) {
 	for _, test := range []struct {
 		statement int
 		table     string
+		timestamp string
 		hours     int
 	}{
-		{0, "packets", 24},
-		{1, "packet_payloads", 72},
-		{2, "protocol_messages", 24},
+		{0, "packets", "eventTime", 24},
+		{1, "packet_payloads", "eventTime", 72},
+		{2, "protocol_messages", "messageTimestamp", 24},
 	} {
 		statement := conn.statements[test.statement]
 		if !strings.HasPrefix(statement, "CREATE TABLE IF NOT EXISTS "+test.table+" ") {
 			t.Errorf("statement %d targets wrong table: %q", test.statement, statement)
 		}
-		ttl := fmt.Sprintf("TTL eventDate + INTERVAL %d HOUR DELETE", test.hours)
+		ttl := fmt.Sprintf("TTL %s + INTERVAL %d HOUR DELETE", test.timestamp, test.hours)
 		if !strings.Contains(statement, ttl) {
 			t.Errorf("%s CREATE lacks %q: %q", test.table, ttl, statement)
+		}
+		if !strings.Contains(statement, "PARTITION BY eventDate") {
+			t.Errorf("%s daily partition changed: %q", test.table, statement)
+		}
+		alter := conn.statements[test.statement+3]
+		wantAlter := fmt.Sprintf("ALTER TABLE %s MODIFY TTL %s + INTERVAL %d HOUR DELETE", test.table, test.timestamp, test.hours)
+		if alter != wantAlter {
+			t.Errorf("%s ALTER=%q, want %q", test.table, alter, wantAlter)
 		}
 	}
 }
