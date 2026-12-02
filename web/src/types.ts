@@ -118,6 +118,15 @@ export interface Workload {
   name: string;
 }
 
+export interface SessionCondition {
+  type: string;
+  status: 'True' | 'False' | 'Unknown' | string;
+  reason?: string;
+  message?: string;
+  observedGeneration?: number;
+  lastTransitionTime?: string;
+}
+
 export interface CaptureSession {
   metadata: { name: string; namespace: string };
   status: {
@@ -125,6 +134,9 @@ export interface CaptureSession {
     generation?: number;
     phase?: string;
     captureMode?: string;
+    fallbackReason?: string;
+    transportLossUnknown?: boolean;
+    conditions?: SessionCondition[];
     received?: number;
     written?: number;
     dropped?: number;
