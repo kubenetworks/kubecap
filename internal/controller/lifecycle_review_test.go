@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -366,6 +367,63 @@ func TestControllerPassesStoreRawFalseToIngester(t *testing.T) {
 	decoded, raw, _ := writer.counts()
 	if decoded != 1 || raw != 0 {
 		t.Fatalf("storeRaw=false wrote decoded/raw=%d/%d, want 1/0", decoded, raw)
+	}
+}
+
+func TestIncompatibleAgentIsVisibleSessionCondition(t *testing.T) {
+	policy, pod, session := testSessionResources()
+	c, _ := newControllerClient(t, policy, pod, session, testAgentPod("agent-a", "node-a", true))
+	agent := &fakeAgentClient{handler: func(context.Context, string, capture.Request, int) (AgentStream, error) {
+		return AgentStream{}, &AgentCompatibilityError{ServerVersion: "v1.0.0", AgentVersion: "v2.0.0"}
+	}}
+	reconciler := newLifecycleSessionReconciler(t, c, agent, &lifecycleWriter{written: make(chan struct{}, 1)})
+	if _, err := reconciler.Reconcile(context.Background(), sessionRequest(session)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		got := readSession(t, c, session)
+		condition := meta.FindStatusCondition(got.Status.Conditions, conditionReady)
+		return got.Status.Phase == phaseDegraded && condition != nil && condition.Reason == "AgentIncompatible" && strings.Contains(condition.Message, "incompatible")
+	})
+}
+
+func TestControlledRunStopWaitsForAgentAcknowledgment(t *testing.T) {
+	runContext, cancel := context.WithCancel(context.Background())
+	run := &captureRun{ctx: runContext, cancel: cancel, done: make(chan struct{}), stop: func(context.Context) error {
+		return nil
+	}}
+	go func() {
+		<-runContext.Done()
+		close(run.done)
+	}()
+	ackStarted := make(chan struct{})
+	releaseAck := make(chan struct{})
+	run.stop = func(context.Context) error {
+		close(ackStarted)
+		<-releaseAck
+		return nil
+	}
+	reconciler := &SessionReconciler{}
+	stopped := make(chan struct{})
+	go func() {
+		reconciler.stopRun(run)
+		close(stopped)
+	}()
+	select {
+	case <-ackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("controlled stop did not request Agent acknowledgment")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("controlled stop returned before Agent acknowledgment")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseAck)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("controlled stop did not finish after Agent acknowledgment")
 	}
 }
 

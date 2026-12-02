@@ -82,6 +82,7 @@ type captureRun struct {
 
 	mu            sync.Mutex
 	configHash    string
+	stop          func(context.Context) error
 	totals        sessionCounters
 	current       *ingest.SessionStatsHandle
 	agentStats    capture.Stats
@@ -403,13 +404,21 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 		stream, captureErr := r.Agent.Capture(generationContext, agent.Status.PodIP, request)
 		if captureErr != nil {
 			cancelGeneration()
-			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, "AgentStreamFailed", captureErr.Error(), agent.Name, run)
+			reason := "AgentStreamFailed"
+			var incompatible *AgentCompatibilityError
+			if errors.As(captureErr, &incompatible) {
+				reason = "AgentIncompatible"
+			}
+			_ = r.setSessionStatus(context.Background(), run.key, phaseDegraded, reason, captureErr.Error(), agent.Name, run)
 			if !r.sleepReconnect(ctx, attempt) {
 				return
 			}
 			attempt++
 			continue
 		}
+		run.mu.Lock()
+		run.stop = stream.Stop
+		run.mu.Unlock()
 		_ = r.setSessionStatus(context.Background(), run.key, phaseRunning, "CaptureRunning", "Agent capture is active", agent.Name, run, stream.Info)
 		generationStats := ingest.NewSessionStats(request.SessionID, request.Generation)
 		run.startGeneration(generationStats)
@@ -677,18 +686,28 @@ func (r *SessionReconciler) activeRun(key types.NamespacedName) *captureRun {
 
 func (r *SessionReconciler) stopActive(key types.NamespacedName) {
 	run := r.activeRun(key)
-	if run == nil {
-		return
+	if run != nil {
+		r.stopRun(run)
 	}
+}
+
+func (r *SessionReconciler) stopRun(run *captureRun) {
 	run.cancel()
+	run.mu.Lock()
+	stop := run.stop
+	run.mu.Unlock()
+	if stop != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = stop(ctx)
+		cancel()
+	}
 	<-run.done
 }
 
 func (r *SessionReconciler) stopAndGetRun(key types.NamespacedName) *captureRun {
 	run := r.activeRun(key)
 	if run != nil {
-		run.cancel()
-		<-run.done
+		r.stopRun(run)
 	}
 	return run
 }
@@ -702,12 +721,15 @@ func (r *SessionReconciler) stopAll() {
 		runs = append(runs, run)
 	}
 	r.mu.Unlock()
+	var workers sync.WaitGroup
+	workers.Add(len(runs))
 	for _, run := range runs {
-		run.cancel()
+		go func() {
+			defer workers.Done()
+			r.stopRun(run)
+		}()
 	}
-	for _, run := range runs {
-		<-run.done
-	}
+	workers.Wait()
 }
 
 func (r *captureRun) hash() string {

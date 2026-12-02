@@ -19,8 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Agent_GetInfo_FullMethodName = "/kubecap.agent.v1.Agent/GetInfo"
-	Agent_Capture_FullMethodName = "/kubecap.agent.v1.Agent/Capture"
+	Agent_GetInfo_FullMethodName     = "/kubecap.agent.v1.Agent/GetInfo"
+	Agent_StopCapture_FullMethodName = "/kubecap.agent.v1.Agent/StopCapture"
+	Agent_Capture_FullMethodName     = "/kubecap.agent.v1.Agent/Capture"
 )
 
 // AgentClient is the client API for Agent service.
@@ -28,6 +29,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type AgentClient interface {
 	GetInfo(ctx context.Context, in *GetInfoRequest, opts ...grpc.CallOption) (*GetInfoResponse, error)
+	StopCapture(ctx context.Context, in *StopCaptureRequest, opts ...grpc.CallOption) (*StopCaptureResponse, error)
 	Capture(ctx context.Context, in *CaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CaptureEvent], error)
 }
 
@@ -43,6 +45,16 @@ func (c *agentClient) GetInfo(ctx context.Context, in *GetInfoRequest, opts ...g
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetInfoResponse)
 	err := c.cc.Invoke(ctx, Agent_GetInfo_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentClient) StopCapture(ctx context.Context, in *StopCaptureRequest, opts ...grpc.CallOption) (*StopCaptureResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StopCaptureResponse)
+	err := c.cc.Invoke(ctx, Agent_StopCapture_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +85,7 @@ type Agent_CaptureClient = grpc.ServerStreamingClient[CaptureEvent]
 // for forward compatibility.
 type AgentServer interface {
 	GetInfo(context.Context, *GetInfoRequest) (*GetInfoResponse, error)
+	StopCapture(context.Context, *StopCaptureRequest) (*StopCaptureResponse, error)
 	Capture(*CaptureRequest, grpc.ServerStreamingServer[CaptureEvent]) error
 	mustEmbedUnimplementedAgentServer()
 }
@@ -86,6 +99,9 @@ type UnimplementedAgentServer struct{}
 
 func (UnimplementedAgentServer) GetInfo(context.Context, *GetInfoRequest) (*GetInfoResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetInfo not implemented")
+}
+func (UnimplementedAgentServer) StopCapture(context.Context, *StopCaptureRequest) (*StopCaptureResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StopCapture not implemented")
 }
 func (UnimplementedAgentServer) Capture(*CaptureRequest, grpc.ServerStreamingServer[CaptureEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method Capture not implemented")
@@ -129,6 +145,24 @@ func _Agent_GetInfo_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Agent_StopCapture_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopCaptureRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).StopCapture(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_StopCapture_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).StopCapture(ctx, req.(*StopCaptureRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Agent_Capture_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(CaptureRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -150,6 +184,10 @@ var Agent_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetInfo",
 			Handler:    _Agent_GetInfo_Handler,
+		},
+		{
+			MethodName: "StopCapture",
+			Handler:    _Agent_StopCapture_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
