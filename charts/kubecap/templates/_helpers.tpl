@@ -16,11 +16,6 @@ app.kubernetes.io/component: server
 app.kubernetes.io/part-of: kubecap
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
-{{- define "kubecap.releaseVersion" -}}
-{{- $version := default .Chart.AppVersion .Values.releaseVersion | trim -}}
-{{- if or (empty $version) (eq $version "dev") }}{{ fail "releaseVersion must be a non-dev release identity; omit it to use Chart.appVersion" }}{{ end -}}
-{{ $version }}
-{{- end -}}
 {{- define "kubecap.agentLabels" -}}
 app.kubernetes.io/name: {{ include "kubecap.agentName" . }}
 app.kubernetes.io/component: agent

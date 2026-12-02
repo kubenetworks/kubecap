@@ -14,7 +14,7 @@ helm template kubecap "$CHART" --namespace kubecap-system \
 helm template kubecap "$CHART" --namespace kubecap-system \
   --set clickhouse.dsn=tcp://clickhouse.database.svc:19000 \
   --set server.service.port=18080 --set server.adminPort=19090 --set agent.port=19443 \
-  --set releaseVersion=2.0.0 \
+  --set releaseVersion=2.0.0 --set server.image.tag=cached-old --set agent.image.tag=independent-new \
   --set server.exports.concurrency=3 --set server.exports.spoolLimit=512Mi \
   --set server.exports.totalSpoolLimit=1Gi --set server.exports.tempDir=/custom-exports >"$TMP/custom.yaml"
 
@@ -54,7 +54,7 @@ server_env = {item["name"]: item for item in server_container["env"]}
 with open(sys.argv[5], encoding="utf-8") as stream:
     app_version = str(yaml.safe_load(stream)["appVersion"])
 assert app_version != "dev"
-assert server_env["KUBECAP_VERSION"]["value"] == app_version
+assert "KUBECAP_VERSION" not in server_env, "Helm must not relabel the Server binary's linked release"
 assert server_env["INGEST_QUEUE_SIZE"]["value"] == "10000"
 assert server_env["CLICKHOUSE_BATCH_SIZE"]["value"] == "5000"
 assert server_env["CLICKHOUSE_BATCH_INTERVAL"]["value"] == "500ms"
@@ -89,7 +89,7 @@ assert agent_pod["hostNetwork"] is True
 assert agent_pod["nodeSelector"]["kubernetes.io/os"] == "linux"
 agent_container = container(agent, "agent")
 agent_env = {item["name"]: item for item in agent_container["env"]}
-assert agent_env["KUBECAP_VERSION"]["value"] == app_version
+assert "KUBECAP_VERSION" not in agent_env, "Helm must not relabel the Agent binary's linked release"
 expected_caps = ["SYS_ADMIN", "SYS_PTRACE", "NET_RAW", "NET_ADMIN", "BPF", "PERFMON", "SYS_RESOURCE", "IPC_LOCK"]
 assert agent_container["securityContext"]["capabilities"]["add"] == expected_caps
 assert agent_container["securityContext"]["privileged"] is False
@@ -157,7 +157,8 @@ custom_server = container(one(custom, "Deployment", "kubecap-server"), "server")
 assert custom_server["args"] == ["--listen=:18080"]
 custom_server_env = {item["name"]: item for item in custom_server["env"]}
 assert custom_server_env["AGENT_PORT"]["value"] == "19443"
-assert custom_server_env["KUBECAP_VERSION"]["value"] == "2.0.0"
+assert "KUBECAP_VERSION" not in custom_server_env
+assert custom_server["image"].endswith(":cached-old"), custom_server["image"]
 assert custom_server_env["EXPORT_CONCURRENCY"]["value"] == "3"
 assert custom_server_env["EXPORT_SPOOL_LIMIT"]["value"] == "512Mi"
 assert custom_server_env["EXPORT_TOTAL_SPOOL_LIMIT"]["value"] == "1Gi"
@@ -166,7 +167,8 @@ custom_export_volume = [item for item in one(custom, "Deployment", "kubecap-serv
 assert custom_export_volume[0]["emptyDir"]["sizeLimit"] == "1Gi"
 custom_agent = container(one(custom, "DaemonSet", "kubecap-agent"), "agent")
 custom_agent_env = {item["name"]: item for item in custom_agent["env"]}
-assert custom_agent_env["KUBECAP_VERSION"]["value"] == "2.0.0"
+assert "KUBECAP_VERSION" not in custom_agent_env
+assert custom_agent["image"].endswith(":independent-new"), custom_agent["image"]
 assert custom_agent["args"] == ["--listen=:19443"]
 custom_policy = one(custom, "NetworkPolicy", "kubecap-server")
 custom_ingress = {port["port"] for rule in custom_policy["spec"]["ingress"] for port in rule.get("ports", [])}
@@ -186,6 +188,10 @@ for dockerfile in "$ROOT/build/Dockerfile.server" "$ROOT/build/Dockerfile.agent"
     exit 1
   fi
 done
+
+# The e2e build-time override reaches both binaries; Helm cannot replace it.
+grep -q 'RELEASE_VERSION=${KUBECAP_VERSION:-' "$ROOT/tests/e2e/run.sh"
+test "$(make -C "$ROOT" -n build-images VERSION=9.8.7 | grep -c -- '--build-arg KUBECAP_VERSION=9.8.7')" -eq 2
 
 grep -q "single-replica" "$CHART/templates/NOTES.txt"
 grep -q "not highly available" "$CHART/templates/NOTES.txt"

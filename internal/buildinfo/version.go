@@ -1,12 +1,7 @@
-// Package buildinfo provides the release identity shared by both capture
-// endpoints. Release builds inject Version with -ldflags; chart deployments
-// explicitly provide the same value to Server and Agent through the environment.
+// Package buildinfo provides the release identity linked into each capture
+// endpoint. Release builds inject Version with -ldflags; deployment manifests
+// cannot replace that identity at runtime.
 package buildinfo
-
-import (
-	"os"
-	"strings"
-)
 
 const DevelopmentVersion = "dev"
 
@@ -14,12 +9,9 @@ const DevelopmentVersion = "dev"
 // builds replace it with charts/kubecap/Chart.yaml's appVersion.
 var Version = DevelopmentVersion
 
-// VersionFromEnvironment gives an explicitly deployed release identity
-// precedence over the linked value. Empty or whitespace-only input retains the
-// linked development/release default rather than creating an empty identity.
-func VersionFromEnvironment() string {
-	if version := strings.TrimSpace(os.Getenv("KUBECAP_VERSION")); version != "" {
-		return version
-	}
+// LinkedVersion returns the identity compiled into this executable. Environment
+// variables are intentionally ignored so cached images and independent image
+// tags cannot be mislabeled by chart release intent.
+func LinkedVersion() string {
 	return Version
 }
