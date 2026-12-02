@@ -28,6 +28,11 @@ agent:
   privileged: false
   hostPID: true
   capabilities: ["SYS_ADMIN", "SYS_PTRACE", "NET_RAW", "NET_ADMIN", "BPF", "PERFMON", "SYS_RESOURCE", "IPC_LOCK"]
+  # Based on Moby v27.5.1's reviewed default profile; its capability-gated
+  # setns/bpf/perf_event_open rules match the explicit capabilities above.
+  seccompProfile:
+    type: Localhost
+    localhostProfile: kubecap/kubecap-agent.json
   resources:
     requests:
       cpu: 50m

@@ -15,8 +15,8 @@ import (
 const maxLoginBody = 16 << 10
 
 func (r *Router) login(w http.ResponseWriter, req *http.Request) {
-	if origin := req.Header.Get("Origin"); origin != "" && !r.originAllowed(req, origin) {
-		writeError(w, http.StatusForbidden, "origin is not allowed")
+	if origin := req.Header.Get("Origin"); origin == "" || !r.originAllowed(req, origin) {
+		writeError(w, http.StatusForbidden, "origin is required and must be allowed")
 		return
 	}
 	if r.deps.Authenticator == nil {

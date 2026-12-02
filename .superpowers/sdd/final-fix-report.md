@@ -92,9 +92,15 @@ RED: namespace/auth/uninstall focused tests failed on missing controls, and both
 
 GREEN: `go test ./internal/cli ./cmd/kubecap ./cmd/kubectl-cap` and `go test -race` for the same packages passed. The fake API discovery request used only `/api/v1/namespaces/kubecap-system/services/kubecap-server`; both legacy OIDC transports constructed successfully. Fake apiextensions tests proved the two capture CRDs were removed while an unrelated CRD survived, and command tests verified ordering and retained-data output. No real cluster uninstall was run in this increment.
 
-## Must-fix minors
+## Must-fix minors — Make, seccomp, Origin, supported use: FIXED
 
-In progress. No completion claim yet.
+`make e2e` now checks and executes the real executable `tests/e2e/run.sh`. The Agent renders `Localhost` profile `kubecap/kubecap-agent.json`, vendored from Moby v27.5.1's reviewed default with `SCMP_ACT_ERRNO` and capability-gated `setns`/`bpf`/`perf_event_open` rules matching the chart. Render tests validate both the Pod field and those rules. The Kind harness installs that file on each disposable node; production documentation makes node-profile installation an explicit prerequisite rather than pretending `RuntimeDefault` is compatible.
+
+Login now rejects absent Origin before TokenReview. Both CLI entrypoints send the selected Server's actual HTTP(S) origin, which works with same-host loopback forwarding and configured direct/Ingress origins. Mutation Origin+CSRF and Origin-less export Referer/fetch-metadata+CSRF gates were rerun unchanged. README documents the profile, separate namespaces, bounded state, actual reconnect/reconciliation, atomic export warnings, and unknown transport accounting.
+
+RED: Helm rendering lacked `seccompProfile`; absent-Origin login returned 200; CLI login omitted Origin.
+
+GREEN: `make -n e2e`, executable/shell syntax checks, and `bash charts/kubecap/tests/render_test.sh` passed. Focused login, CLI Origin, mutation, and all export security tests passed. The real Kind run remains the required runtime proof for this seccomp profile and is recorded in final verification, not assumed from rendering.
 
 ## Final verification
 

@@ -17,6 +17,7 @@ Capture is continuous rather than a one-shot `kubectl sniff` command. A replacem
 - A reachable ClickHouse native-protocol DSN. The optional embedded ClickHouse is a single-replica demo, not a highly available production database. Its default user is unauthenticated and relies on the included NetworkPolicy; use authenticated external ClickHouse for production.
 - kubectl and Helm 3 for Helm installation, or Go 1.24+ to build the CLI from source.
 - The Agent runs as root with hostPID, hostNetwork (required for host TC/netlink), and explicit capabilities. It is not privileged by default and does not mount host root. Its mTLS gRPC port listens on the node network. Granting `agent.privileged=true` increases host access and must be a conscious cluster-security decision.
+- The Agent uses the reviewed `Localhost` seccomp profile `kubecap/kubecap-agent.json`, based on Moby v27.5.1 with capability-gated `setns`, BPF, and perf operations. Before rollout, install `charts/kubecap/files/kubecap-agent-seccomp.json` as `/var/lib/kubelet/seccomp/kubecap/kubecap-agent.json` on every eligible node (or install the equivalent profile through your node configuration system). The Kind acceptance harness does this automatically on disposable nodes.
 
 ## Quickstart from a clean checkout
 
@@ -26,6 +27,10 @@ These commands install into `kubecap-system` and capture a workload in `shop`. S
 git clone https://github.com/kubenetworks/kubecap.git
 cd kubecap
 make build-cli
+
+# Required once per node for the Agent's reviewed Localhost seccomp profile.
+sudo install -D -m 0644 charts/kubecap/files/kubecap-agent-seccomp.json \
+  /var/lib/kubelet/seccomp/kubecap/kubecap-agent.json
 
 # Demo only. For production, omit clickhouse.embedded.enabled and set clickhouse.dsn.
 bin/kubecap install --namespace kubecap-system \
@@ -183,14 +188,14 @@ Without Ingress, use `kubectl -n shop get capturepolicies` and `kubectl -n shop 
 | `storeRaw` | Default true. False stores metadata/messages without raw packet bytes. |
 | `maxPacketsPerSecond`, `maxBytesPerSecond` | Per-Session agent rate limits; excess traffic is counted as dropped. |
 
-Defaults also include an ingestion queue of 10000 packets, ClickHouse batches of up to 5000 packets every 500 ms, a live client queue of 256 events, metadata TTL of 168 hours, and raw TTL of 24 hours. Tune resources and retention for the actual workload; these defaults are not a capacity guarantee.
+Defaults also include an ingestion queue of 10000 packets, ClickHouse batches of up to 5000 packets every 500 ms, a live client queue of 256 events, one Server-global 512 MiB reassembly reservation budget, metadata TTL of 168 hours, and raw TTL of 24 hours. Auth sessions, CSRF state, SAR cache entries, login windows, and browser recovery are bounded and expiry-swept. Tune resources and retention for the actual workload; these defaults are not a capacity guarantee.
 
 CaptureSession status reports phase, capture mode, fallback reason, immutable Pod identity, generation, and received/written/dropped counters. Drops include agent rate/ring-buffer/queue loss and ingestion/write/abandonment loss. An outage is visible in status rather than being presented as lossless capture.
 
 ## Security notes
 
 - Server and Agent use chart-managed mutual TLS with fixed SPIFFE URI identities. Certificate and CA rotation are staged so mixed old/new identities retain trust during rollout.
-- Mutating API calls require Origin and CSRF checks. Login/logout cookies are SameSite=Strict and Secure on HTTPS/Ingress paths.
+- Login requires an explicit allowed Origin before TokenReview; browsers supply it on POST and both CLI entrypoints send the selected Server's actual HTTP(S) origin, including numeric loopback port-forwards. Mutating calls additionally require CSRF. Origin-less browser export GETs remain denied unless same-origin Referer/fetch metadata and CSRF all validate. Login/logout cookies are SameSite=Strict and Secure on HTTPS/Ingress paths.
 - Namespace authorization is fail-closed. `capture` permits policy mutation, `viewtraffic` permits redacted traffic, and `viewpayload` permits full details/PCAP export.
 - The separate admin metrics listener binds to the Server Pod IP. NetworkPolicy isolates Server, Agent, and embedded ClickHouse ports; remember that some CNIs treat hostNetwork Pods differently, so Agent mTLS remains mandatory.
 - Tokens, payload bytes, and full sensitive headers must not appear in audit events. Protect ClickHouse and retained PVCs as packet payload storage.

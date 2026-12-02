@@ -426,6 +426,20 @@ func (at *apiTest) serve(req *http.Request) *httptest.ResponseRecorder {
 	return rr
 }
 
+func TestLoginRequiresExplicitAllowedOrigin(t *testing.T) {
+	at := newAPITest(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", strings.NewReader(`{"token":"valid-token"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	at.handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("absent-Origin login status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if got := at.tokenReviews.Load(); got != 0 {
+		t.Fatalf("absent Origin caused %d TokenReviews", got)
+	}
+}
+
 func TestLoginThrottlesPeerBeforeTokenReview(t *testing.T) {
 	at := newAPITest(t)
 	at.router.loginPerPeer = 2

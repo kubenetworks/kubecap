@@ -15,7 +15,8 @@ helm template kubecap "$CHART" --namespace kubecap-system \
   --set clickhouse.dsn=tcp://clickhouse.database.svc:19000 \
   --set server.service.port=18080 --set server.adminPort=19090 --set agent.port=19443 >"$TMP/custom.yaml"
 
-python3 - "$TMP/external.yaml" "$TMP/embedded.yaml" "$TMP/custom.yaml" <<'PY'
+python3 - "$TMP/external.yaml" "$TMP/embedded.yaml" "$TMP/custom.yaml" "$CHART/files/kubecap-agent-seccomp.json" <<'PY'
+import json
 import sys
 import yaml
 
@@ -68,6 +69,15 @@ agent_container = container(agent, "agent")
 expected_caps = ["SYS_ADMIN", "SYS_PTRACE", "NET_RAW", "NET_ADMIN", "BPF", "PERFMON", "SYS_RESOURCE", "IPC_LOCK"]
 assert agent_container["securityContext"]["capabilities"]["add"] == expected_caps
 assert agent_container["securityContext"]["privileged"] is False
+assert agent_container["securityContext"]["seccompProfile"] == {"type": "Localhost", "localhostProfile": "kubecap/kubecap-agent.json"}
+with open(sys.argv[4], encoding="utf-8") as stream:
+    seccomp = json.load(stream)
+assert seccomp["defaultAction"] == "SCMP_ACT_ERRNO"
+for syscall, capability in [("setns", "CAP_SYS_ADMIN"), ("bpf", "CAP_BPF"), ("perf_event_open", "CAP_PERFMON")]:
+    assert any(
+        syscall in rule.get("names", []) and rule.get("action") == "SCMP_ACT_ALLOW" and capability in rule.get("includes", {}).get("caps", [])
+        for rule in seccomp["syscalls"]
+    ), (syscall, capability)
 assert not any(item.get("hostPath", {}).get("path") == "/" for item in agent_pod.get("volumes", []))
 secret_volumes = [item for item in agent_pod["volumes"] if item["name"] == "mtls"]
 assert len(secret_volumes) == 1
