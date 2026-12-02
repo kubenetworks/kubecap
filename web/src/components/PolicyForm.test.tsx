@@ -3,6 +3,34 @@ import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import { PolicyForm } from './PolicyForm';
 
+it('submits rate limits and structured CIDR and port filters', async () => {
+  const user = userEvent.setup();
+  const submit = vi.fn().mockResolvedValue(undefined);
+  render(<PolicyForm namespace="shop" onSubmit={submit} />);
+  await user.type(screen.getByLabelText(/^policy name/i), 'limited');
+  await user.type(screen.getByLabelText(/workload name/i), 'web');
+  await user.type(screen.getByLabelText(/source CIDRs/i), '10.0.0.0/8, 192.168.0.0/16');
+  await user.type(screen.getByLabelText(/destination CIDRs/i), '2001:db8::/32');
+  await user.type(screen.getByLabelText(/^source ports/i), '1000-2000, 443');
+  await user.type(screen.getByLabelText(/^destination ports/i), '53, 8000-8001');
+  await user.type(screen.getByLabelText(/max packets/i), '25');
+  await user.type(screen.getByLabelText(/max bytes/i), '4096');
+  await user.click(screen.getByRole('button', { name: /create policy/i }));
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    spec: expect.objectContaining({
+      filter: {
+        protocols: [],
+        sourceCIDRs: ['10.0.0.0/8', '192.168.0.0/16'],
+        destinationCIDRs: ['2001:db8::/32'],
+        sourcePorts: [{ first: 1000, last: 2000 }, { first: 443, last: 443 }],
+        destinationPorts: [{ first: 53, last: 53 }, { first: 8000, last: 8001 }],
+      },
+      maxPacketsPerSecond: 25,
+      maxBytesPerSecond: 4096,
+    }),
+  }));
+});
+
 it('creates a typed capture policy with workload and capture settings', async () => {
   const user = userEvent.setup();
   const submit = vi.fn().mockResolvedValue(undefined);

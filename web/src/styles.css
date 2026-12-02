@@ -68,6 +68,10 @@ h3 { font-size: .8rem; color: #b9c8d8; text-transform: uppercase; letter-spacing
 .packet-heading { display: flex; justify-content: space-between; align-items: center; margin: 1rem 0 .5rem; }
 .packet-heading h2 { margin: 0; }
 .packet-heading span { color: var(--muted); font-size: .75rem; }
+.message-record { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: .7rem; margin-bottom: .6rem; }
+.message-heading, .message-meta { display: flex; flex-wrap: wrap; gap: .6rem; justify-content: space-between; }
+.message-heading span, .message-meta { color: var(--muted); font-size: .72rem; }
+.message-meta { justify-content: flex-start; margin: .35rem 0; }
 
 .packet-table { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); }
 .packet-header, .packet-row { display: grid; grid-template-columns: 100px 54px minmax(130px, 1fr) minmax(130px, 1fr) 70px 64px minmax(220px, 1.8fr); gap: .6rem; align-items: center; padding: 0 .75rem; }

@@ -72,7 +72,17 @@ RED: server tests failed on missing snapshot-record support; browser tests obser
 
 GREEN: `go test ./internal/serverapi ./internal/storage/clickhouse` and race tests passed, including pre-row/midstream abort, missing-raw mixed-link, and late raw-link mismatch. Real ClickHouse 25.8 `TestExportCoverageAndRawStream` passed with an explicit metadata-only selected row and canonical raw content. Browser `npm --prefix web test -- --run src/api.test.ts src/App.test.tsx` passed all 32 tests and `npm --prefix web run build` passed; committed dist was refreshed. Wireshark execution remains NOT VERIFIED.
 
-## Findings 9–10 and must-fix minors
+## Finding 9 — production analyzer state: FIXED
+
+Real `DecodePacket` now persists deterministic metadata-only frame/layer/network/transport trees with absolute captured-frame offsets. No application payload is copied into these trees. Capture timestamps propagate through bidirectional HTTP and DNS correlation; matched responses carry actual capture-time latency. Production ingestion stores those message timestamps, associations, packet sequences, and latency.
+
+The web client has typed protocol-message filters/models and renders message/flow/request associations, packet links, latency, and recursive details. One latest-request-wins resource path refreshes Sessions, workloads, policies, and messages immediately on relevant changes, after policy creation, and every two seconds; cleanup/auth generation invalidates old responses. WebSocket reconnect uses cancellable 100 ms-to-2 s backoff. Because Hub subscriptions have no replay, each successful reconnect emits an all-generation reconciliation into the existing bounded 5,000-packet HTTP recovery path. The policy form exposes packet/byte limits and structured source/destination CIDR and validated port-range controls without emitting unrelated defaults.
+
+RED: golden decode failed on empty DetailsJSON; timestamp/latency tests failed on missing Segment/ApplicationMessage APIs; browser tests failed on missing message APIs/panel, no immediate Session refresh, and no second socket after close; the policy test could not find Source CIDRs.
+
+GREEN: `go test ./internal/protocol ./internal/ingest ./internal/serverapi` and race tests passed. `TestRunSessionParsesBidirectionalHTTPWithoutSYN` proves actual captured-frame detail persistence, 375 ms matched HTTP latency, and associations. `TestCapturedFrameIngestionProducesAuthorizedProtocolTree` covers real frame → Ingester → authorized API with an absolute source offset. `npm --prefix web test` passed all 47 tests, including polling, reconnect cancellation/reconciliation, and controls; `npm --prefix web run build` passed and dist was refreshed. Browser tests and the Go integration are complementary; no Playwright browser run is claimed.
+
+## Finding 10 and must-fix minors
 
 In progress. No completion claim yet.
 

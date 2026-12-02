@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 import App from './App';
@@ -26,6 +26,7 @@ function makeClient(overrides: Partial<AnalyzerClient> = {}): AnalyzerClient {
     login: vi.fn().mockResolvedValue({ identity: 'alice', groups: ['developers'], expires: '2027-01-01T00:00:00Z', csrfToken: 'csrf-token' }),
     logout: vi.fn().mockResolvedValue(undefined),
     listPackets: vi.fn().mockResolvedValue({ packets: [] }),
+    listMessages: vi.fn().mockResolvedValue([]),
     getPacket: vi.fn().mockResolvedValue(packet),
     listSessions: vi.fn().mockResolvedValue([]),
     listWorkloads: vi.fn().mockResolvedValue([]),
@@ -94,6 +95,41 @@ it('renders the selected Session received, written and dropped counters', async 
   expect(screen.getByTestId('session-written')).toHaveTextContent('1198');
   expect(screen.getByTestId('session-dropped')).toHaveTextContent('2');
   expect(screen.getByTestId('session-generation')).toHaveTextContent('7');
+});
+
+it('polls existing Session counters and workload state', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listSessions: vi.fn()
+      .mockResolvedValueOnce([{ metadata: { name: 'web-pod', namespace: 'shop' }, status: { sessionID: 's', received: 1, written: 1 } }])
+      .mockResolvedValueOnce([{ metadata: { name: 'web-pod', namespace: 'shop' }, status: { sessionID: 's', received: 1, written: 1 } }])
+      .mockResolvedValue([{ metadata: { name: 'web-pod', namespace: 'shop' }, status: { sessionID: 's', received: 9, written: 8 } }]),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'valid-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  expect(await screen.findByTestId('session-received')).toHaveTextContent('1');
+  await waitFor(() => expect(screen.getByTestId('session-received')).toHaveTextContent('9'), { timeout: 3500 });
+  expect(vi.mocked(client.listWorkloads).mock.calls.length).toBeGreaterThanOrEqual(2);
+}, 5000);
+
+it('refreshes Sessions immediately after policy creation', async () => {
+  const user = userEvent.setup();
+  const client = makeClient({
+    listSessions: vi.fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ metadata: { name: 'web-pod', namespace: 'shop' }, status: { sessionID: 'new-session', phase: 'Running', received: 5, written: 5 } }]),
+  });
+  render(<App client={client} initialNamespace="shop" />);
+  await user.type(screen.getByLabelText(/kubernetes token/i), 'valid-token');
+  await user.click(screen.getByRole('button', { name: /sign in/i }));
+  const policyForm = within(document.querySelector('.policy-form') as HTMLElement);
+  await user.type(policyForm.getByLabelText(/^policy name$/i), 'web-capture');
+  await user.type(policyForm.getByLabelText(/^workload name$/i), 'web');
+  await user.click(screen.getByRole('button', { name: /create policy/i }));
+  expect(await screen.findByText(/web-capture created/i)).toBeInTheDocument();
+  expect(await screen.findByTestId('session-received')).toHaveTextContent('5');
+  expect(vi.mocked(client.listSessions).mock.calls.length).toBeGreaterThanOrEqual(2);
 });
 
 it('authenticates a Token and loads the analyzer identity', async () => {
@@ -418,6 +454,29 @@ it('retains recovered rows when an older empty snapshot resolves', async () => {
   expect(await screen.findByRole('row', { name: /recovered before old snapshot/ })).toBeInTheDocument();
   await act(async () => { resolveSnapshot({ packets: [] }); });
   expect(screen.getByRole('row', { name: /recovered before old snapshot/ })).toBeInTheDocument();
+});
+
+it('renders protocol message associations, packet links and matched latency', async () => {
+  const client = makeClient({
+    listMessages: vi.fn().mockResolvedValue([
+      {
+        sessionID: 's', generation: 7, sequence: 10, flowID: 42, messageSequence: 1,
+        timestamp: '2026-11-30T00:00:00Z', protocol: 'HTTP/1.1', direction: 'egress', method: 'GET', target: '/orders',
+        details: { kind: 'request' }, packetSequences: [10],
+      },
+      {
+        sessionID: 's', generation: 7, sequence: 11, flowID: 42, messageSequence: 2, requestMessageSequence: 1,
+        timestamp: '2026-11-30T00:00:00.375Z', protocol: 'HTTP/1.1', direction: 'ingress', httpStatus: 204,
+        latencyNanos: 375000000, details: { kind: 'response' }, packetSequences: [11, 12],
+      },
+    ]),
+  });
+  render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+  expect(await screen.findByText('GET /orders')).toBeInTheDocument();
+  expect(screen.getByText(/request message #1/i)).toBeInTheDocument();
+  expect(screen.getByText(/375 ms/i)).toBeInTheDocument();
+  expect(screen.getByText(/packets 11, 12/i)).toBeInTheDocument();
+  expect(screen.getAllByText(/flow 42/i)).toHaveLength(2);
 });
 
 it('keeps PCAP missing-packet and truncation warnings visible after download', async () => {

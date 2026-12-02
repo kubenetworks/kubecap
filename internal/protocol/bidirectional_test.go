@@ -17,7 +17,7 @@ func TestAcceptSegmentSYNAndBidirectionalCorrelation(t *testing.T) {
 		t.Fatalf("SYN messages = %#v", msgs)
 	}
 	request := []byte("GET /isn HTTP/1.1\r\nHost: example\r\n\r\n")
-	msgs := r.AcceptSegment(Segment{ConnectionID: 100, Direction: DirectionClientToServer, TCPSequence: 1001, FIN: true, PacketSequence: 2, Data: request})
+	msgs := r.AcceptSegment(Segment{ConnectionID: 100, Direction: DirectionClientToServer, TCPSequence: 1001, FIN: true, PacketSequence: 2, PacketTimestamp: time.Unix(100, 0), Data: request})
 	if len(msgs) != 1 || msgs[0].Summary != "GET /isn" {
 		t.Fatalf("request messages = %#v", msgs)
 	}
@@ -25,7 +25,7 @@ func TestAcceptSegmentSYNAndBidirectionalCorrelation(t *testing.T) {
 		t.Fatal("request FIN removed connection before server response")
 	}
 	response := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-	msgs = r.AcceptSegment(Segment{ConnectionID: 100, Direction: DirectionServerToClient, TCPSequence: 9000, FIN: true, PacketSequence: 3, Data: response})
+	msgs = r.AcceptSegment(Segment{ConnectionID: 100, Direction: DirectionServerToClient, TCPSequence: 9000, FIN: true, PacketSequence: 3, PacketTimestamp: time.Unix(100, 250*int64(time.Millisecond)), Data: response})
 	if len(msgs) != 1 {
 		t.Fatalf("response messages = %#v", msgs)
 	}
@@ -34,6 +34,9 @@ func TestAcceptSegmentSYNAndBidirectionalCorrelation(t *testing.T) {
 		t.Fatalf("bidirectional correlation = %#v", details)
 	}
 	assertPacketSequences(t, msgs[0], 3)
+	if !msgs[0].Timestamp.Equal(time.Unix(100, 250*int64(time.Millisecond))) || msgs[0].Latency != 250*time.Millisecond {
+		t.Fatalf("response capture timestamp/latency = %s/%s", msgs[0].Timestamp, msgs[0].Latency)
+	}
 	if r.flows[100] != nil || r.used != 0 || len(r.expiry) != 0 {
 		t.Fatalf("closed connection was not centrally removed: flow=%#v used=%d heap=%d", r.flows[100], r.used, len(r.expiry))
 	}
@@ -153,6 +156,18 @@ func TestAcceptDNSDatagramCorrelationAndAssociations(t *testing.T) {
 	assertPacketSequences(t, msgs[0], 21)
 	if r.used != 0 {
 		t.Fatalf("completed UDP correlation retained budget: %d", r.used)
+	}
+}
+
+func TestAcceptDNSDatagramAtComputesCaptureLatency(t *testing.T) {
+	query := testDNSPacket(t, false, 0)
+	response := testDNSPacket(t, true, 0)
+	r := NewReassembler(4096, 4096)
+	requestTime := time.Unix(200, 0)
+	r.AcceptDNSDatagramAt(105, DirectionClientToServer, 20, query, requestTime)
+	messages := r.AcceptDNSDatagramAt(105, DirectionServerToClient, 21, response, requestTime.Add(40*time.Millisecond))
+	if len(messages) != 1 || !messages[0].Timestamp.Equal(requestTime.Add(40*time.Millisecond)) || messages[0].Latency != 40*time.Millisecond {
+		t.Fatalf("DNS response timestamp/latency = %#v", messages)
 	}
 }
 

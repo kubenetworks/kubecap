@@ -16,6 +16,7 @@ import type {
   PacketFilter,
   PolicyInput,
   PolicyResource,
+  ProtocolMessage,
   Workload,
 } from './types';
 
@@ -168,6 +169,19 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : 'Request failed';
 }
 
+function messageTitle(message: ProtocolMessage): string {
+  if (message.method) return `${message.method} ${message.target || ''}`.trim();
+  if (message.dnsQuery) return `DNS ${message.dnsQuery} ${message.dnsType || ''} ${message.dnsResponseCode || ''}`.trim();
+  if (message.httpStatus !== undefined) return `HTTP ${message.httpStatus}`;
+  return message.protocol;
+}
+
+function messageLatency(nanoseconds = 0): string {
+  if (nanoseconds <= 0) return '';
+  const milliseconds = nanoseconds / 1_000_000;
+  return `${Number.isInteger(milliseconds) ? milliseconds : milliseconds.toFixed(3)} ms`;
+}
+
 export default function App({ initialEvents, initialNamespace = 'default', initialSession = '', client: injectedClient }: AppProps) {
   const client = injectedClient ?? defaultClient;
   const preview = initialEvents !== undefined;
@@ -186,6 +200,9 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const [sessions, setSessions] = useState<CaptureSession[]>([]);
   const [workloads, setWorkloads] = useState<Workload[]>([]);
   const [policies, setPolicies] = useState<PolicyResource[]>([]);
+  const [messages, setMessages] = useState<ProtocolMessage[]>([]);
+  const [messageError, setMessageError] = useState('');
+  const resourceRequest = useRef(0);
   const [packets, setPackets] = useState<Packet[]>(() => mergePackets([], initialPackets));
   const packetsRef = useRef(new Map<string, Packet>(packets.map((packet) => [packetKey(packet), packet])));
   const [draft, setDraft] = useState<FilterDraft>(emptyDraft);
@@ -391,20 +408,44 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     return () => { active = false; close(); };
   }, [activeNamespace, auth, client, injectedClient, preview, receiveGap, session, upsertPackets]);
 
+  const refreshResources = useCallback(async () => {
+    const request = ++resourceRequest.current;
+    const generation = authGeneration.current;
+    const namespace = activeNamespace;
+    const selectedSession = session;
+    const filters = filtersRef.current;
+    try {
+      const messageRequest = selectedSession ? client.listMessages({
+        namespace, session: selectedSession, generation: filters.generation,
+        protocol: filters.protocol, from: filters.from, to: filters.to, limit: 200,
+      }) : Promise.resolve([]);
+      const [nextSessions, nextWorkloads, nextPolicies, nextMessages] = await Promise.all([
+        client.listSessions(namespace), client.listWorkloads(namespace), client.listPolicies(namespace), messageRequest,
+      ]);
+      if (generation !== authGeneration.current || request !== resourceRequest.current) return;
+      setSessions(nextSessions);
+      setWorkloads(nextWorkloads);
+      setPolicies(nextPolicies);
+      setMessages(nextMessages);
+      setMessageError('');
+      setSession((existing) => existing || nextSessions.find((item) => item.status.sessionID)?.status.sessionID || '');
+    } catch (cause) {
+      if (generation === authGeneration.current && request === resourceRequest.current) setMessageError(errorText(cause));
+    }
+  }, [activeNamespace, client, session]);
+
   useEffect(() => {
-    if (!auth || preview) return;
-    let current = true;
-    Promise.all([client.listSessions(activeNamespace), client.listWorkloads(activeNamespace), client.listPolicies(activeNamespace)])
-      .then(([nextSessions, nextWorkloads, nextPolicies]) => {
-        if (!current) return;
-        setSessions(nextSessions);
-        setWorkloads(nextWorkloads);
-        setPolicies(nextPolicies);
-        setSession((existing) => existing || nextSessions.find((item) => item.status.sessionID)?.status.sessionID || '');
-      })
-      .catch((cause) => { if (current) setQueryError(errorText(cause)); });
-    return () => { current = false; };
-  }, [activeNamespace, auth, client]);
+    if (!auth || preview && !injectedClient) return;
+    let active = true;
+    const refresh = () => { if (active) void refreshResources(); };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      resourceRequest.current += 1;
+    };
+  }, [activeNamespace, appliedFilters, auth, client, injectedClient, preview, refreshResources]);
 
   useEffect(() => {
     if (!auth || preview) return;
@@ -415,6 +456,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     authGeneration.current += 1;
     detailRequest.current += 1;
     queryGeneration.current += 1;
+    resourceRequest.current += 1;
     activeQuery.current = '';
     recovering.current = false;
     outstandingGap.current = null;
@@ -432,6 +474,8 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     setLastGap(null);
     setQueryPending(false);
     setQueryError('');
+    setMessages([]);
+    setMessageError('');
     setExportPending(false);
     setExportMessage('');
   }
@@ -507,7 +551,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   async function submitPolicy(policy: PolicyInput) {
     if (!auth) return;
     await client.createPolicy(policy, auth.csrfToken);
-    setPolicies(await client.listPolicies(activeNamespace));
+    await refreshResources();
   }
 
   function togglePause() {
@@ -636,6 +680,22 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
         {queryError && <p className="error" role="alert">{queryError}</p>}
         <div className="packet-heading"><h2>Packets</h2><span>{queryPending ? 'Loading…' : `${visiblePackets.length} shown${pausedCount ? ` · ${pausedCount} buffered` : ''}`}</span></div>
         <PacketTable packets={visiblePackets} selectedID={selected?.id ?? ''} onSelect={(packet) => void selectPacket(packet)} follow={!paused} />
+
+        <section className="messages-panel" aria-label="Protocol messages">
+          <div className="packet-heading"><h2>Protocol messages</h2><span>{messages.length} shown</span></div>
+          {messageError && <p className="error" role="alert">Protocol messages unavailable: {messageError}</p>}
+          {messages.map((message) => <article className="message-record" key={`${message.sessionID}:${message.generation}:${message.flowID}:${message.messageSequence}`}>
+            <div className="message-heading"><strong>{messageTitle(message)}</strong><span>{message.protocol} · flow {message.flowID}</span></div>
+            <div className="message-meta">
+              <span>message #{message.messageSequence}</span>
+              {message.requestMessageSequence !== undefined && <span>request message #{message.requestMessageSequence}</span>}
+              {message.latencyNanos !== undefined && message.latencyNanos > 0 && <span>latency {messageLatency(message.latencyNanos)}</span>}
+              {message.packetSequences && message.packetSequences.length > 0 && <span>packets {message.packetSequences.join(', ')}</span>}
+            </div>
+            <ProtocolTree value={message.details} />
+          </article>)}
+          {!messageError && messages.length === 0 && <p className="empty-state">No protocol messages match this Session and time range.</p>}
+        </section>
 
         <section className="detail-panel">
           {selected ? <>

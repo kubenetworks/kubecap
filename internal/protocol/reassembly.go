@@ -32,17 +32,20 @@ const (
 )
 
 type Segment struct {
-	ConnectionID   uint64
-	Direction      Direction
-	TCPSequence    uint32
-	SYN, FIN, RST  bool
-	PacketSequence uint64
-	Data           []byte
+	ConnectionID    uint64
+	Direction       Direction
+	TCPSequence     uint32
+	SYN, FIN, RST   bool
+	PacketSequence  uint64
+	PacketTimestamp time.Time
+	Data            []byte
 }
 
 type ApplicationMessage struct {
 	Protocol            string
 	Summary             string
+	Timestamp           time.Time
+	Latency             time.Duration
 	RedactedDetailsJSON []byte
 	FullDetailsJSON     []byte
 	PacketSequences     []uint64
@@ -79,6 +82,7 @@ type streamState struct {
 	finPacket   uint64
 
 	detection        []byte
+	detectTimestamp  time.Time
 	detectionRanges  []packetSpan
 	detectionPackets map[uint64]struct{}
 	detectScanned    int
@@ -308,7 +312,7 @@ func (r *Reassembler) acceptSegmentLocked(segment Segment, now time.Time) []Appl
 			return nil
 		}
 	}
-	messages := r.processDirection(flow, segment.Direction)
+	messages := r.processDirection(flow, segment.Direction, segment.PacketTimestamp)
 	if flow.legacy && segment.Direction == DirectionClientToServer {
 		flow.nextSequence = direction.cursor
 		flow.finSet = direction.finSet
@@ -602,7 +606,7 @@ func (r *Reassembler) drainPending(flow *flowState, direction *streamState) []pe
 	return ready
 }
 
-func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction) []ApplicationMessage {
+func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction, timestamp time.Time) []ApplicationMessage {
 	direction := flow.directions[directionIndex]
 	ready := r.drainPending(flow, direction)
 	finReached := direction.finSet && direction.cursor == direction.finSequence && len(direction.pending) == 0
@@ -612,7 +616,7 @@ func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction
 			break
 		}
 		if flow.protocol == protocolUnknown {
-			kind := r.feedDetection(flow, direction, part)
+			kind := r.feedDetection(flow, direction, part, timestamp)
 			if kind == protocolUnknown {
 				continue
 			}
@@ -628,7 +632,7 @@ func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction
 			}
 			continue
 		}
-		messages = append(messages, r.feedParser(flow, directionIndex, direction, part.data, part.packetSequences)...)
+		messages = append(messages, r.feedParser(flow, directionIndex, direction, part.data, part.packetSequences, timestamp)...)
 	}
 	if flow.disabled {
 		return messages
@@ -662,12 +666,15 @@ func (r *Reassembler) processDirection(flow *flowState, directionIndex Direction
 	return messages
 }
 
-func (r *Reassembler) feedDetection(flow *flowState, direction *streamState, part pendingSegment) protocolKind {
+func (r *Reassembler) feedDetection(flow *flowState, direction *streamState, part pendingSegment, timestamp time.Time) protocolKind {
 	if !r.reserve(flow, len(part.data)) {
 		r.disableConnection(flow)
 		return protocolNoMatch
 	}
 	start := len(direction.detection)
+	if start == 0 {
+		direction.detectTimestamp = timestamp
+	}
 	direction.detection = append(direction.detection, part.data...)
 	if !r.reserveMetadata(flow, detectionRangeBytes) {
 		r.disableConnection(flow)
@@ -757,15 +764,17 @@ func (r *Reassembler) feedDetection(flow *flowState, direction *streamState, par
 func (r *Reassembler) activateParser(flow *flowState, directionIndex Direction, direction *streamState) []ApplicationMessage {
 	data := direction.detection
 	ranges := direction.detectionRanges
+	timestamp := direction.detectTimestamp
 	r.release(flow, len(data))
 	r.releaseMetadata(flow, len(ranges)*detectionRangeBytes)
 	r.releasePacketSet(flow, direction.detectionPackets)
 	direction.detection = nil
+	direction.detectTimestamp = time.Time{}
 	direction.detectionRanges = nil
 	direction.detectionPackets = make(map[uint64]struct{})
 	var messages []ApplicationMessage
 	for _, span := range ranges {
-		messages = append(messages, r.feedParser(flow, directionIndex, direction, data[span.start:span.end], span.packetSequences)...)
+		messages = append(messages, r.feedParser(flow, directionIndex, direction, data[span.start:span.end], span.packetSequences, timestamp)...)
 		if flow.disabled {
 			break
 		}
@@ -773,7 +782,7 @@ func (r *Reassembler) activateParser(flow *flowState, directionIndex Direction, 
 	return messages
 }
 
-func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, direction *streamState, data []byte, packets []uint64) []ApplicationMessage {
+func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, direction *streamState, data []byte, packets []uint64, timestamp time.Time) []ApplicationMessage {
 	if len(data) == 0 || flow.disabled || flow.upgraded {
 		return nil
 	}
@@ -802,7 +811,7 @@ func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, dire
 			parser.onRequest = nil
 			parser.hint = nil
 		}()
-		events, err := parser.feed(r, flow, data, packets, r.httpHint(flow))
+		events, err := parser.feed(r, flow, data, packets, r.httpHint(flow), timestamp)
 		if err != nil {
 			r.disableConnection(flow)
 			return messages
@@ -812,7 +821,7 @@ func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, dire
 		}
 		return messages
 	case protocolDNS:
-		events, err := r.feedDNSStream(flow, direction, data, packets)
+		events, err := r.feedDNSStream(flow, direction, data, packets, timestamp)
 		messages := make([]ApplicationMessage, 0, len(events))
 		for i, event := range events {
 			if flow.disabled {
@@ -823,7 +832,7 @@ func (r *Reassembler) feedParser(flow *flowState, directionIndex Direction, dire
 			}
 			packets := sortedPacketSet(event.packets)
 			r.releasePacketSet(flow, event.packets)
-			messages = append(messages, r.completeDNS(flow, directionIndex, event.message, event.id, event.response, event.question, packets)...)
+			messages = append(messages, r.completeDNSAt(flow, directionIndex, event.message, event.id, event.response, event.question, packets, event.timestamp)...)
 		}
 		if err != nil {
 			r.disableConnection(flow)
@@ -893,6 +902,7 @@ func (r *Reassembler) releaseDirection(flow *flowState, direction *streamState) 
 	r.releaseMetadata(flow, len(direction.detectionRanges)*detectionRangeBytes)
 	r.releasePacketSet(flow, direction.detectionPackets)
 	direction.detection = nil
+	direction.detectTimestamp = time.Time{}
 	direction.detectionRanges = nil
 	direction.detectionPackets = make(map[uint64]struct{})
 	if direction.http != nil {
@@ -950,6 +960,10 @@ func (r *Reassembler) removeConnectionLocked(id uint64) {
 
 func (r *Reassembler) completeHTTP(flow *flowState, direction Direction, event *httpEvent) []ApplicationMessage {
 	message, requestContext := event.message()
+	message.Timestamp = event.timestamp
+	if event.response != nil && event.previous != nil && !event.previous.timestamp.IsZero() && event.timestamp.After(event.previous.timestamp) {
+		message.Latency = event.timestamp.Sub(event.previous.timestamp)
+	}
 	messageID := uint64(0)
 	if event.request != nil {
 		messageID = requestContext.messageID
@@ -1037,6 +1051,10 @@ func (r *Reassembler) finishHTTPResponse(flow *flowState, previous *httpRequestC
 }
 
 func (r *Reassembler) AcceptDNSDatagram(connectionID uint64, direction Direction, packetSequence uint64, data []byte) []ApplicationMessage {
+	return r.AcceptDNSDatagramAt(connectionID, direction, packetSequence, data, time.Time{})
+}
+
+func (r *Reassembler) AcceptDNSDatagramAt(connectionID uint64, direction Direction, packetSequence uint64, data []byte, timestamp time.Time) []ApplicationMessage {
 	message, event, err := parseDNSMessage(data, false)
 	if err != nil || direction > DirectionServerToClient {
 		return nil
@@ -1059,18 +1077,19 @@ func (r *Reassembler) AcceptDNSDatagram(connectionID uint64, direction Direction
 	}
 	flow.protocol = protocolDNS
 	message.PacketSequences = []uint64{packetSequence}
-	return r.completeDNS(flow, direction, message, event.id, event.response, event.question, message.PacketSequences)
+	return r.completeDNSAt(flow, direction, message, event.id, event.response, event.question, message.PacketSequences, timestamp)
 }
 
 type dnsStreamEvent struct {
-	message  ApplicationMessage
-	id       uint16
-	response bool
-	question string
-	packets  map[uint64]struct{}
+	message   ApplicationMessage
+	id        uint16
+	response  bool
+	question  string
+	packets   map[uint64]struct{}
+	timestamp time.Time
 }
 
-func (r *Reassembler) feedDNSStream(flow *flowState, direction *streamState, data []byte, packets []uint64) ([]dnsStreamEvent, error) {
+func (r *Reassembler) feedDNSStream(flow *flowState, direction *streamState, data []byte, packets []uint64, timestamp time.Time) ([]dnsStreamEvent, error) {
 	var events []dnsStreamEvent
 	for len(data) > 0 {
 		for _, packet := range packets {
@@ -1113,7 +1132,7 @@ func (r *Reassembler) feedDNSStream(flow *flowState, direction *streamState, dat
 		if err != nil {
 			return events, err
 		}
-		events = append(events, dnsStreamEvent{message: message, id: event.id, response: event.response, question: event.question, packets: direction.dnsPackets})
+		events = append(events, dnsStreamEvent{message: message, id: event.id, response: event.response, question: event.question, packets: direction.dnsPackets, timestamp: timestamp})
 		r.release(flow, len(direction.dnsPayload))
 		direction.dnsPayload = nil
 		direction.dnsPrefixBytes = 0
@@ -1135,11 +1154,16 @@ func (r *Reassembler) finishDNSStream(flow *flowState, direction *streamState) b
 }
 
 func (r *Reassembler) completeDNS(flow *flowState, direction Direction, message ApplicationMessage, id uint16, response bool, question string, packets []uint64) []ApplicationMessage {
+	return r.completeDNSAt(flow, direction, message, id, response, question, packets, time.Time{})
+}
+
+func (r *Reassembler) completeDNSAt(flow *flowState, direction Direction, message ApplicationMessage, id uint16, response bool, question string, packets []uint64, timestamp time.Time) []ApplicationMessage {
 	if flow.disabled {
 		return nil
 	}
 	flow.nextMessageID++
 	messageID := flow.nextMessageID
+	message.Timestamp = timestamp
 	message.PacketSequences = sortedPacketSetFromSlice(packets)
 	var request *dnsRequestContext
 	if response {
@@ -1158,12 +1182,15 @@ func (r *Reassembler) completeDNS(flow *flowState, direction Direction, message 
 			flow.dnsQueries[id] = queue
 		}
 	}
+	if request != nil && !request.timestamp.IsZero() && timestamp.After(request.timestamp) {
+		message.Latency = timestamp.Sub(request.timestamp)
+	}
 	message = annotateMessage(message, flow.expiry.connectionID, messageID, nil, request)
 	if request != nil && request.charged {
 		r.release(flow, request.chargedBytes)
 	}
 	if !response {
-		r.enqueueDNS(flow, dnsRequestContext{id: id, messageID: messageID, question: question, direction: direction, charged: !flow.legacy})
+		r.enqueueDNS(flow, dnsRequestContext{id: id, messageID: messageID, question: question, direction: direction, charged: !flow.legacy, timestamp: timestamp})
 	}
 	return []ApplicationMessage{message}
 }
