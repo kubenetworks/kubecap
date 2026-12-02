@@ -32,6 +32,7 @@ h3 { font-size: .8rem; color: #b9c8d8; text-transform: uppercase; letter-spacing
 .hint, .section-copy { color: var(--muted); font-size: .76rem; line-height: 1.5; }
 .error { color: var(--danger); font-size: .82rem; overflow-wrap: anywhere; }
 .success { color: var(--accent); font-size: .82rem; }
+.warning { color: #ffd58a; font-size: .82rem; overflow-wrap: anywhere; }
 .eyebrow { color: var(--accent); font-size: .62rem; letter-spacing: .16em; font-weight: 800; }
 
 .login-page { min-height: 100vh; display: grid; place-items: center; padding: 2rem; background: radial-gradient(circle at 50% 20%, #17304a 0, #0a1019 48%); }

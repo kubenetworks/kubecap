@@ -560,6 +560,21 @@ func TestExportCoverageAndRawStream(t *testing.T) {
 		t.Fatalf("all-generation coverage = %#v", coverage)
 	}
 
+	var snapshot []ExportRecord
+	if err := store.StreamExport(ctx, filter, func(record ExportRecord) error {
+		snapshot = append(snapshot, record)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot) != 3 || snapshot[0].Raw == nil || snapshot[1].Raw != nil || snapshot[2].Raw == nil {
+		t.Fatalf("metadata-plus-optional-raw snapshot = %#v", snapshot)
+	}
+	if snapshot[0].Packet.LinkType != 1 || snapshot[1].Packet.LinkType != 1 || snapshot[2].Packet.LinkType != 1 ||
+		!reflect.DeepEqual(snapshot[0].Raw.Data, []byte{0, 1, 0xff}) || !reflect.DeepEqual(snapshot[2].Raw.Data, []byte{3, 2}) {
+		t.Fatalf("snapshot raw content = %#v", snapshot)
+	}
+
 	var streamed []traffic.RawPacket
 	if err := store.StreamRaw(ctx, filter, func(packet traffic.RawPacket) error {
 		streamed = append(streamed, packet)

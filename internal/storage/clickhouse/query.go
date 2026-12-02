@@ -282,6 +282,63 @@ func scanRawPacket(scanner rawScanner) (traffic.RawPacket, error) {
 	return raw, nil
 }
 
+type ExportRecord struct {
+	Packet traffic.PacketRecord
+	Raw    *traffic.RawPacket
+}
+
+// StreamExport reads canonical metadata and optional raw payloads in one query
+// and one database snapshot. Missing raw rows remain present as metadata.
+func (s *Store) StreamExport(ctx context.Context, filter PacketFilter, emit func(ExportRecord) error) error {
+	if err := validateRawFilter(filter); err != nil {
+		return err
+	}
+	selected, args := canonicalPacketRows(filter)
+	payloads, payloadArgs := canonicalPayloadRows(filter)
+	args = append(args, payloadArgs...)
+	query := `WITH selected_packets AS (` + selected + `), canonical_payloads AS (` + payloads + `)
+		SELECT packet.eventTime, packet.sessionID, packet.generation, packet.sequence,
+		packet.linkType, packet.originalLength, packet.capturedLength,
+		raw.eventTime, raw.linkType, raw.rawPacket
+		FROM selected_packets AS packet LEFT JOIN canonical_payloads AS raw ON
+		(raw.sessionID, raw.generation, raw.sequence) = (packet.sessionID, packet.generation, packet.sequence)
+		ORDER BY packet.generation, packet.sequence, packet.eventTime, packet.sessionID
+		SETTINGS join_use_nulls = 1`
+	rows, err := s.conn.Query(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("stream export snapshot: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var record ExportRecord
+		var rawTime *time.Time
+		var rawLink *uint16
+		var payload *string
+		if err := rows.Scan(
+			&record.Packet.Timestamp, &record.Packet.Key.SessionID, &record.Packet.Key.Generation,
+			&record.Packet.Key.Sequence, &record.Packet.LinkType, &record.Packet.OriginalLength,
+			&record.Packet.CapturedLength, &rawTime, &rawLink, &payload,
+		); err != nil {
+			return fmt.Errorf("scan export snapshot: %w", err)
+		}
+		record.Packet.Timestamp = record.Packet.Timestamp.UTC()
+		record.Packet.Metadata.SessionID = record.Packet.Key.SessionID
+		if rawTime != nil && rawLink != nil && payload != nil {
+			record.Raw = &traffic.RawPacket{
+				Key: record.Packet.Key, Timestamp: rawTime.UTC(), LinkType: *rawLink,
+				OriginalLength: record.Packet.OriginalLength, Data: []byte(*payload),
+			}
+		}
+		if err := emit(record); err != nil {
+			return fmt.Errorf("emit export snapshot: %w", err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate export snapshot: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) StreamRaw(ctx context.Context, filter PacketFilter, emit func(traffic.RawPacket) error) error {
 	if err := validateRawFilter(filter); err != nil {
 		return err

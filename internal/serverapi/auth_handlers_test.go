@@ -68,6 +68,10 @@ type fakeStore struct {
 	streamCalls   int
 	pingErr       error
 	rawErr        error
+
+	exportRows      []clickhouse.ExportRecord
+	exportFailure   error
+	exportFailureAt int
 }
 
 func (s *fakeStore) QueryPackets(_ context.Context, filter clickhouse.PacketFilter) ([]traffic.PacketRecord, error) {
@@ -135,6 +139,74 @@ func (s *fakeStore) StreamRaw(_ context.Context, filter clickhouse.PacketFilter,
 		}
 	}
 	return nil
+}
+
+func (s *fakeStore) StreamExport(_ context.Context, filter clickhouse.PacketFilter, emit func(clickhouse.ExportRecord) error) error {
+	s.mu.Lock()
+	s.coverageCalls++
+	s.exportFilter = filter
+	explicit := append([]clickhouse.ExportRecord(nil), s.exportRows...)
+	failure := s.exportFailure
+	failureAt := s.exportFailureAt
+	coverage := s.coverage
+	rawPackets := append([]traffic.RawPacket(nil), s.raw...)
+	s.mu.Unlock()
+	if failure != nil && failureAt == 0 {
+		return failure
+	}
+	rows := explicit
+	if rows == nil {
+		rows = synthesizeExportRows(filter, coverage, rawPackets)
+	}
+	for index, row := range rows {
+		if err := emit(row); err != nil {
+			return err
+		}
+		if failure != nil && failureAt == index+1 {
+			return failure
+		}
+	}
+	return nil
+}
+
+func synthesizeExportRows(filter clickhouse.PacketFilter, coverage ExportCoverage, raw []traffic.RawPacket) []clickhouse.ExportRecord {
+	total := int(coverage.Total)
+	available := total - int(coverage.Missing)
+	links := coverage.LinkTypes
+	if len(links) == 0 && total > 0 {
+		links = []uint16{1}
+	}
+	rows := make([]clickhouse.ExportRecord, 0, total)
+	var previous traffic.PacketKey
+	for index := 0; index < total; index++ {
+		key := traffic.PacketKey{SessionID: filter.SessionID, Generation: 1, Sequence: uint64(index + 1)}
+		if index > 0 && previous.SessionID != "" {
+			key = traffic.PacketKey{SessionID: previous.SessionID, Generation: previous.Generation, Sequence: previous.Sequence + 1}
+		}
+		record := clickhouse.ExportRecord{Packet: traffic.PacketRecord{
+			Key: key, Timestamp: time.Unix(int64(index), 0), LinkType: links[min(index, len(links)-1)],
+			OriginalLength: 100, CapturedLength: 100,
+		}}
+		if coverage.Truncated && index == 0 {
+			record.Packet.CapturedLength = 50
+		}
+		if index < available {
+			rawPacket := traffic.RawPacket{Key: key, Timestamp: record.Packet.Timestamp, LinkType: record.Packet.LinkType, OriginalLength: 100}
+			if index < len(raw) {
+				rawPacket = raw[index]
+				record.Packet.Key = rawPacket.Key
+				record.Packet.Timestamp = rawPacket.Timestamp
+				record.Packet.LinkType = rawPacket.LinkType
+				record.Packet.OriginalLength = rawPacket.OriginalLength
+				record.Packet.CapturedLength = uint32(len(rawPacket.Data))
+			}
+			rawCopy := rawPacket
+			record.Raw = &rawCopy
+		}
+		previous = record.Packet.Key
+		rows = append(rows, record)
+	}
+	return rows
 }
 
 func (s *fakeStore) Ping(context.Context) error {
