@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -323,5 +325,151 @@ func TestExportGenerationIsPropagated(t *testing.T) {
 	_, _, err = reader.ReadPacketData()
 	if err != io.EOF {
 		t.Fatalf("trailing packet stream err=%v", err)
+	}
+}
+
+func TestExportConcurrencyFailsFastAfterAuthorizationAndCleansUp(t *testing.T) {
+	at := newAPITest(t)
+	directory := t.TempDir()
+	at.router.exportTempDir = directory
+	at.router.exportSpoolLimit = 1024
+	at.router.exports.maxConcurrent = 1
+	at.router.exports.totalLimit = 2048
+	at.store.exportRows = []clickhouse.ExportRecord{exportSnapshotRecord("s", 1, 1, 1, true)}
+	at.store.exportHoldAfter = 1
+	at.store.exportStarted = make(chan struct{}, 1)
+	at.store.exportRelease = make(chan struct{})
+	firstRequest := authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2")
+	firstResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() { firstResult <- at.serve(firstRequest) }()
+	select {
+	case <-at.store.exportStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first export did not reach its gated snapshot")
+	}
+
+	denied := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=denied&session=s&from=1&to=2"))
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized export during saturation status=%d, want 403 before capacity", denied.Code)
+	}
+	second := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+	if second.Code != http.StatusTooManyRequests || second.Header().Get("Retry-After") == "" {
+		t.Fatalf("concurrent export status=%d headers=%v, want fail-fast 429", second.Code, second.Header())
+	}
+	if active, reserved := exportBudgetUsage(at.router); active != 1 || reserved != 44 {
+		t.Fatalf("budget active/reserved=%d/%d, want one export and exact 44-byte PCAP", active, reserved)
+	}
+	assertExportDirectoryCount(t, directory, 1)
+
+	close(at.store.exportRelease)
+	if first := <-firstResult; first.Code != http.StatusOK {
+		t.Fatalf("first export status=%d body=%s", first.Code, first.Body.String())
+	}
+	if active, reserved := exportBudgetUsage(at.router); active != 0 || reserved != 0 {
+		t.Fatalf("completed export retained budget active/reserved=%d/%d", active, reserved)
+	}
+	assertExportDirectoryCount(t, directory, 0)
+	if third := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2")); third.Code != http.StatusOK {
+		t.Fatalf("released concurrency was not reusable: %d %s", third.Code, third.Body.String())
+	}
+}
+
+func TestExportAggregateTemporaryBytesFailFastAndReleaseOnErrors(t *testing.T) {
+	at := newAPITest(t)
+	directory := t.TempDir()
+	at.router.exportTempDir = directory
+	at.router.exportSpoolLimit = 44
+	at.router.exports.maxConcurrent = 2
+	at.router.exports.totalLimit = 60
+	at.store.exportRows = []clickhouse.ExportRecord{exportSnapshotRecord("s", 1, 1, 1, true)}
+	at.store.exportHoldAfter = 1
+	at.store.exportStarted = make(chan struct{}, 1)
+	at.store.exportRelease = make(chan struct{})
+	firstResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstResult <- at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+	}()
+	<-at.store.exportStarted
+	second := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+	if second.Code != http.StatusTooManyRequests || strings.HasPrefix(second.Header().Get("Content-Type"), "application/vnd.tcpdump.pcap") {
+		t.Fatalf("aggregate exhaustion status=%d headers=%v body=%s", second.Code, second.Header(), second.Body.String())
+	}
+	if active, reserved := exportBudgetUsage(at.router); active != 1 || reserved != 44 {
+		t.Fatalf("failed reservation was not rolled back: active/reserved=%d/%d", active, reserved)
+	}
+	assertExportDirectoryCount(t, directory, 1)
+	close(at.store.exportRelease)
+	if first := <-firstResult; first.Code != http.StatusOK {
+		t.Fatalf("first export status=%d body=%s", first.Code, first.Body.String())
+	}
+	if active, reserved := exportBudgetUsage(at.router); active != 0 || reserved != 0 {
+		t.Fatalf("aggregate reservations leaked: active/reserved=%d/%d", active, reserved)
+	}
+	assertExportDirectoryCount(t, directory, 0)
+}
+
+func TestExportPerFileAndPartialFailuresReleaseAllResources(t *testing.T) {
+	t.Run("per-file limit", func(t *testing.T) {
+		at := newAPITest(t)
+		directory := t.TempDir()
+		at.router.exportTempDir = directory
+		at.router.exportSpoolLimit = 43
+		at.store.exportRows = []clickhouse.ExportRecord{exportSnapshotRecord("s", 1, 1, 1, true)}
+		response := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+		if response.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("per-file overflow status=%d body=%s", response.Code, response.Body.String())
+		}
+		if active, reserved := exportBudgetUsage(at.router); active != 0 || reserved != 0 {
+			t.Fatalf("per-file failure leaked active/reserved=%d/%d", active, reserved)
+		}
+		assertExportDirectoryCount(t, directory, 0)
+	})
+	t.Run("storage iteration", func(t *testing.T) {
+		at := newAPITest(t)
+		directory := t.TempDir()
+		at.router.exportTempDir = directory
+		at.store.exportRows = []clickhouse.ExportRecord{exportSnapshotRecord("s", 1, 1, 1, true)}
+		at.store.exportFailure = errors.New("iteration failed")
+		at.store.exportFailureAt = 1
+		response := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+		if response.Code != http.StatusServiceUnavailable {
+			t.Fatalf("iteration failure status=%d", response.Code)
+		}
+		if active, reserved := exportBudgetUsage(at.router); active != 0 || reserved != 0 {
+			t.Fatalf("iteration failure leaked active/reserved=%d/%d", active, reserved)
+		}
+		assertExportDirectoryCount(t, directory, 0)
+	})
+	t.Run("spool creation", func(t *testing.T) {
+		at := newAPITest(t)
+		at.router.exportTempDir = filepath.Join(t.TempDir(), "missing")
+		response := at.serve(authorizedExportRequest(t, at, "/api/v1/export.pcap?namespace=shop&session=s&from=1&to=2"))
+		if response.Code != http.StatusInternalServerError {
+			t.Fatalf("creation failure status=%d", response.Code)
+		}
+		if active, reserved := exportBudgetUsage(at.router); active != 0 || reserved != 0 {
+			t.Fatalf("creation failure leaked active/reserved=%d/%d", active, reserved)
+		}
+	})
+}
+
+func exportBudgetUsage(router *Router) (int, int64) {
+	router.exports.mu.Lock()
+	defer router.exports.mu.Unlock()
+	return router.exports.active, router.exports.reserved
+}
+
+func assertExportDirectoryCount(t *testing.T, directory string, want int) {
+	t.Helper()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != want {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("temporary export files=%v, want %d", names, want)
 	}
 }

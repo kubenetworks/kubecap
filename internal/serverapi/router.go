@@ -70,6 +70,14 @@ type Dependencies struct {
 	// the defensive 10-per-peer/100-global one-minute defaults.
 	LoginPerPeer int
 	LoginGlobal  int
+
+	// ExportConcurrency and byte limits bound process-wide temporary PCAP
+	// spooling. Zero values select 2 concurrent exports, 1 GiB per file, and
+	// 2 GiB aggregate reservations. ExportTempDir should be a dedicated volume.
+	ExportConcurrency     int
+	ExportSpoolBytes      int64
+	ExportTotalSpoolBytes int64
+	ExportTempDir         string
 }
 
 type Router struct {
@@ -85,6 +93,10 @@ type Router struct {
 	loginTotal    loginAttemptWindow
 	loginPerPeer  int
 	loginGlobal   int
+
+	exports          exportBudget
+	exportSpoolLimit int64
+	exportTempDir    string
 }
 
 type csrfRecord struct {
@@ -129,6 +141,8 @@ func newRouter(dependencies Dependencies) *Router {
 		now: time.Now, maxCSRF: maxCSRFSessions,
 		loginAttempts: make(map[string]loginAttemptWindow),
 		loginPerPeer:  dependencies.LoginPerPeer, loginGlobal: dependencies.LoginGlobal,
+		exports:          exportBudget{maxConcurrent: dependencies.ExportConcurrency, totalLimit: dependencies.ExportTotalSpoolBytes},
+		exportSpoolLimit: dependencies.ExportSpoolBytes, exportTempDir: dependencies.ExportTempDir,
 	}
 	if hub, ok := dependencies.Hub.(interface {
 		SetQueueDepthCallback(func(string, int))

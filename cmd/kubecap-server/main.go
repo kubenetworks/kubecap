@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -175,6 +176,10 @@ func run(parent context.Context, listen string) (result error) {
 	if err != nil {
 		return err
 	}
+	exportLimits, err := exportSettingsFromEnvironment()
+	if err != nil {
+		return err
+	}
 	application := &http.Server{
 		Addr: listen, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 		Handler: serverapi.NewRouter(serverapi.Dependencies{
@@ -184,6 +189,8 @@ func run(parent context.Context, listen string) (result error) {
 			Audit: observability.NewAuditLogger(os.Stderr), AllowedOrigins: splitEnvironment("ALLOWED_ORIGINS"),
 			SecureCookies: secureCookies, LiveQueueSize: liveQueueSize,
 			LoginPerPeer: loginPerPeer, LoginGlobal: loginGlobal,
+			ExportConcurrency: exportLimits.concurrency, ExportSpoolBytes: exportLimits.spoolBytes,
+			ExportTotalSpoolBytes: exportLimits.totalBytes, ExportTempDir: exportLimits.tempDir,
 		}),
 	}
 	adminPort, err := environmentInt("ADMIN_PORT", 9090)
@@ -289,6 +296,44 @@ func environmentDefault(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+type exportSettings struct {
+	concurrency int
+	spoolBytes  int64
+	totalBytes  int64
+	tempDir     string
+}
+
+func exportSettingsFromEnvironment() (exportSettings, error) {
+	settings := exportSettings{tempDir: strings.TrimSpace(os.Getenv("EXPORT_TEMP_DIR"))}
+	var err error
+	if settings.concurrency, err = environmentInt("EXPORT_CONCURRENCY", 2); err != nil {
+		return settings, err
+	}
+	if settings.spoolBytes, err = environmentByteQuantity("EXPORT_SPOOL_LIMIT", "1Gi"); err != nil {
+		return settings, err
+	}
+	if settings.totalBytes, err = environmentByteQuantity("EXPORT_TOTAL_SPOOL_LIMIT", "2Gi"); err != nil {
+		return settings, err
+	}
+	if settings.totalBytes < settings.spoolBytes {
+		return settings, fmt.Errorf("EXPORT_TOTAL_SPOOL_LIMIT must be at least EXPORT_SPOOL_LIMIT")
+	}
+	return settings, nil
+}
+
+func environmentByteQuantity(name, fallback string) (int64, error) {
+	value := environmentDefault(name, fallback)
+	quantity, err := resource.ParseQuantity(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	bytes, exact := quantity.AsInt64()
+	if !exact || bytes <= 0 {
+		return 0, fmt.Errorf("%s must be a positive whole-byte quantity", name)
+	}
+	return bytes, nil
 }
 
 func environmentInt(name string, fallback int) (int, error) {

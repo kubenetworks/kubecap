@@ -23,6 +23,28 @@ func (c *blockingStoreCloser) Close() error {
 	return nil
 }
 
+func TestExportSettingsFromEnvironmentValidateConsistentCapacity(t *testing.T) {
+	t.Setenv("EXPORT_CONCURRENCY", "3")
+	t.Setenv("EXPORT_SPOOL_LIMIT", "64Mi")
+	t.Setenv("EXPORT_TOTAL_SPOOL_LIMIT", "128Mi")
+	t.Setenv("EXPORT_TEMP_DIR", "/exports")
+	settings, err := exportSettingsFromEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.concurrency != 3 || settings.spoolBytes != 64*1024*1024 || settings.totalBytes != 128*1024*1024 || settings.tempDir != "/exports" {
+		t.Fatalf("export settings=%#v", settings)
+	}
+	t.Setenv("EXPORT_TOTAL_SPOOL_LIMIT", "32Mi")
+	if _, err := exportSettingsFromEnvironment(); err == nil {
+		t.Fatal("aggregate export limit below the per-file limit was accepted")
+	}
+	t.Setenv("EXPORT_SPOOL_LIMIT", "not-a-size")
+	if _, err := exportSettingsFromEnvironment(); err == nil {
+		t.Fatal("malformed export byte limit was accepted")
+	}
+}
+
 func TestShutdownServerIncludesClickHouseCloseInOverallDeadline(t *testing.T) {
 	closer := &blockingStoreCloser{started: make(chan struct{}), release: make(chan struct{})}
 	defer close(closer.release)
