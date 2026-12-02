@@ -621,6 +621,62 @@ it('keeps PCAP missing-packet and truncation warnings visible after download', a
   }
 });
 
+it.each([
+  { transition: 'namespace switch', succeeds: true },
+  { transition: 'namespace switch', succeeds: false },
+  { transition: 'session switch', succeeds: true },
+  { transition: 'session switch', succeeds: false },
+  { transition: 'logout', succeeds: true },
+  { transition: 'logout', succeeds: false },
+])('invalidates a deferred export on $transition when success=$succeeds', async ({ transition, succeeds }) => {
+  const user = userEvent.setup();
+  let resolveExport!: (result: PCAPExport) => void;
+  let rejectExport!: (cause: Error) => void;
+  const client = makeClient({
+    listSessions: vi.fn().mockResolvedValue([
+      { metadata: { name: 'web-pod', namespace: 'shop' }, status: { sessionID: 's' } },
+      { metadata: { name: 'other-pod', namespace: 'shop' }, status: { sessionID: 'other-session' } },
+    ]),
+    exportPCAP: vi.fn(() => new Promise<PCAPExport>((resolve, reject) => {
+      resolveExport = resolve;
+      rejectExport = reject;
+    })),
+  });
+  const createObjectURL = vi.fn(() => 'blob:stale');
+  const originalDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+  const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  try {
+    render(<App client={client} initialNamespace="shop" initialSession="s" initialEvents={[]} />);
+    await user.click(screen.getByRole('button', { name: /export pcap/i }));
+    await waitFor(() => expect(client.exportPCAP).toHaveBeenCalledWith(expect.objectContaining({ namespace: 'shop', session: 's' }), expect.anything()));
+
+    if (transition === 'namespace switch') {
+      await user.clear(screen.getByLabelText(/^namespace$/i));
+      await user.type(screen.getByLabelText(/^namespace$/i), 'other');
+      await user.click(screen.getByRole('button', { name: /apply filters/i }));
+    } else if (transition === 'session switch') {
+      await user.selectOptions(screen.getByTestId('capture-session'), 'other-session');
+    } else {
+      await user.click(screen.getByRole('button', { name: /sign out/i }));
+    }
+    expect(screen.queryByText(/PCAP export ready|PCAP export failed/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      if (succeeds) resolveExport({ blob: new Blob(['stale packet bytes']), missing: 0, truncated: false });
+      else rejectExport(new Error('stale export failure'));
+    });
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(anchorClick).not.toHaveBeenCalled();
+    expect(screen.queryByText(/PCAP export ready|PCAP export failed/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /exporting/i })).not.toBeInTheDocument();
+  } finally {
+    anchorClick.mockRestore();
+    if (originalDescriptor) Object.defineProperty(URL, 'createObjectURL', originalDescriptor);
+    else Reflect.deleteProperty(URL, 'createObjectURL');
+  }
+});
+
 it('invalidates a deferred old-identity export across logout and login', async () => {
   const user = userEvent.setup();
   let resolveExport!: (result: PCAPExport) => void;
