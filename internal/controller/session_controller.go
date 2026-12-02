@@ -407,8 +407,24 @@ func (r *SessionReconciler) runCapture(run *captureRun) {
 		}
 
 		generationContext, cancelGeneration := context.WithCancel(ctx)
-		stream, captureErr := r.Agent.Capture(generationContext, agent.Status.PodIP, request)
+		run.mu.Lock()
+		run.stop = nil
+		run.mu.Unlock()
+		stream, captureErr := r.Agent.Capture(generationContext, agent.Status.PodIP, request, func(stop AgentStopFunc) {
+			run.mu.Lock()
+			run.stop = stop
+			run.mu.Unlock()
+		})
 		if captureErr != nil {
+			if stream.Stop != nil {
+				// The Capture RPC may have started an engine even though initial Info
+				// never became trustworthy. Cleanup failure or success cannot prove
+				// that pre-Info queued delivery was reconciled.
+				run.markTransportLossUnknown()
+				stopContext, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = stream.Stop(stopContext)
+				stopCancel()
+			}
 			cancelGeneration()
 			reason := "AgentStreamFailed"
 			var incompatible *AgentCompatibilityError
@@ -500,6 +516,11 @@ func (r *SessionReconciler) consumeGeneration(
 			}
 			if err != nil {
 				streamErr = err
+				if !expectedAgentCancellation(err) {
+					// Latch the actual terminal result before controlled-stop handling can
+					// hide it. Only a canonical, delivery-accounted cancellation is clean.
+					run.markTransportLossUnknown()
+				}
 			}
 		case err := <-ingestDone:
 			ingestErr = err

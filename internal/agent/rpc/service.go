@@ -82,7 +82,7 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 	if err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	ctx, release, err := s.coordinator.start(stream.Context(), converted.SessionID, converted.Generation)
+	coordinatorContext, release, err := s.coordinator.start(stream.Context(), converted.SessionID, converted.Generation)
 	if err != nil {
 		code := codes.FailedPrecondition
 		switch {
@@ -95,7 +95,7 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 	}
 	defer release()
 	events := make(chan capture.Event, 256)
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(coordinatorContext)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -168,6 +168,12 @@ func (s *Service) Capture(req *agentv1.CaptureRequest, stream agentv1.Agent_Capt
 			}
 		}
 		terminalErr := captureTerminalError(stream.Context(), sendErr, engineErr)
+		if sendErr == nil && stream.Context().Err() == nil && coordinatorContext.Err() != nil && cancellationOnly(engineErr) {
+			// The coordinator, not an arbitrary engine failure, requested this
+			// cancellation. Its canonical status lets the controller distinguish a
+			// clean controlled stop from discarded or otherwise unknown delivery.
+			terminalErr = status.Error(contextCode(coordinatorContext.Err()), coordinatorContext.Err().Error())
+		}
 		if discarded > 0 {
 			return status.Error(status.Code(terminalErr), fmt.Sprintf("%v; transport delivery unknown (discarded=%d)", terminalErr, discarded))
 		}

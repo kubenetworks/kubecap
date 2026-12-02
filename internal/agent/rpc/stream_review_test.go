@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -250,6 +251,28 @@ func TestStopCaptureAcknowledgesEngineCleanup(t *testing.T) {
 	}
 	if err := <-captureResult; err == nil {
 		t.Fatal("stopped capture returned success")
+	}
+}
+
+func TestStopCaptureMarksCancellationOnlyEngineExitAsExpectedCancellation(t *testing.T) {
+	started := make(chan struct{})
+	service := Service{Engine: engineFunc(func(ctx context.Context, _ capture.Request, out chan<- capture.Event) error {
+		out <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		close(started)
+		<-ctx.Done()
+		return fmt.Errorf("engine cleanup: %w", ctx.Err())
+	})}
+	request := validProtoRequest()
+	result := make(chan error, 1)
+	go func() {
+		result <- service.Capture(request, &directCaptureStream{ctx: context.Background(), send: func(*agentv1.CaptureEvent) error { return nil }})
+	}()
+	<-started
+	if _, err := service.StopCapture(context.Background(), &agentv1.StopCaptureRequest{SessionId: request.SessionId, Generation: request.Generation}); err != nil {
+		t.Fatalf("StopCapture error=%v", err)
+	}
+	if err := <-result; status.Code(err) != codes.Canceled {
+		t.Fatalf("controlled Capture terminal error=%v, want Canceled without discarded delivery", err)
 	}
 }
 

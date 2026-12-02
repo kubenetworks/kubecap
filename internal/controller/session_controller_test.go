@@ -463,7 +463,7 @@ type fakeAgentClient struct {
 	handler  func(context.Context, string, capture.Request, int) (AgentStream, error)
 }
 
-func (f *fakeAgentClient) Capture(ctx context.Context, address string, request capture.Request) (AgentStream, error) {
+func (f *fakeAgentClient) Capture(ctx context.Context, address string, request capture.Request, _ ...AgentStopRegistrar) (AgentStream, error) {
 	f.mu.Lock()
 	f.requests = append(f.requests, request)
 	call := len(f.requests)
@@ -1066,11 +1066,16 @@ func startControllerAgent(t *testing.T, pki *controllerPKI, agentURI string, eng
 
 func startControllerAgentWithVersion(t *testing.T, pki *controllerPKI, agentURI string, engine capture.Engine, version string) int {
 	t.Helper()
-	certPath, keyPath := pki.issue(t, "agent-"+fmt.Sprint(pki.nextSerial), agentURI, x509.ExtKeyUsageServerAuth)
 	host := hostInfoProviderFunc(func(context.Context) (capture.HostInfo, error) {
 		return capture.HostInfo{Version: version, EBPF: true, Libpcap: true}, nil
 	})
-	server, err := agentrpc.NewServer(&agentrpc.Service{Engine: engine, Host: host}, pki.caPath, certPath, keyPath)
+	return startControllerAgentService(t, pki, agentURI, &agentrpc.Service{Engine: engine, Host: host})
+}
+
+func startControllerAgentService(t *testing.T, pki *controllerPKI, agentURI string, service *agentrpc.Service, options ...grpc.ServerOption) int {
+	t.Helper()
+	certPath, keyPath := pki.issue(t, "agent-"+fmt.Sprint(pki.nextSerial), agentURI, x509.ExtKeyUsageServerAuth)
+	server, err := agentrpc.NewServer(service, pki.caPath, certPath, keyPath, options...)
 	if err != nil {
 		t.Fatal(err)
 	}

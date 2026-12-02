@@ -28,7 +28,7 @@ func VerifyURI(certificate *x509.Certificate, expectedURI string) error {
 	return fmt.Errorf("certificate must contain URI SAN %q", expectedURI)
 }
 
-func NewServer(service *Service, caPath, serverCertPath, serverKeyPath string) (*grpc.Server, error) {
+func NewServer(service *Service, caPath, serverCertPath, serverKeyPath string, options ...grpc.ServerOption) (*grpc.Server, error) {
 	serverCertificate, err := tls.LoadX509KeyPair(serverCertPath, serverKeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("load Agent server certificate: %w", err)
@@ -53,7 +53,8 @@ func NewServer(service *Service, caPath, serverCertPath, serverKeyPath string) (
 			return VerifyURI(verifiedChains[0][0], ServerURI)
 		},
 	}
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))
+	serverOptions := append([]grpc.ServerOption{grpc.Creds(credentials.NewTLS(tlsConfig))}, options...)
+	server := grpc.NewServer(serverOptions...)
 	agentv1.RegisterAgentServer(server, service)
 	return server, nil
 }

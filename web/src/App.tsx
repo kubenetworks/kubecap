@@ -27,6 +27,12 @@ interface AppProps {
   client?: AnalyzerClient;
 }
 
+interface ResourceEpoch {
+  generation: number;
+  namespace: string;
+  namespaceGeneration: number;
+}
+
 interface FilterDraft {
   generation: string;
   workloadKind: string;
@@ -199,6 +205,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
   const [loginError, setLoginError] = useState('');
   const [namespace, setNamespace] = useState(initialNamespace);
   const [activeNamespace, setActiveNamespace] = useState(initialNamespace);
+  const namespaceGeneration = useRef(0);
   const [session, setSession] = useState(initialSession || eventSession || '');
   const [sessions, setSessions] = useState<CaptureSession[]>([]);
   const [workloads, setWorkloads] = useState<Workload[]>([]);
@@ -413,10 +420,12 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     return () => { active = false; close(); };
   }, [activeNamespace, auth, client, injectedClient, preview, receiveGap, session, upsertPackets]);
 
-  const refreshResources = useCallback(async () => {
+  const refreshResources = useCallback(async (epoch?: ResourceEpoch) => {
+    const generation = epoch?.generation ?? authGeneration.current;
+    const namespace = epoch?.namespace ?? activeNamespace;
+    const namespaceVersion = epoch?.namespaceGeneration ?? namespaceGeneration.current;
+    if (generation !== authGeneration.current || namespaceVersion !== namespaceGeneration.current) return;
     const request = ++resourceRequest.current;
-    const generation = authGeneration.current;
-    const namespace = activeNamespace;
     const selectedSession = session;
     const filters = filtersRef.current;
     try {
@@ -437,7 +446,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       const [nextSessions, nextWorkloads, nextPolicies, nextMessages] = await Promise.all([
         client.listSessions(namespace), workloadRequest, policyRequest, messageRequest,
       ]);
-      if (generation !== authGeneration.current || request !== resourceRequest.current) return;
+      if (generation !== authGeneration.current || namespaceVersion !== namespaceGeneration.current || request !== resourceRequest.current) return;
       setSessions(nextSessions);
       setWorkloads(nextWorkloads);
       setPolicies(nextPolicies);
@@ -445,7 +454,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       setMessageError('');
       setSession((existing) => existing || nextSessions.find((item) => item.status.sessionID)?.status.sessionID || '');
     } catch (cause) {
-      if (generation === authGeneration.current && request === resourceRequest.current) setMessageError(errorText(cause));
+      if (generation === authGeneration.current && namespaceVersion === namespaceGeneration.current && request === resourceRequest.current) setMessageError(errorText(cause));
     }
   }, [activeNamespace, client, session]);
 
@@ -537,6 +546,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
     event.preventDefault();
     const nextNamespace = namespace.trim();
     if (nextNamespace !== activeNamespace) {
+      namespaceGeneration.current += 1;
       // Invalidate the old namespace before any deferred response can repopulate
       // its Session health, workload, policy, message, or export details.
       resourceRequest.current += 1;
@@ -584,8 +594,10 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
 
   async function submitPolicy(policy: PolicyInput) {
     if (!auth) return;
+    const epoch = { generation: authGeneration.current, namespace: activeNamespace, namespaceGeneration: namespaceGeneration.current };
     await client.createPolicy(policy, auth.csrfToken);
-    await refreshResources();
+    if (epoch.generation !== authGeneration.current || epoch.namespaceGeneration !== namespaceGeneration.current) return;
+    await refreshResources(epoch);
   }
 
   function togglePause() {
@@ -662,7 +674,7 @@ export default function App({ initialEvents, initialNamespace = 'default', initi
       </header>
 
       <aside className="sidebar">
-        <section><h2>Capture policy</h2><p className="section-copy">Start authorized capture for a Deployment or StatefulSet.</p><PolicyForm namespace={activeNamespace} workloads={workloads} onSubmit={submitPolicy} />
+        <section><h2>Capture policy</h2><p className="section-copy">Start authorized capture for a Deployment or StatefulSet.</p><PolicyForm namespace={activeNamespace} epoch={`${authGeneration.current}:${namespaceGeneration.current}:${activeNamespace}`} workloads={workloads} onSubmit={submitPolicy} />
           {policies.length > 0 && <p className="hint">{policies.length} polic{policies.length === 1 ? 'y' : 'ies'} in {activeNamespace}</p>}
         </section>
         <section><h2>PCAP export</h2><form onSubmit={downloadPCAP} className="stack-form">

@@ -107,6 +107,64 @@ func TestStreamCoordinatorClockRegressionDoesNotExpireReplayShield(t *testing.T)
 	}
 }
 
+func TestStreamCoordinatorStopCancelsAnnouncedSuccessorBeforeActivation(t *testing.T) {
+	coordinator := streamCoordinator{}
+	firstContext, firstRelease, err := coordinator.start(context.Background(), "session", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type startResult struct {
+		ctx     context.Context
+		release func()
+		err     error
+	}
+	secondResult := make(chan startResult, 1)
+	go func() {
+		ctx, release, err := coordinator.start(context.Background(), "session", 2)
+		secondResult <- startResult{ctx: ctx, release: release, err: err}
+	}()
+	select {
+	case <-firstContext.Done():
+	case <-time.After(time.Second):
+		t.Fatal("successor was not announced and did not cancel its predecessor")
+	}
+
+	stopContext := &stopWaitingContext{Context: context.Background(), waiting: make(chan struct{})}
+	stopResult := make(chan error, 1)
+	go func() { stopResult <- coordinator.stop(stopContext, "session", 2) }()
+	select {
+	case <-stopContext.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("StopCapture did not linearize against the announced successor")
+	}
+	firstRelease()
+
+	var second startResult
+	select {
+	case second = <-secondResult:
+	case <-time.After(time.Second):
+		t.Fatal("announced successor did not finish after StopCapture")
+	}
+	if second.release != nil {
+		second.release()
+	}
+	if !errors.Is(second.err, context.Canceled) {
+		t.Fatalf("stopped successor start error=%v, want context.Canceled; ctx=%v", second.err, second.ctx)
+	}
+	if err := <-stopResult; err != nil {
+		t.Fatalf("StopCapture for announced successor error=%v", err)
+	}
+	if _, _, err := coordinator.start(context.Background(), "session", 2); !errors.Is(err, errStaleGeneration) {
+		t.Fatalf("stopped successor was revived: %v", err)
+	}
+	_, thirdRelease, err := coordinator.start(context.Background(), "session", 3)
+	if err != nil {
+		t.Fatalf("newer generation after stopped successor: %v", err)
+	}
+	thirdRelease()
+}
+
 func TestStreamCoordinatorCanceledSuccessorKeepsCleanupAndStaleOrdering(t *testing.T) {
 	coordinator := streamCoordinator{}
 	firstContext, firstRelease, err := coordinator.start(context.Background(), "session", 1)
@@ -142,6 +200,17 @@ func TestStreamCoordinatorCanceledSuccessorKeepsCleanupAndStaleOrdering(t *testi
 		t.Fatalf("newer generation after canceled successor: %v", err)
 	}
 	thirdRelease()
+}
+
+type stopWaitingContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *stopWaitingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
 }
 
 type cancelOnSecondErrContext struct {

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { PolicyInput, Workload } from '../types';
 
 type PortRange = { first: number; last: number };
@@ -22,11 +22,12 @@ function portRanges(value: string): PortRange[] {
 
 interface PolicyFormProps {
   namespace: string;
+  epoch?: string;
   workloads?: Workload[];
   onSubmit: (policy: PolicyInput) => Promise<void>;
 }
 
-export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormProps) {
+export function PolicyForm({ namespace, epoch = '', workloads = [], onSubmit }: PolicyFormProps) {
   const [name, setName] = useState('');
   const [workloadKind, setWorkloadKind] = useState<'Deployment' | 'StatefulSet'>('Deployment');
   const [workloadName, setWorkloadName] = useState('');
@@ -44,6 +45,14 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const currentEpoch = useRef(epoch);
+  currentEpoch.current = epoch;
+
+  useEffect(() => {
+    setPending(false);
+    setMessage('');
+    setError('');
+  }, [epoch]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -83,14 +92,17 @@ export function PolicyForm({ namespace, workloads = [], onSubmit }: PolicyFormPr
         ...(byteLimit > 0 ? { maxBytesPerSecond: byteLimit } : {}),
       },
     };
+    const submissionEpoch = epoch;
     try {
       await onSubmit(policy);
+      if (currentEpoch.current !== submissionEpoch) return;
       setMessage(`Policy ${policy.metadata.name} created`);
       setName('');
     } catch (cause) {
+      if (currentEpoch.current !== submissionEpoch) return;
       setError(cause instanceof Error ? cause.message : 'Could not create policy');
     } finally {
-      setPending(false);
+      if (currentEpoch.current === submissionEpoch) setPending(false);
     }
   }
 
