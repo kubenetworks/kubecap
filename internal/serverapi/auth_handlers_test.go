@@ -72,6 +72,9 @@ type fakeStore struct {
 	exportRows      []clickhouse.ExportRecord
 	exportFailure   error
 	exportFailureAt int
+	exportStarted   chan struct{}
+	exportRelease   chan struct{}
+	exportHoldAfter int
 }
 
 func (s *fakeStore) QueryPackets(_ context.Context, filter clickhouse.PacketFilter) ([]traffic.PacketRecord, error) {
@@ -150,7 +153,7 @@ func (s *fakeStore) StreamRaw(_ context.Context, filter clickhouse.PacketFilter,
 	return nil
 }
 
-func (s *fakeStore) StreamExport(_ context.Context, filter clickhouse.PacketFilter, emit func(clickhouse.ExportRecord) error) error {
+func (s *fakeStore) StreamExport(ctx context.Context, filter clickhouse.PacketFilter, emit func(clickhouse.ExportRecord) error) error {
 	s.mu.Lock()
 	s.coverageCalls++
 	s.exportFilter = filter
@@ -159,6 +162,9 @@ func (s *fakeStore) StreamExport(_ context.Context, filter clickhouse.PacketFilt
 	failureAt := s.exportFailureAt
 	coverage := s.coverage
 	rawPackets := append([]traffic.RawPacket(nil), s.raw...)
+	started := s.exportStarted
+	release := s.exportRelease
+	holdAfter := s.exportHoldAfter
 	s.mu.Unlock()
 	if failure != nil && failureAt == 0 {
 		return failure
@@ -170,6 +176,14 @@ func (s *fakeStore) StreamExport(_ context.Context, filter clickhouse.PacketFilt
 	for index, row := range rows {
 		if err := emit(row); err != nil {
 			return err
+		}
+		if holdAfter == index+1 {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		if failure != nil && failureAt == index+1 {
 			return failure

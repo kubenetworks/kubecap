@@ -118,7 +118,7 @@ With raw storage enabled, select a Session and time range in the UI and choose P
 tcpdump -nn -r kubecap-session.pcap
 ```
 
-Export requires `viewpayload`; `viewtraffic` receives redacted details and cannot export raw packets. Raw-disabled captures retain metadata/messages but return HTTP 409 when no raw packets exist. A range containing different metadata or raw link types returns HTTP 409; narrow it to one capture generation. The UI persistently reports missing-packet and truncation warnings after download. Export is assembled from one metadata/raw snapshot before HTTP success is committed, and no text summary is appended to the PCAP body.
+Export requires `viewpayload`; `viewtraffic` receives redacted details and cannot export raw packets. Raw-disabled captures retain metadata/messages but return HTTP 409 when no raw packets exist. A range containing different metadata or raw link types returns HTTP 409; narrow it to one capture generation. The UI persistently reports missing-packet and truncation warnings after download. Export is assembled from one metadata/raw snapshot before HTTP success is committed, and no text summary is appended to the PCAP body. Two exports may run concurrently by default, with a 1 GiB per-file cap and 2 GiB process-wide atomic temporary-byte reservations; saturation returns 429 with `Retry-After`, and every partial/error path removes its spool and releases reservations. The chart mounts a non-root-writable `emptyDir` whose `sizeLimit` equals the aggregate 2 GiB budget. `server.exports.concurrency`, `spoolLimit`, `totalSpoolLimit`, and `tempDir` expose the limits; the Server rejects an aggregate limit below the per-file limit.
 
 ## Standalone Helm installation
 

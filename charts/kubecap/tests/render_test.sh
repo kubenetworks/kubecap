@@ -14,7 +14,9 @@ helm template kubecap "$CHART" --namespace kubecap-system \
 helm template kubecap "$CHART" --namespace kubecap-system \
   --set clickhouse.dsn=tcp://clickhouse.database.svc:19000 \
   --set server.service.port=18080 --set server.adminPort=19090 --set agent.port=19443 \
-  --set releaseVersion=2.0.0 >"$TMP/custom.yaml"
+  --set releaseVersion=2.0.0 \
+  --set server.exports.concurrency=3 --set server.exports.spoolLimit=512Mi \
+  --set server.exports.totalSpoolLimit=1Gi --set server.exports.tempDir=/custom-exports >"$TMP/custom.yaml"
 
 python3 - "$TMP/external.yaml" "$TMP/embedded.yaml" "$TMP/custom.yaml" "$CHART/files/kubecap-agent-seccomp.json" "$CHART/Chart.yaml" <<'PY'
 import json
@@ -63,9 +65,22 @@ assert server_env["ALLOWED_ORIGINS"]["value"] == "https://kubecap.example.com"
 assert server_env["SECURE_COOKIES"]["value"] == "true"
 assert server_env["LOGIN_PER_PEER_PER_MINUTE"]["value"] == "10"
 assert server_env["LOGIN_GLOBAL_PER_MINUTE"]["value"] == "100"
+assert server_env["EXPORT_CONCURRENCY"]["value"] == "2"
+assert server_env["EXPORT_SPOOL_LIMIT"]["value"] == "1Gi"
+assert server_env["EXPORT_TOTAL_SPOOL_LIMIT"]["value"] == "2Gi"
+assert server_env["EXPORT_TEMP_DIR"]["value"] == "/var/tmp/kubecap/exports"
+server_pod = server["spec"]["template"]["spec"]
+assert server_pod["securityContext"] == {
+    "runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532,
+    "fsGroup": 65532, "fsGroupChangePolicy": "OnRootMismatch",
+}
+export_mount = [item for item in server_container["volumeMounts"] if item["name"] == "export-tmp"]
+assert export_mount == [{"name": "export-tmp", "mountPath": "/var/tmp/kubecap/exports", "readOnly": False}]
+export_volume = [item for item in server_pod["volumes"] if item["name"] == "export-tmp"]
+assert export_volume == [{"name": "export-tmp", "emptyDir": {"sizeLimit": "2Gi"}}]
 admin_port = [port for port in server_container["ports"] if port["name"] == "metrics"][0]
 assert admin_port["containerPort"] == 9090
-assert server["spec"]["template"]["spec"]["volumes"][0]["secret"]["optional"] is True
+assert [item for item in server_pod["volumes"] if item["name"] == "mtls"][0]["secret"]["optional"] is True
 
 agent = one(external, "DaemonSet", "kubecap-agent")
 agent_pod = agent["spec"]["template"]["spec"]
@@ -143,6 +158,12 @@ assert custom_server["args"] == ["--listen=:18080"]
 custom_server_env = {item["name"]: item for item in custom_server["env"]}
 assert custom_server_env["AGENT_PORT"]["value"] == "19443"
 assert custom_server_env["KUBECAP_VERSION"]["value"] == "2.0.0"
+assert custom_server_env["EXPORT_CONCURRENCY"]["value"] == "3"
+assert custom_server_env["EXPORT_SPOOL_LIMIT"]["value"] == "512Mi"
+assert custom_server_env["EXPORT_TOTAL_SPOOL_LIMIT"]["value"] == "1Gi"
+assert custom_server_env["EXPORT_TEMP_DIR"]["value"] == "/custom-exports"
+custom_export_volume = [item for item in one(custom, "Deployment", "kubecap-server")["spec"]["template"]["spec"]["volumes"] if item["name"] == "export-tmp"]
+assert custom_export_volume[0]["emptyDir"]["sizeLimit"] == "1Gi"
 custom_agent = container(one(custom, "DaemonSet", "kubecap-agent"), "agent")
 custom_agent_env = {item["name"]: item for item in custom_agent["env"]}
 assert custom_agent_env["KUBECAP_VERSION"]["value"] == "2.0.0"

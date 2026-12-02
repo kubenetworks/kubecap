@@ -22,6 +22,10 @@ spec:
       serviceAccountName: {{ include "kubecap.serverName" . }}
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: server
           image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
@@ -81,6 +85,14 @@ spec:
               value: {{ .Values.server.ingest.batchInterval | quote }}
             - name: LIVE_QUEUE_SIZE
               value: {{ .Values.server.ingest.liveQueueSize | quote }}
+            - name: EXPORT_CONCURRENCY
+              value: {{ .Values.server.exports.concurrency | quote }}
+            - name: EXPORT_SPOOL_LIMIT
+              value: {{ .Values.server.exports.spoolLimit | quote }}
+            - name: EXPORT_TOTAL_SPOOL_LIMIT
+              value: {{ .Values.server.exports.totalSpoolLimit | quote }}
+            - name: EXPORT_TEMP_DIR
+              value: {{ .Values.server.exports.tempDir | quote }}
             - name: CLICKHOUSE_METADATA_TTL
               value: {{ .Values.clickhouse.metadataTTL | quote }}
             - name: CLICKHOUSE_RAW_TTL
@@ -121,7 +133,13 @@ spec:
             - name: mtls
               mountPath: /etc/kubecap/tls
               readOnly: true
+            - name: export-tmp
+              mountPath: {{ .Values.server.exports.tempDir }}
+              readOnly: false
       volumes:
+        - name: export-tmp
+          emptyDir:
+            sizeLimit: {{ .Values.server.exports.totalSpoolLimit }}
         - name: mtls
           secret:
             secretName: {{ include "kubecap.tlsSecretName" . }}

@@ -3,11 +3,13 @@ package serverapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/gopacket"
@@ -19,10 +21,12 @@ import (
 )
 
 const (
-	exportSnapLen     = 1 << 20
-	exportSpoolLimit  = 1 << 30
-	pcapHeaderBytes   = 24
-	pcapRecordPadding = 16
+	exportSnapLen                  = 1 << 20
+	defaultExportSpoolLimit  int64 = 1 << 30
+	defaultExportTotalLimit  int64 = 2 << 30
+	defaultExportConcurrency       = 2
+	pcapHeaderBytes          int64 = 24
+	pcapRecordPadding        int64 = 16
 )
 
 func (r *Router) exportPCAP(w http.ResponseWriter, req *http.Request) {
@@ -53,18 +57,27 @@ func (r *Router) exportPCAP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	reservation, err := r.exports.acquire()
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+
 	// No success bytes are committed until one consistent snapshot has been
 	// completely iterated and encoded. A file bounds RAM, not response validity.
-	spool, err := os.CreateTemp("", "kubecap-export-*.pcap")
+	spool, err := os.CreateTemp(r.exportTempDir, "kubecap-export-*.pcap")
 	if err != nil {
+		reservation.release()
 		writeError(w, http.StatusInternalServerError, "could not prepare export")
 		return
 	}
 	defer func() {
 		_ = spool.Close()
 		_ = os.Remove(spool.Name())
+		reservation.release()
 	}()
-	coverage, err := r.writeExportSnapshot(req.Context(), filter, spool)
+	coverage, err := r.writeExportSnapshot(req.Context(), filter, spool, reservation)
 	if err != nil {
 		var exportErr *exportError
 		if errors.As(err, &exportErr) {
@@ -99,11 +112,15 @@ func (r *Router) exportPCAP(w http.ResponseWriter, req *http.Request) {
 	r.deps.Audit.Export(p.identity.Username, namespace, filter.SessionID, coverage.Missing, coverage.Truncated)
 }
 
-func (r *Router) writeExportSnapshot(ctx context.Context, filter clickhouse.PacketFilter, spool *os.File) (ExportCoverage, error) {
+func (r *Router) writeExportSnapshot(ctx context.Context, filter clickhouse.PacketFilter, spool *os.File, reservation *exportReservation) (ExportCoverage, error) {
 	var coverage ExportCoverage
 	var writer *pcapgo.Writer
 	var previous traffic.PacketKey
 	spooled := int64(0)
+	spoolLimit := r.exportSpoolLimit
+	if spoolLimit <= 0 {
+		spoolLimit = defaultExportSpoolLimit
+	}
 	err := r.deps.Store.StreamExport(ctx, filter, func(record clickhouse.ExportRecord) error {
 		packet := record.Packet
 		coverage.Total++
@@ -114,6 +131,12 @@ func (r *Router) writeExportSnapshot(ctx context.Context, filter clickhouse.Pack
 			return errPacketOrder
 		}
 		if writer == nil {
+			if pcapHeaderBytes > spoolLimit {
+				return exportTooLarge(spoolLimit)
+			}
+			if err := reservation.reserve(pcapHeaderBytes); err != nil {
+				return err
+			}
 			writer = pcapgo.NewWriter(spool)
 			if err := writer.WriteFileHeader(exportSnapLen, layers.LinkType(packet.LinkType)); err != nil {
 				return err
@@ -145,8 +168,12 @@ func (r *Router) writeExportSnapshot(ctx context.Context, filter clickhouse.Pack
 		if originalLength > len(raw.Data) {
 			coverage.Truncated = true
 		}
-		if spooled+pcapRecordPadding+int64(len(raw.Data)) > exportSpoolLimit {
-			return errExportTooLarge
+		recordBytes := pcapRecordPadding + int64(len(raw.Data))
+		if spooled+recordBytes > spoolLimit {
+			return exportTooLarge(spoolLimit)
+		}
+		if err := reservation.reserve(recordBytes); err != nil {
+			return err
 		}
 		if err := writer.WritePacket(gopacket.CaptureInfo{
 			Timestamp: raw.Timestamp, CaptureLength: len(raw.Data), Length: originalLength,
@@ -180,7 +207,8 @@ var (
 	errPacketOrder    = &exportError{status: http.StatusInternalServerError, message: "raw packet stream is not ordered"}
 	errPacketLinkType = &exportError{status: http.StatusConflict, message: "mixed link types require a narrower range or one generation"}
 	errPacketIdentity = &exportError{status: http.StatusInternalServerError, message: "export metadata and raw packet identity differ"}
-	errExportTooLarge = &exportError{status: http.StatusRequestEntityTooLarge, message: "PCAP export exceeds the 1 GiB spool limit"}
+	errExportBusy     = errors.New("another export is already using the available concurrency; retry shortly")
+	errExportCapacity = &exportError{status: http.StatusTooManyRequests, message: "aggregate temporary export capacity is exhausted; retry shortly"}
 )
 
 type exportError struct {
@@ -189,6 +217,66 @@ type exportError struct {
 }
 
 func (e *exportError) Error() string { return e.message }
+
+func exportTooLarge(limit int64) error {
+	return &exportError{status: http.StatusRequestEntityTooLarge, message: fmt.Sprintf("PCAP export exceeds the configured %d-byte spool limit", limit)}
+}
+
+type exportBudget struct {
+	mu            sync.Mutex
+	active        int
+	reserved      int64
+	maxConcurrent int
+	totalLimit    int64
+}
+
+type exportReservation struct {
+	budget   *exportBudget
+	reserved int64
+	once     sync.Once
+}
+
+func (b *exportBudget) acquire() (*exportReservation, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	maximum := b.maxConcurrent
+	if maximum <= 0 {
+		maximum = defaultExportConcurrency
+	}
+	if b.active >= maximum {
+		return nil, errExportBusy
+	}
+	b.active++
+	return &exportReservation{budget: b}, nil
+}
+
+func (r *exportReservation) reserve(amount int64) error {
+	if amount < 0 {
+		return errors.New("negative export reservation")
+	}
+	r.budget.mu.Lock()
+	defer r.budget.mu.Unlock()
+	totalLimit := r.budget.totalLimit
+	if totalLimit <= 0 {
+		totalLimit = defaultExportTotalLimit
+	}
+	// Subtraction avoids integer overflow for attacker-influenced row sizes.
+	if amount > totalLimit-r.budget.reserved {
+		return errExportCapacity
+	}
+	r.budget.reserved += amount
+	r.reserved += amount
+	return nil
+}
+
+func (r *exportReservation) release() {
+	r.once.Do(func() {
+		r.budget.mu.Lock()
+		r.budget.reserved -= r.reserved
+		r.budget.active--
+		r.budget.mu.Unlock()
+	})
+}
 
 func safeFilename(value string) string {
 	var result strings.Builder

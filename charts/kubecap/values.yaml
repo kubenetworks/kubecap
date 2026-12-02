@@ -24,6 +24,12 @@ server:
     batchSize: 5000
     batchInterval: 500ms
     liveQueueSize: 256
+  exports:
+    concurrency: 2
+    spoolLimit: 1Gi
+    # The process-wide reservation and dedicated emptyDir use the same total.
+    totalSpoolLimit: 2Gi
+    tempDir: /var/tmp/kubecap/exports
 agent:
   image:
     repository: ghcr.io/kubenetworks/kubecap-agent
