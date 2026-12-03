@@ -1,15 +1,15 @@
 ---
 title: KubeCAP 当前实现技术规格
-date: 2026-12-02
+date: 2026-12-03
 status: 当前实现（as-built）技术规格
 scope: A
 source_baseline: f8d7130aa06992aaac88fc354b26e165d039bf8f
-verification_baseline: GitHub Actions run 46901330297；最终审查 7a6917063b696cf037037848917935a2537f9401；最终性能证据见第 10 章
+verification_baseline: GitHub Actions run 46926038596（3d9b72efbed8ff47ac3083ba70bb202941e4ba82）；最终审查 7a6917063b696cf037037848917935a2537f9401；最终性能证据见第 10 章
 ---
 
 # KubeCAP 当前实现技术规格
 
-本文是 KubeCAP 子项目 A 的**唯一权威 as-built 技术规格**，描述 `f8d7130aa06992aaac88fc354b26e165d039bf8f` 对应源码的实际行为、已验证证据和未消除的限制。较早的[已批准设计](./superpowers/specs/2026-11-30-ebpf-capture-platform-design.md)只保留为设计动机与历史背景；两者冲突时以本文及当前源码为准，不从旧设计反推实现。
+本文是 KubeCAP 子项目 A 的**唯一权威 as-built 技术规格总规范**，描述 `f8d7130aa06992aaac88fc354b26e165d039bf8f` 对应源码的实际行为、已验证证据和未消除的限制。需要实现级细节时，继续阅读 [20 个分模块与分生命周期分册](./technical-spec/README.md)。较早的[已批准设计](./superpowers/specs/2026-11-30-ebpf-capture-platform-design.md)只保留为设计动机与历史背景；两者冲突时以本文及当前源码为准，不从旧设计反推实现。
 
 ## 0. 阅读约定与证据基线
 
@@ -24,9 +24,9 @@ verification_baseline: GitHub Actions run 46901330297；最终审查 7a6917063b6
 
 | 基线 | 内容与边界 |
 | --- | --- |
-| 源码 | 当前 master `f8d7130aa06992aaac88fc354b26e165d039bf8f`；其树与已执行 CI 的 `347c4eee...` 完全一致，文件路径均相对仓库根目录。 |
-| 产品最终审查 | `7a6917063b696cf037037848917935a2537f9401` 的范围审查为 READY；其后提交只增加 CI 和 ClickHouse 测试 readiness，不能倒写成对全部支持矩阵的批准。 |
-| 当前 CI 证据 | GitHub Actions [run 46901330297](https://github.com/kubenetworks/kubecap/actions/runs/46901330297) 在 `347c4eee...` 成功完成，四个 job 全部成功；关联 [PR #1](https://github.com/kubenetworks/kubecap/pull/1)。 |
+| 产品行为源码 | 产品行为基线为 `f8d7130aa06992aaac88fc354b26e165d039bf8f`；当前 CI 的 `3d9b72efbed8ff47ac3083ba70bb202941e4ba82` 在其后增加文档，并仅调整一个测试等待条件，未改变产品行为。文件路径均相对仓库根目录。 |
+| 产品最终审查 | `7a6917063b696cf037037848917935a2537f9401` 的范围审查为 READY；其后提交增加 CI 和 ClickHouse 测试 readiness、文档，并调整一个测试等待条件，不能倒写成对全部支持矩阵的批准。 |
+| 当前 CI 证据 | GitHub Actions [run 46926038596](https://github.com/kubenetworks/kubecap/actions/runs/46926038596) 在 `3d9b72efbed8ff47ac3083ba70bb202941e4ba82` 成功完成，四个 job 全部成功；关联 [PR #2](https://github.com/kubenetworks/kubecap/pull/2)。 |
 | 性能证据 | 第 10 章采用最终保存的 acceptance/overload 结果，不采用较早修复报告中的数值；这些是独立手工 Kind 运行，不是上述 CI job。 |
 | 完成度 | 产品审查 READY、CI 成功及性能运行成功均不等于子项目 A 的全部完成条件已满足。内核矩阵、Wireshark 和真实卸载仍有未执行项。 |
 
@@ -154,7 +154,7 @@ CLI policy 每次操作登录一次，以 cookie jar 维持会话；非 GET 自�
 4. 在 PolicyForm 选择/输入工作负载，设置模式、过滤、限速、snapLen 和 storeRaw 后创建。当前 UI 不提供 policy 列表详情、编辑或删除，相关操作使用 CLI/Kubernetes。
 5. 选择 Session；`All sessions (live off)` 不建 WebSocket。页面显示 phase、generation、实际 mode、Received/Written/Dropped、fallbackReason、Ready condition 和粘滞的 transportLossUnknown。
 6. 历史 snapshot 与 live 包按业务键合并；可暂停显示、恢复、应用结构化过滤、查看协议树和 hex、查看消息及请求响应关联。
-7. WebSocket 断连后自动重连并制造 full-Session reconciliation；gap 后通过 HTTP 游标恢复，失败可重试。暂停只影响显示，不停止采集或写库。
+7. WebSocket 断连后自动重连并制造无 `ranges` 的 full-Session reconciliation；这条路径通过 HTTP 游标恢复，失败可重试。对 Hub 生成的 Gap，HTTP 恢复只是当前客户端意图：非空 `ranges` 的 Server/浏览器字段大小写不一致可能使单代或多代恢复错误地得到空结果，见第 11.2 节，不能视为已工作的保证。暂停只影响显示，不停止采集或写库。
 8. 用户选择时间范围导出 PCAP；页面保存 missing/truncated 警告。无 `viewpayload` 时详情与导出说明权限不足。
 9. logout 先使本地异步状态失效，再请求 Server；即使请求失败也保持本地登出。刷新页面或 Server 重启后需重新登录；固定 8 小时到期由 Server 强制，前端没有独立的到期倒计时。
 
@@ -255,7 +255,7 @@ Server 的 controller-runtime metrics/probes 均关闭，只使用自建应用�
 | `maxPacketsPerSecond` | `1000` | Go defaults 将 0 视为未设置；运行请求必须非零，无最大值。 |
 | `maxBytesPerSecond` | `1048576` | 同上，1 MiB/s，不是 unlimited。 |
 
-过滤语义为列表内 OR、不同字段间 AND，空 list 不限制。`captureconfig.RequestFromPolicySpec` 要求 SnapLen 和 StoreRaw 指针均已默认化，否则返回 `policy defaults were not applied`；Server 和 Controller 都在转换前 ApplyDefaults。Server POST/PUT body 最大 1 MiB，禁止未知字段和多个 JSON object；Create 只保留 name/namespace/spec，Update 保留原 metadata 并只替换 spec。Policy 名是 DNS1123 subdomain，namespace 是 DNS1123 label，body/query namespace 冲突返回 400。API 校验不要求先 GET 工作负载存在。
+过滤语义为列表内 OR、不同字段间 AND，空 list 不限制。`captureconfig.RequestFromPolicySpec` 要求 SnapLen 和 StoreRaw 指针均已默认化，否则返回 `policy defaults were not applied`；Server 和 Controller 都在转换前 ApplyDefaults。Server POST/PUT body 最大 1 MiB，以 `DisallowUnknownFields` 解码一个 JSON 值并拒绝尾随第二个值；正常 DTO 是只有 `metadata/spec` 的对象，但顶层 `null` 也能通过 Go 解码，随后进入路由的名称/namespace/spec 校验，而不是以 `invalid policy JSON` 拒绝。Create 只保留 name/namespace/spec，Update 保留原 metadata 并只替换 spec。Policy 名是 DNS1123 subdomain，namespace 是 DNS1123 label。**仅 POST** 合并 query/body namespace，二者同时非空且不同才返回 400；PUT 和 DELETE 从 query 选择 namespace，PUT 忽略 body metadata 对对象身份的影响并只替换 spec，body/query namespace 不同不是 PUT 校验错误，也不能借此改名或迁移对象。API 校验不要求先 GET 工作负载存在。
 
 CRD CEL 强制 workloadRef 不可变、snapLen 为 0 或 >=64，并声明若干 schema defaults；直接 Kubernetes 写不具备 Server 的全部协议/CIDR/端口关系/模式组合/uint32 上限校验，错误可能延后到 Session `Failed/InvalidConfiguration`。
 
@@ -616,8 +616,10 @@ Gap 后队列继续接收新包。Hub 不重连回填，也不会为 Agent recon
 Wire JSON 示例：
 
 ```json
-{"type":"gap","sessionID":"3d6f2b70-2c64-4c82-9f2e-e6e236a9db51","generation":2,"fromSequence":41,"throughSequence":42,"lastSequence":42,"ranges":[{"generation":2,"fromSequence":41,"throughSequence":42}]}
+{"type":"gap","sessionID":"3d6f2b70-2c64-4c82-9f2e-e6e236a9db51","generation":2,"fromSequence":41,"throughSequence":42,"lastSequence":42,"ranges":[{"Generation":2,"FromSequence":41,"ThroughSequence":42}]}
 ```
+
+顶层 `generation/fromSequence/throughSequence` 由 WebSocket handler 显式写成小写；嵌套 `ranges` 直接序列化没有 JSON tags 的 `traffic.GapRange`，所以当前实际成员是大写 `Generation/FromSequence/ThroughSequence`，不是目标合同中的小写形式。浏览器却读取小写 range 字段，并对任何非空 `ranges` 直接返回、不回退到有效的顶层字段。因此真实 Hub 生成的单代和多代 Gap 都可能含 undefined range 值、匹配不到应有行，却仍显示恢复完成。现有小写前端 fixture、仅检查顶层字段的 Server 测试及无 `ranges` 的 Playwright legacy gap 均未覆盖真实 Server JSON 到浏览器的恢复链路；最终 acceptance 的 gap 数为 0，也不是该链路通过的证据。这是当前**正确性缺口**，登记于第 11.2 节及第 20 卷 COR-06；后续需统一 wire DTO/显式小写 tags，并补真实单代、多代回归。
 
 ```json
 {"type":"packet","packet":{"id":"M2Q2ZjJiNzAtMmM2NC00YzgyLTlmMmUtZTZlMjM2YTlkYjUxOjI6NDM","sessionID":"3d6f2b70-2c64-4c82-9f2e-e6e236a9db51","generation":2,"sequence":43,"namespace":"shop","timestamp":"2026-12-02T00:00:01Z","source":"10.0.0.1:12345","destination":"10.0.0.2:80","protocol":"TCP","length":100,"capturedLength":100,"originalLength":100,"summary":"TCP 10.0.0.1:12345 -> 10.0.0.2:80","details":{}}}
@@ -730,7 +732,7 @@ raw range 公共输入要求 namespace、sessionID、from/to 必填且 from<to�
 
 ### 登录与 cookie
 
-`POST /api/v1/auth/token` 先要求非空且允许的 Origin，再解析至多 16 KiB、无未知字段、恰好一个对象的 `{"token":"..."}`。合法 JSON 后才计登录限流。空白 token 不调 TokenReview；非空 token 创建 authentication.k8s.io/v1 TokenReview，不设 audiences。API 错误、未认证或空 username 均失败。
+`POST /api/v1/auth/token` 先要求非空且允许的 Origin，再以 `DisallowUnknownFields` 解码至多 16 KiB 的一个 JSON 值并拒绝尾随第二个值；正常请求对象形如 `{"token":"..."}`。顶层 `null` 会被 Go 解码为空白 token，通过 JSON 阶段并消耗登录额度，随后按空白 token 认证失败返回 401，而不是 `invalid login JSON`。其他合法 JSON 在解码后同样计登录限流。空白 token 不调 TokenReview；非空 token 创建 authentication.k8s.io/v1 TokenReview，不设 audiences。API 错误、未认证或空 username 均失败。
 
 成功使用 review 的 username/groups，生成独立随机 32 字节 RawURL-base64（43 字符）opaque session ID，不保存原 token。Session 固定约 8 小时，只存 Server 内存，重启失效；默认全量 4096、每 username 128，过期在下一次 Put/Get 清扫。200 响应：
 
@@ -784,7 +786,7 @@ SAR 使用登录时保存的 user、完整有序 groups、namespace/group/resour
 
 所有应用 Router 响应及静态 GET 设置 `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`。常规错误体为 `{"error":{"message":"..."}}`；ServeMux 的未知路由/方法仍可为标准 404/405。非 API GET 从嵌入 `web/dist` 提供文件，不存在时回退 SPA `/`；`/api`、`/healthz`、`/readyz` 永不 fallback，非 GET 静态路径不 fallback。
 
-下表“认证”均指有效 `kubecap_session`；缺失 401 authentication required，无效/过期 401 session expired or invalid，未配置认证器 503。namespace 空为 400；Authorizer 未配置 503，SAR API 错误 503，明确拒绝 403。后端未配置为相应 503。
+下表“认证”均指有效 `kubecap_session`；缺失 401 authentication required，无效/过期 401 session expired or invalid。session-authenticated 路由的 Authenticator/Sessions 未配置为 503；登录本身只显式处理 nil Authenticator，不支持把 Authenticator 非 nil、Sessions 为 nil 的部分构造当成有同样安全保证，生产会同时构造二者。namespace 空为 400；Authorizer 未配置 503，SAR API 错误 503，明确拒绝 403。后端未配置为相应 503。
 
 | 方法与路径 | 请求/成功响应 | 安全门与行为 |
 | --- | --- | --- |
@@ -896,7 +898,7 @@ messageDTO 字段：`sessionID,generation,sequence,flowID,messageSequence,timest
 - 未选 Session 时 live idle；wire 支持 packet、batch、gap，batch 按数组顺序展开；非法 JSON 置 error。非当前 Session 或不满足 filters 的 live packet 被丢弃。
 - reconnect 为可取消 100ms、200ms、400ms…封顶 2s。首次 open 不补，之后每次成功重连注入 generation=0/from=0/through=MaxSafeInteger 的 full-Session gap，因为 Hub 无 replay。close 清 timer/socket，取消后不再连。
 - Pause 只冻结 pausedView，canonical Map 继续收 snapshot/live/recovery，显示 buffered 数；Resume 回最新，查询身份变化解除暂停。
-- gap range 双端包含；generation=0 是跨代 wildcard。支持 ranges[] 和旧单 range；旧式显式全零且 lastSequence>0 时按 `[lastSequence,MaxSafeInteger]` 恢复。
+- gap range 双端包含；generation=0 是跨代 wildcard。支持 ranges[] 和旧单 range；旧式显式全零且 lastSequence>0 时按 `[lastSequence,MaxSafeInteger]` 恢复。**但这只是前端按小写字段设计的规范化算法**：当前 Server 的非空 `ranges` 使用大写成员且前端不再回退顶层字段，真实 Hub 单代/多代 Gap 可能错误筛成空恢复；重连注入的无 `ranges` full-Session gap 不经过此缺陷，见第 11.2 节。
 - recovery 从 `1970-01-01T00:00:00Z` 到开始恢复时 now，以 limit=1000 耗尽 cursor；range 不传 Server，而在每页后按 Session/ranges/filters 客户端筛选。重复 nextCursor 报错。只有完整成功才合并 collected 与恢复期间 live buffer；后页失败不泄露部分行，保留 Retry。
 - 恢复期间 live buffer、collected、canonical display 各最多 5000；queued gap 最多 16，另有 1 outstanding，按 Session/generation/sequence 排序去重；溢出合并成 full-Session reconciliation。失败先重试最早 outstanding。
 - “bounded”只指行/queue 内存有界；没有总页数、请求数或 recovery deadline。成功 `N packets loaded` 是有界窗口新增 key 数，不是历史缺口总数。
@@ -937,7 +939,7 @@ PCAP 初始范围为最近 15 分钟，未编辑时每次导出重新计算 now-
 | 续期窗口/频率 | 到期前 30 天；启动 Ensure 一次，之后每小时，单次 10s timeout。 |
 | 传输 | TLS>=1.2；Agent RequireAndVerifyClientCert；两端分别精确 VerifyURI。 |
 
-Helm 只声明空 Opaque Secret，Go manager 生成密钥。leaf 缺失、keypair/URI/chain/EKU 无效或进入 30 天窗口均重签；stable 单 CA leaf 续期保留 CA，CA 进入窗口启动 rotation。Secret 更新使用 resourceVersion conflict retry；rollout annotations 记录 phase、CA bundle SHA-256、两张 leaf 组合 SHA-256。每次 sync 先 patch/roll Agent DaemonSet，再 Server Deployment。TLS config 不热加载，靠 Pod 读取新 Secret。
+Helm 只声明空 Opaque Secret，Go manager 生成密钥。leaf 缺失、keypair/URI/chain/EKU 无效或进入 30 天窗口均重签；stable 单 CA leaf 续期保留 CA，CA 进入窗口启动 rotation。Secret 更新使用 resourceVersion conflict retry；rollout annotations 记录 phase、CA bundle SHA-256、两张 leaf 组合 SHA-256。每次 sync 先以 GET + Update/roll Agent DaemonSet，再以同样方式处理 Server Deployment；RBAC 虽允许 patch，但当前代码路径不是 Kubernetes Patch。TLS config 不热加载，靠 Pod 读取新 Secret。
 
 ### 分阶段 rotation
 
@@ -1109,7 +1111,7 @@ Audit 是 stderr slog JSON，msg=`kubecap audit`：`login_failure`（identity/na
 3. 新 Agent Manager 初始化遍历 TC filters，只清精确 `kubecap` 名的自有 stale filters，不删外部 filters/qdisc。
 4. Controller 等旧 run 结束、持久化更高 generation 后再 Capture；同一 Agent 内的 coordinator/TC ownership 再阻止同 Session 双代并行，不能把进程内 coordinator 当成跨 Agent 分布式锁。
 5. 恢复后不补抓断连窗口；新 Info 后 Running，unknown bit 若已置位则保留。
-6. Agent 进程 SIGTERM 时取消流、回收 tcpdump/eBPF；10 秒共享预算耗尽会强制 gRPC Stop 并报告 Close 超时。
+6. Agent 进程 SIGTERM 时启动 gRPC `GracefulStop`，它停止接受新工作并等待 active Capture RPC，**不会主动取消这些 RPC**。若活跃 Capture 使等待耗尽共享 10 秒预算，随后 `server.Stop()` 强制取消流，libpcap 才经 stream cancel/stdout close/Wait 回收 tcpdump；共享 eBPF Close 只获得剩余预算，可能立即报告超时。
 
 ## 5.8 eBPF capability fallback 与 late failure
 
@@ -1156,7 +1158,7 @@ Audit 是 stderr slog JSON，msg=`kubecap audit`：`login_failure`（identity/na
 
 1. 选择 Session 后，浏览器以同源 ws/wss、namespace/session 和显式 Origin 握手；Server 认证、SAR、检查 Session membership。
 2. live 只含持久化成功且脱敏的包；packet/batch 按序 upsert，慢客户端队列溢出收 Gap。
-3. Gap 按 ranges 入 outstanding/queue；浏览器从 epoch 到 now 用 HTTP cursor 扫描并本地筛选，不在 SQL 传 range。
+3. 设计上 Gap 按 ranges 入 outstanding/queue，浏览器从 epoch 到 now 用 HTTP cursor 扫描并本地筛选，不在 SQL 传 range。当前真实 Hub Gap 的嵌套大写成员与浏览器小写读取不一致，非空 ranges 又无顶层回退，因此该步骤对单代/多代 compacted Gap 可能错误完成为空；这不是已通过的真实链路保证，见第 11.2 节。
 4. 全部页成功才合并 recovered 与恢复期间 live；失败保留 Retry，先重试最早 gap。queued gap 溢出转 full-Session reconciliation。
 5. WebSocket 非首次 open 自动注入 full-Session gap，因为 Hub 无 replay；reconnect backoff 100ms 至 2s。
 6. Pause 冻结 pausedView，后台 Map 仍更新；Resume 显示最新。Apply filters/身份变化清暂停和恢复状态。
@@ -1195,8 +1197,8 @@ Audit 是 stderr slog JSON，msg=`kubecap audit`：`login_failure`（identity/na
 **Agent**：
 
 1. signal 或 gRPC Serve 返回后进入共享 10s 总预算。
-2. 先 GracefulStop，超时则强制 Stop 并等 graceful goroutine。
-3. 在剩余预算内关闭共享 eBPF Engine；libpcap 依赖 stream cancel/stdout close/Wait。
+2. 先启动 `GracefulStop`：它阻止新工作并等待 active Capture RPC 完成，不取消这些 RPC。活跃 Capture 可持续占满共享预算；超时则调用 `server.Stop()` 强制取消 in-flight RPC，并等 graceful goroutine。
+3. 强制 Stop 后的 stream cancel/stdout close/Wait 驱动 libpcap 子进程清理；随后在剩余预算内关闭共享 eBPF Engine，预算耗尽时可立即报告 Close 超时。
 4. Serve、graceful、Engine.Close 错误 join；sticky terminal 可导致错误退出。
 
 ## 5.15 Upgrade、uninstall 与 ClickHouse retention
@@ -1314,7 +1316,7 @@ PacketRateDropped/ByteRateDropped 是 RateDropped 的细分，不再次相加；
 - `Agent.Sent` 只是成功写引擎输出 channel，不等于 Controller 收到，更不等于 ClickHouse written。
 - eBPF/libpcap 的 Received、RingBufferDropped 观测点不同，不能用 `Received-Sent` 推导全网卡丢包。
 - Gap envelope 内的整数不保证都曾出现；rate/queue 本身可产生 sequence 洞。
-- `lastSequence` 只是跨代最大 through alias，多代必须读 ranges。
+- `lastSequence` 只是跨代最大 through alias，多代在设计上必须读 ranges；当前嵌套字段大小写缺陷意味着真实 Hub 多代 ranges 尚不能被浏览器正确消费，见第 11.2 节。
 - raw TTL 与 metadata TTL 不同，因此 packet 存在不蕴含 raw 存在。
 - `accepted_records_total` 含重复写接受，不等于唯一行数；ReplacingMergeTree 后台 merge 不保证及时去重。
 - live `livePackets`、持久化 delta 和 API/UI counters 只有在明确相同测量边界、无允许损失的验收条件下才要求相等，不是任意时刻的分布式强一致。
@@ -1629,7 +1631,7 @@ Audit 只记录登录失败、成功策略变更、完整成功导出；不含 b
 
 ## 10.1 当前 CI 的实际证据
 
-`.github/workflows/ci.yml` 在 PR、push master 和 workflow_dispatch 触发，contents read，按 workflow+PR/ref concurrency 取消旧运行。GitHub Actions [run 46901330297](https://github.com/kubenetworks/kubecap/actions/runs/46901330297) 在 SHA `347c4eee19789407fab703cb04d6dfd55a6900a7` **SUCCESS**，以下四个 job 均成功：
+`.github/workflows/ci.yml` 在 PR、push master 和 workflow_dispatch 触发，contents read，按 workflow+PR/ref concurrency 取消旧运行。GitHub Actions [run 46926038596](https://github.com/kubenetworks/kubecap/actions/runs/46926038596) 在 SHA `3d9b72efbed8ff47ac3083ba70bb202941e4ba82` **SUCCESS**，关联 [PR #2](https://github.com/kubenetworks/kubecap/pull/2)，以下四个 job 均成功：
 
 | Job | 执行内容 | 明确不覆盖 |
 | --- | --- | --- |
@@ -1678,14 +1680,16 @@ Vitest include 为 `src/**/*.test.{ts,tsx}`；最终记录为 7 个文件、67 �
 
 Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserver` 使用真实 production Router 和嵌入 UI，但 K8s/Store/Hub 是确定性 fake。两条流程：
 
-1. Token 登录 -> namespace/Session -> 创建 policy -> live -> packet/detail/offset/hex -> pause/resume -> gap HTTP recovery -> 指定文件名 PCAP 下载并检查 microsecond magic `d4 c3 b2 a1` -> SPA fallback。
+1. Token 登录 -> namespace/Session -> 创建 policy -> live -> packet/detail/offset/hex -> pause/resume -> 无 `ranges` 的 legacy gap HTTP recovery -> 指定文件名 PCAP 下载并检查 microsecond magic `d4 c3 b2 a1` -> SPA fallback。
 2. viewtraffic-only 用户详情看到 viewpayload 要求，导出被拒绝。
+
+Vitest 的 compacted ranges 使用小写合成 fixture，Playwright 的 legacy gap 没有 `Ranges`；两者都不覆盖真实 Server 大写 `GapRange` JSON 到浏览器的单代或多代恢复。当前缺陷见第 11.2 节。
 
 **可选脚本未通过**：`web/src/api.test.mjs` 的两个 Node tests 不在 Vitest/CI include；`npm --prefix web run test:api` 是 RED fixture，第 37 行把返回的 PCAPExport object 当 Blob 调 `arrayBuffer()`，正确对象字段是 `.blob`。这是测试维护项，不是当前 PCAP 产品回归证据；不得把 67/67 或 2/2 扩展成“所有 Web 脚本通过”。
 
 ## 10.5 三节点 Kind functional/security
 
-最终保存的手工环境为三节点 Kind（1 control-plane+2 workers）、kindnet、ingress-nginx v1.12.1、ClickHouse 25.8、host-architecture images、static-Go no-shell workloads；最终 functional/security 记录 PASS 269.186s。当前 CI 的 Kind job也在 `347c4eee...` 成功执行默认 functional/security。
+最终保存的手工环境为三节点 Kind（1 control-plane+2 workers）、kindnet、ingress-nginx v1.12.1、ClickHouse 25.8、host-architecture images、static-Go no-shell workloads；最终 functional/security 记录 PASS 269.186s。当前 CI 的 Kind job 也在 `3d9b72efbed8ff47ac3083ba70bb202941e4ba82` 成功执行默认 functional/security。
 
 主要覆盖：
 
@@ -1762,7 +1766,7 @@ Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserve
 | R-06 双引擎/过滤/限速 | capture/libpcap/eBPF unit、Kind eBPF/libpcap/fallback | CI 成功；完整内核矩阵 NOT VERIFIED。 |
 | R-07 ingestion/损失 | ingester unit/race、ClickHouse outage Kind、overload | CI+最终 overload 成功。 |
 | R-08 存储/查询 | Store unit、9 个真 ClickHouse scenarios | 当前 integration CI 成功。 |
-| R-09 live/gap | Hub/API unit、Vitest、Playwright、Kind probe/acceptance | CI+最终 acceptance 成功；overload 无 live。 |
+| R-09 live/gap | Hub/API unit、Vitest、Playwright、Kind probe/acceptance | CI+最终 acceptance 成功，但 acceptance 的 gap 数为 0；小写前端 fixture、顶层 Server 单测和无 ranges 的 Playwright legacy gap 不证明真实单代/多代 GapRange wire-to-recovery。该路径有第 11.2 节正确性缺口；overload 无 live。 |
 | R-10 分析/导出 | decoder/reassembly/API/export unit、Vitest/Playwright、tcpdump Kind | CI 成功；Wireshark NOT VERIFIED。 |
 | R-11 授权/脱敏 | Auth/redaction/API unit、Playwright、两 RBAC 用户 Kind | CI 成功。 |
 | R-12 TLS/rotation | platformtls unit/mixed handshake、HTTPS Kind | CI 成功；真实 CA 滚动 NOT VERIFIED。 |
@@ -1775,7 +1779,7 @@ Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserve
 - Wireshark GUI/CLI **NOT VERIFIED**；当前只实际用 tcpdump 读取 PCAP。“用于 Wireshark”是格式/使用目标，不是实测声明。
 - 真实集群 uninstall **NOT VERIFIED**；只有代码/单测覆盖选择性 CRD/PVC 语义。
 - 真实集群 CA 滚动、其他 CNI/Ingress、privileged amd64、其他 kernels 和未执行 build/platform 组合均不能推断通过。
-- 产品最终 READY 属于 `7a69170`；`347c4ee` 的四 job CI SUCCESS 是新增证据，但不是新的全量产品审查，也不构成完整 A completion。
+- 产品最终 READY 属于 `7a69170`；`3d9b72efbed8ff47ac3083ba70bb202941e4ba82` 的四 job CI SUCCESS 是新增证据，但不是新的全量产品审查，也不构成完整 A completion。该 CI SHA 的后续差异是文档和一个测试等待条件，产品行为基线仍为 `f8d7130aa06992aaac88fc354b26e165d039bf8f`。
 - 完整子项目 A completion evidence 仍 **NOT VERIFIED**，因为历史完成标准包含真实 kernel matrix 和 Wireshark。
 
 # 11. 已知实现限制、偏差与后续修正
@@ -1792,7 +1796,7 @@ Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserve
 | eBPF 时钟 | 当前每次包分发成对读 mono/realtime，不是只在启动时计算固定 offset。 |
 | libpcap readiness | 当前 Info 在 tcpdump ready 前，不能按旧理想流程写成 attach 后 Running。 |
 | 性能数值 | 采用第 10 章最终 8,911,340 等结果，旧修复报告中的较早数值不再使用。 |
-| CI 状态 | 指定 run 46901330297 已在 `347c4eee...` 四 job SUCCESS，取代“工作流未运行”的旧研究结论。 |
+| CI 状态 | 当前 run 46926038596 已在 `3d9b72efbed8ff47ac3083ba70bb202941e4ba82` 四 job SUCCESS，关联 PR #2，取代“工作流未运行”的旧研究结论。 |
 
 ## 11.2 正确性缺口与所需后续修正
 
@@ -1800,6 +1804,7 @@ Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserve
 | --- | --- | --- |
 | eBPF CIDR family | config 只保存 prefix bits/address bytes，没有 address family；C 比较只用当前包 family 限制最大 bits。`/0` 可跨 IPv4/IPv6 匹配，短 IPv6/IPv4 prefix 也可能按同字节跨族误匹配。 | **正确性缺口**。后续必须在 ABI/C 比较中保留并校验 family，并增加 `/0`、跨族同字节回归；当前不能声称 CIDR 只匹配原族。 |
 | UI Session detail guard | Session 下拉切换不递增 detailRequest；旧 Session pending detail 在新 Session 下可能重新 setSelected。namespace/logout 有防护，但此序列缺测试。 | **正确性缺口**。后续需把 Session identity 纳入失效条件并添加切换回归。 |
+| GapRange JSON casing（[第 20 卷 COR-06](./technical-spec/20-limitations-and-roadmap.md#202-必须后续修正正确性与合同)） | Server 的嵌套 range 实际为 `Generation/FromSequence/ThroughSequence`，浏览器读取小写 `generation/fromSequence/throughSequence`；非空 `ranges` 禁止顶层回退，真实单代和多代 Hub Gap 可错误恢复为零匹配却报告完成。acceptance 零 gap，小写前端 fixture、顶层 Server 测试和 legacy Playwright gap 均不证明真实 wire 路径。 | **正确性缺口**。为 GapRange 增加明确小写 JSON tags 或统一 wire DTO，并添加真实 Server JSON→浏览器的单代、多代 recovery 回归；不得把目标小写合同写成当前行为。 |
 | start deadline | 只在 coordinator 入口检查；合法 pending 等前任超过 deadline 后仍可激活。 | **语义/合同偏差**。当前只保证 admission deadline；若要求 activation hard deadline，后续必须修改 pending context 和测试。 |
 | 非受控 clean EOF | Info 后 engine nil->EOF 时，Controller 无 terminal error，只 AgentStreamEnded/无 backfill reconnect，不因 EOF 本身 latch unknown。生产引擎通常不主动 nil 结束，但协议层路径存在。 | **正确性边界**。不能宣称所有非受控结束都 unknown；后续需明确是否把意外 EOF 纳入 unknown，并测试。 |
 | 可选 Node API fixture | `api.test.mjs` 对 PCAPExport object 调 arrayBuffer，保持 RED；CI 不包含。 | **测试维护**。修 fixture 为 `.blob` 后单独执行；不是产品 export 缺陷。 |
@@ -1899,7 +1904,7 @@ Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserve
 1. 在 `tests/e2e/kernel-matrix.md` 对应真实 kernel/arch/BTF 环境逐行执行并保存结果，禁止 `no tests to run` 空通过。
 2. 用 Wireshark GUI 或 CLI 真实打开包含正常、截断和缺口说明语义的 PCAP，并记录版本/命令。
 3. 对真实 upgrade/uninstall/PVC retention 和 CA rotation 做环境验证。
-4. 修复或明确缩小第 11 章正确性缺口；每项修正必须有针对回归，不能以文档改名代替。
+4. 修复或明确缩小第 11 章正确性缺口；每项修正必须有针对回归，不能以文档改名代替。GapRange 修正必须另有真实 Server JSON→浏览器的单代和多代 compacted-gap recovery 测试，不能由 legacy gap、合成 fixture 或零-gap acceptance 代替。
 5. 保持普通/race/vet、9 个 ClickHouse 场景、Web build/unit/Playwright、Kind functional/security、默认 acceptance/overload 全部有对应源码 SHA 的成功证据。
 6. 保持证据不含 token、kubeconfig、私钥、PCAP payload 等敏感 artifacts，并同步更新本 as-built 文档。
 
@@ -1976,8 +1981,8 @@ Playwright 为 Chromium headless、单 worker、45s/test；Go `web/e2e/testserve
 
 ### 外部执行证据
 
-- GitHub Actions run：<https://github.com/kubenetworks/kubecap/actions/runs/46901330297>
-- 关联 PR：<https://github.com/kubenetworks/kubecap/pull/1>
+- 当前 GitHub Actions run（`3d9b72efbed8ff47ac3083ba70bb202941e4ba82`）：<https://github.com/kubenetworks/kubecap/actions/runs/46926038596>
+- 当前关联 PR #2：<https://github.com/kubenetworks/kubecap/pull/2>
 - 最终性能记录的本地证据目录为 `/tmp/kubecap-e2e-final-races-cache.SJZ52M/`；它是易失的本地保存证据，不是持久 artifact URL。本文只引用审查记录中的非敏感数值，不附带 token、kubeconfig、私钥或 PCAP。
 
 ### 架构对照

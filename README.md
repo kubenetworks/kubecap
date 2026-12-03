@@ -2,7 +2,7 @@
 
 KubeCAP continuously captures packets from Kubernetes Deployments and StatefulSets, follows workload rollouts, decodes HTTP/1.1 and DNS alongside TCP/UDP metadata, streams live traffic to a web analyzer, and stores queryable history in ClickHouse. Authorized users can export standard PCAP files for Wireshark or tcpdump.
 
-The authoritative as-built specification is [docs/technical-spec.md](docs/technical-spec.md).
+The authoritative as-built specification is [docs/technical-spec.md](docs/technical-spec.md), with [20 detailed module and lifecycle volumes](docs/technical-spec/README.md).
 
 The platform consists of:
 
