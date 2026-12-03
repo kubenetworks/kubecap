@@ -46,18 +46,22 @@ jobs:
         run: |
           set -Eeuo pipefail
           EXPECTED=$(./hack/release-version.sh)
-          [[ $EXPECTED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test -s "docs/releases/${EXPECTED}.md"
+          printf 'Release version: %s\n' "$EXPECTED"
+          [[ $EXPECTED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid stable release version: %q\n' "$EXPECTED" >&2; exit 1; }
+          test -s "docs/releases/${EXPECTED}.md" || { printf 'Missing release notes: docs/releases/%s.md\n' "$EXPECTED" >&2; exit 1; }
           CHART_VERSION=$(helm show chart charts/kubecap | awk '$1 == "version:" {print $2}')
           APP_VERSION=$(helm show chart charts/kubecap | awk '$1 == "appVersion:" {print $2}')
-          [[ $CHART_VERSION == "$EXPECTED" && $APP_VERSION == "$EXPECTED" ]]
+          printf 'Chart version=%q appVersion=%q\n' "$CHART_VERSION" "$APP_VERSION"
+          [[ $CHART_VERSION == "$EXPECTED" && $APP_VERSION == "$EXPECTED" ]] || { printf 'Chart identity does not match %s\n' "$EXPECTED" >&2; exit 1; }
+          printf 'Release notes and chart identity validated\n'
           helm lint charts/kubecap --set clickhouse.dsn=tcp://clickhouse.database.svc:9000
           PACKAGE_DIR=$(mktemp -d)
           helm package charts/kubecap --destination "$PACKAGE_DIR"
-          test -s "$PACKAGE_DIR/kubecap-${EXPECTED}.tgz"
+          test -s "$PACKAGE_DIR/kubecap-${EXPECTED}.tgz" || { printf 'Packaged chart missing for %s\n' "$EXPECTED" >&2; exit 1; }
+          printf 'Helm lint and package validated\n'
           if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
-            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            [[ ${GITHUB_REF_NAME#v} == "$EXPECTED" ]]
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid release tag: %q\n' "$GITHUB_REF_NAME" >&2; exit 1; }
+            [[ ${GITHUB_REF_NAME#v} == "$EXPECTED" ]] || { printf 'Tag %s does not match %s\n' "$GITHUB_REF_NAME" "$EXPECTED" >&2; exit 1; }
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
               printf 'Release already exists: %s\n' "$GITHUB_REF_NAME" >&2
               exit 1
