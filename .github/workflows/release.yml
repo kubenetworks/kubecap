@@ -30,7 +30,6 @@ jobs:
 
   preflight:
     name: Validate release identity and assets
-    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -47,6 +46,9 @@ jobs:
           set -Eeuo pipefail
           EXPECTED=$(./hack/release-version.sh)
           printf 'Release version: %s\n' "$EXPECTED"
+          printf 'Workspace: %s\n' "$PWD"
+          git ls-tree -r --name-only HEAD -- docs/releases
+          ls -l docs/releases
           [[ $EXPECTED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid stable release version: %q\n' "$EXPECTED" >&2; exit 1; }
           test -s "docs/releases/${EXPECTED}.md" || { printf 'Missing release notes: docs/releases/%s.md\n' "$EXPECTED" >&2; exit 1; }
           CHART_VERSION=$(helm show chart charts/kubecap | awk '$1 == "version:" {print $2}')
@@ -70,7 +72,7 @@ jobs:
 
   cli:
     name: Build CLI ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: verify
+    needs: [verify, preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
