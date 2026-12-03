@@ -540,6 +540,44 @@ func (s *discardOnStopStream) SendMsg(message any) error {
 	return s.ServerStream.SendMsg(message)
 }
 
+func TestAgentStreamStopDeadlineMarksTerminalDeliveryUnknown(t *testing.T) {
+	pki := newControllerPKI(t)
+	queued := make(chan struct{})
+	engine := agentEngineFunc(func(ctx context.Context, request capture.Request, events chan<- capture.Event) error {
+		events <- capture.Event{Info: &capture.Info{Mode: capture.ModeEBPF}}
+		for sequence := uint64(1); sequence <= 300; sequence++ {
+			events <- capture.Event{Packet: &capture.Packet{SessionID: request.SessionID, Generation: request.Generation, Sequence: sequence}}
+		}
+		close(queued)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	service := &agentrpc.Service{Engine: engine, Host: hostInfoProviderFunc(func(context.Context) (capture.HostInfo, error) {
+		return capture.HostInfo{Version: "dev", EBPF: true, Libpcap: true}, nil
+	})}
+	port := startControllerAgentService(t, pki, agentrpc.AgentURI, service)
+	client, err := NewAgentClient(AgentClientConfig{CAPath: pki.caPath, CertPath: pki.serverCertPath, KeyPath: pki.serverKeyPath, Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.Capture(context.Background(), "127.0.0.1", validAgentRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Agent did not queue packets")
+	}
+	waitFor(t, func() bool { return len(stream.Packets) == cap(stream.Packets) })
+
+	stopContext, stopCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer stopCancel()
+	if err := stream.Stop(stopContext); err == nil || !strings.Contains(err.Error(), "transport delivery unknown") {
+		t.Fatalf("Stop with an unobserved terminal result=%v, want explicit unknown delivery", err)
+	}
+}
+
 func TestPreInfoStopUsesRemoteCleanupAndPersistsUnknownLoss(t *testing.T) {
 	policy, pod, session := testSessionResources()
 	agentPod := testAgentPod("agent-a", "node-a", true)
