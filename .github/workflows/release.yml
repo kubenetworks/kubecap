@@ -46,12 +46,7 @@ jobs:
           set -Eeuo pipefail
           EXPECTED=$(./hack/release-version.sh)
           printf 'Release version: %s\n' "$EXPECTED"
-          printf 'Workspace: %s\n' "$PWD"
-          git ls-tree -r --name-only HEAD -- docs/releases
-          ls -l docs/releases
           NOTES="docs/releases/${EXPECTED}.md"
-          printf 'Notes path=%q bytes=%s\n' "$NOTES" "$(wc -c < "$NOTES")"
-          type test
           [[ $EXPECTED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid stable release version: %q\n' "$EXPECTED" >&2; exit 1; }
           [[ -s $NOTES ]] || { printf 'Missing release notes: %s\n' "$NOTES" >&2; exit 1; }
           CHART_VERSION=$(helm show chart charts/kubecap | awk '$1 == "version:" {print $2}')
