@@ -49,8 +49,11 @@ jobs:
           printf 'Workspace: %s\n' "$PWD"
           git ls-tree -r --name-only HEAD -- docs/releases
           ls -l docs/releases
+          NOTES="docs/releases/${EXPECTED}.md"
+          printf 'Notes path=%q bytes=%s\n' "$NOTES" "$(wc -c < "$NOTES")"
+          type test
           [[ $EXPECTED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid stable release version: %q\n' "$EXPECTED" >&2; exit 1; }
-          test -s "docs/releases/${EXPECTED}.md" || { printf 'Missing release notes: docs/releases/%s.md\n' "$EXPECTED" >&2; exit 1; }
+          [[ -s $NOTES ]] || { printf 'Missing release notes: %s\n' "$NOTES" >&2; exit 1; }
           CHART_VERSION=$(helm show chart charts/kubecap | awk '$1 == "version:" {print $2}')
           APP_VERSION=$(helm show chart charts/kubecap | awk '$1 == "appVersion:" {print $2}')
           printf 'Chart version=%q appVersion=%q\n' "$CHART_VERSION" "$APP_VERSION"
@@ -59,7 +62,7 @@ jobs:
           helm lint charts/kubecap --set clickhouse.dsn=tcp://clickhouse.database.svc:9000
           PACKAGE_DIR=$(mktemp -d)
           helm package charts/kubecap --destination "$PACKAGE_DIR"
-          test -s "$PACKAGE_DIR/kubecap-${EXPECTED}.tgz" || { printf 'Packaged chart missing for %s\n' "$EXPECTED" >&2; exit 1; }
+          [[ -s $PACKAGE_DIR/kubecap-${EXPECTED}.tgz ]] || { printf 'Packaged chart missing for %s\n' "$EXPECTED" >&2; exit 1; }
           printf 'Helm lint and package validated\n'
           if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
             [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid release tag: %q\n' "$GITHUB_REF_NAME" >&2; exit 1; }
