@@ -1,0 +1,221 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
+      - 'build/**'
+      - 'cmd/**'
+      - 'charts/**'
+      - 'go.mod'
+      - 'go.sum'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Full CI release gate
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  preflight:
+    name: Validate release identity and assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4.3.1
+        with:
+          version: v3.18.4
+      - name: Validate version, notes, chart, and release availability
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          EXPECTED=$(./hack/release-version.sh)
+          printf 'Release version: %s\n' "$EXPECTED"
+          NOTES="docs/releases/${EXPECTED}.md"
+          [[ $EXPECTED =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid stable release version: %q\n' "$EXPECTED" >&2; exit 1; }
+          [[ -s $NOTES ]] || { printf 'Missing release notes: %s\n' "$NOTES" >&2; exit 1; }
+          CHART_VERSION=$(helm show chart charts/kubecap | awk '$1 == "version:" {print $2}')
+          APP_VERSION=$(helm show chart charts/kubecap | awk '$1 == "appVersion:" {print $2}')
+          printf 'Chart version=%q appVersion=%q\n' "$CHART_VERSION" "$APP_VERSION"
+          [[ $CHART_VERSION == "$EXPECTED" && $APP_VERSION == "$EXPECTED" ]] || { printf 'Chart identity does not match %s\n' "$EXPECTED" >&2; exit 1; }
+          printf 'Release notes and chart identity validated\n'
+          helm lint charts/kubecap --set clickhouse.dsn=tcp://clickhouse.database.svc:9000
+          PACKAGE_DIR=$(mktemp -d)
+          helm package charts/kubecap --destination "$PACKAGE_DIR"
+          [[ -s $PACKAGE_DIR/kubecap-${EXPECTED}.tgz ]] || { printf 'Packaged chart missing for %s\n' "$EXPECTED" >&2; exit 1; }
+          printf 'Helm lint and package validated\n'
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid release tag: %q\n' "$GITHUB_REF_NAME" >&2; exit 1; }
+            [[ ${GITHUB_REF_NAME#v} == "$EXPECTED" ]] || { printf 'Tag %s does not match %s\n' "$GITHUB_REF_NAME" "$EXPECTED" >&2; exit 1; }
+            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+              printf 'Release already exists: %s\n' "$GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+          fi
+
+  cli:
+    name: Build CLI ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: [verify, preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {goos: linux, goarch: amd64}
+          - {goos: linux, goarch: arm64}
+          - {goos: darwin, goarch: amd64}
+          - {goos: darwin, goarch: arm64}
+          - {goos: windows, goarch: amd64}
+          - {goos: windows, goarch: arm64}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build versioned CLI archives
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -Eeuo pipefail
+          VERSION=${GITHUB_REF_NAME#v}
+          if [[ $GITHUB_REF_TYPE != tag ]]; then VERSION=$(./hack/release-version.sh); fi
+          BASE="kubecap-${VERSION}-${GOOS}-${GOARCH}"
+          mkdir -p package dist
+          LDFLAGS="-s -w -X github.com/kubenetworks/kubecap/internal/buildinfo.Version=${VERSION}"
+          suffix=''
+          if [[ $GOOS == windows ]]; then suffix='.exe'; fi
+          CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "package/kubecap${suffix}" ./cmd/kubecap
+          CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "package/kubectl-cap${suffix}" ./cmd/kubectl-cap
+          if [[ $GOOS == linux && $GOARCH == amd64 ]]; then
+            ./package/kubecap --help >/dev/null
+            ./package/kubectl-cap --help >/dev/null
+          fi
+          cp LICENSE package/ 2>/dev/null || true
+          if [[ $GOOS == windows ]]; then
+            (cd package && zip -q "../dist/${BASE}.zip" ./*)
+          else
+            tar -C package -czf "dist/${BASE}.tar.gz" .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 5
+
+  images:
+    name: Publish multi-architecture images
+    needs: [verify, cli, preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set release version
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          if [[ $GITHUB_REF_TYPE != tag ]]; then VERSION=$(./hack/release-version.sh); fi
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push Server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: build/Dockerfile.server
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
+          build-args: KUBECAP_VERSION=${{ env.VERSION }}
+          tags: |
+            ghcr.io/kubenetworks/kubecap-server:${{ env.VERSION }}
+            ghcr.io/kubenetworks/kubecap-server:v${{ env.VERSION }}
+            ghcr.io/kubenetworks/kubecap-server:latest
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=kubecap-server
+          cache-to: type=gha,scope=kubecap-server,mode=max
+      - name: Build and push Agent image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: build/Dockerfile.agent
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
+          build-args: KUBECAP_VERSION=${{ env.VERSION }}
+          tags: |
+            ghcr.io/kubenetworks/kubecap-agent:${{ env.VERSION }}
+            ghcr.io/kubenetworks/kubecap-agent:v${{ env.VERSION }}
+            ghcr.io/kubenetworks/kubecap-agent:latest
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=kubecap-agent
+          cache-to: type=gha,scope=kubecap-agent,mode=max
+
+  publish:
+    name: Publish GitHub Release and Helm chart
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: [cli, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: azure/setup-helm@v4.3.1
+        with:
+          version: v3.18.4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Package chart and checksums
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -Eeuo pipefail
+          helm package charts/kubecap --destination dist
+          find dist -maxdepth 1 -type f -printf '%f\0' | sort -z | while IFS= read -r -d '' file; do
+            (cd dist && sha256sum "$file")
+          done > SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          gh release create "$VERSION" \
+            --verify-tag \
+            --title "KubeCAP ${VERSION#v}" \
+            --notes-file "docs/releases/${VERSION#v}.md" \
+            --latest \
+            dist/* SHA256SUMS
