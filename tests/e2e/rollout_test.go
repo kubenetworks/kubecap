@@ -184,6 +184,7 @@ func TestRBACUsersPayloadDenialAndCLIApply(t *testing.T) {
 	})
 	uid := env.WaitForPolicySession(t, "shop", "web", "rbac-cli", "ebpf")
 	session := env.RunningSession(t, "shop", uid)
+	env.AssertPackets(t, "shop", uid, "TCP")
 
 	capture := env.Login(t, "capture", env.baseURL)
 	response := capture.Do(t, http.MethodGet, "/api/v1/packets", map[string]string{"namespace": "shop", "session": session.Status.SessionID}, nil)
