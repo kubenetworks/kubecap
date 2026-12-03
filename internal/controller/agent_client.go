@@ -185,10 +185,31 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 	protoRequest := requestToProto(request, time.Now())
 	var stopOnce sync.Once
 	var stopResult error
+	var pumpMu sync.Mutex
+	var pumpDone chan struct{}
+	stopping := false
 	stop := func(stopContext context.Context) error {
 		stopOnce.Do(func() {
 			stopResult = c.stopCapture(stopContext, podIP, request)
-			// Remote release is always attempted before local stream teardown.
+			pumpMu.Lock()
+			done := pumpDone
+			if done == nil {
+				// Capture has not started a pump, so there is no terminal receive to
+				// await. Record this before cancellation to keep Info setup from
+				// starting a pump after controlled teardown.
+				stopping = true
+			}
+			pumpMu.Unlock()
+			if stopResult == nil && done != nil {
+				// StopCapture acknowledges engine release, not client observation of
+				// the Capture RPC's terminal status. Let the pump publish that status
+				// before local cancellation can replace it with context.Canceled.
+				select {
+				case <-done:
+				case <-stopContext.Done():
+					stopResult = fmt.Errorf("wait for Agent terminal stream result: %w (transport delivery unknown)", stopContext.Err())
+				}
+			}
 			cancel()
 			_ = connection.Close()
 		})
@@ -220,7 +241,18 @@ func (c *grpcAgentClient) Capture(ctx context.Context, podIP string, request cap
 	packets := make(chan capture.Packet, 256)
 	stats := make(chan capture.Stats, 16)
 	errorsChannel := make(chan error, 1)
-	go pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel, c.metrics)
+	pumpCompletion := make(chan struct{})
+	pumpMu.Lock()
+	if stopping {
+		pumpMu.Unlock()
+		return failAfterIssuance(fmt.Errorf("receive initial Agent Info: controlled stop completed: %w", context.Canceled))
+	}
+	pumpDone = pumpCompletion
+	go func() {
+		defer close(pumpCompletion)
+		pumpAgentStream(streamContext, cancel, connection, rpcStream, request, packets, stats, errorsChannel, c.metrics)
+	}()
+	pumpMu.Unlock()
 	return AgentStream{Info: info, Packets: packets, Stats: stats, Err: errorsChannel, Stop: stop}, nil
 }
 
